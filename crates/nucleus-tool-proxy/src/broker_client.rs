@@ -46,12 +46,12 @@
 //! `perform_line` builds them here, and the obligation is no longer prose: it
 //! takes an `Authority`, which is constructible only from a `DischargedBundle`,
 //! which only `preflight_action` can mint. Spending it also RECORDS the attempt,
-//! so a perform that reached the wire with no audit record is not expressible.
+//! so this client cannot compose a perform without recording the attempt. A
+//! compromised guest can bypass this client; the host independently authorizes
+//! the resolved effect, consumes approval, and charges the shared budget.
 
-// Not yet called: the tool-proxy still reads credential values from its spec,
-// and switching it over is gated on `BrokerRollout::Enforcing` on the host.
-// Landed first so the fail-closed reply semantics are reviewable on their own,
-// rather than inside the change that also rewires credential delivery.
+// Streaming uses this transport in production. Query and PERFORM helpers
+// remain available for callers and tests; not every helper has a live caller.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::time::Duration;
@@ -106,13 +106,46 @@ pub fn parse_reply(line: &str) -> BrokerOutcome {
 /// One type because they are one capability. Delivered together in a single
 /// one-shot reply, and read together, so a proxy cannot end up able to sign and
 /// unable to connect.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Capability {
     /// The HMAC key. Never logged.
     pub secret: String,
-    /// The vsock port the host broker listens on.
-    pub port: u32,
+    /// Where the host broker listens.
+    pub endpoint: Endpoint,
 }
+
+impl std::fmt::Debug for Capability {
+    /// The endpoint, never the key. The derive this replaces printed both.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capability")
+            .field("secret", &"<redacted>")
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+/// Where the host broker listens for this pod.
+///
+/// Two transports, one protocol: a Firecracker guest dials the host over
+/// vsock; a container pod has no vsock, so the node binds the broker on a Unix
+/// socket in the pod directory it bind-mounts into exactly that container
+/// (#2906) and admits only the container's init process, by the kernel's peer
+/// credentials. The frames, the capability and the host's decision are the
+/// same on both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// `VMADDR_CID_HOST:port` (Firecracker).
+    Vsock(u32),
+    /// An absolute Unix socket path inside the pod (the container driver).
+    Unix(std::path::PathBuf),
+}
+
+/// A connection to the host broker, over either transport.
+pub trait BrokerConn:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static
+{
+}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static> BrokerConn for T {}
 
 /// Host CID for vsock. Always 2 in Firecracker.
 ///
@@ -141,21 +174,13 @@ pub fn request_line(key: &[u8], envelope: &nucleus_cred_protocol::TaskRequestEnv
 
 /// Build the request line for a PERFORM — a request that the host ACT.
 ///
-/// # The `Authority` is the whole point of this signature
+/// # Guest authority is defence in depth
 ///
-/// `broker_perform`'s module docs on the host state an obligation the host
-/// cannot check: *a `PerformRequest` is composed only past a minted
-/// `DischargedBundle`*. The host applies a coarse capability check and
-/// structurally cannot see the flow state — `FlowTracker`, the session taint
-/// ceiling, the lethal-trifecta guard — that makes an egress safe or not. Those
-/// live here, in the guest.
-///
-/// So the obligation is discharged here or nowhere, and this signature is what
-/// stops it being prose. An [`Authority`] is constructible only from a
-/// `DischargedBundle`, whose constructor is private to
-/// `nucleus_ifc_kernel::discharge` — `preflight_action` is the only way to mint
-/// one, and a struct literal naming all eight obligation fields still does not
-/// compile outside that module.
+/// This client spends a guest `Authority` before composing the request. That
+/// preserves the ordinary guest policy path, but the channel signature cannot
+/// prove that a compromised guest used this function. The host evaluates its
+/// own pod policy, observations, approvals and budget before performing the
+/// resolved effect. A raw signed frame does not bypass those checks.
 ///
 /// # Why `Authority` and not `&DischargedBundle`
 ///
@@ -165,7 +190,7 @@ pub fn request_line(key: &[u8], envelope: &nucleus_cred_protocol::TaskRequestEnv
 ///
 /// * it **records** the attempt — `spend` refuses an unwitnessed authority
 ///   outright (`SpendError::Unwitnessed`), so a perform that reached the wire
-///   with no audit record is not expressible;
+///   through this helper without a guest audit record is not expressible;
 /// * it **binds the scope** — the bundle is spent at `(WebFetch, HTTPEgress)`,
 ///   the same pair a direct fetch spends, because a brokered call is HTTP egress
 ///   by exactly the definition that governs `web_fetch`. A bundle earned for a
@@ -174,6 +199,18 @@ pub fn perform_line(
     authority: portcullis_effects::authority::Authority,
     key: &[u8],
     request: &nucleus_cred_protocol::PerformRequest,
+) -> Result<String, portcullis_effects::authority::SpendError> {
+    signed_egress_line(authority, key, request)
+}
+
+/// Spend `authority` at `(WebFetch, HTTPEgress)` and only then sign `request`.
+///
+/// The one spend site for every request-to-act frame (perform and streamed),
+/// so the scope a brokered call is paid for is written once.
+fn signed_egress_line<T: serde::Serialize>(
+    authority: portcullis_effects::authority::Authority,
+    key: &[u8],
+    request: &T,
 ) -> Result<String, portcullis_effects::authority::SpendError> {
     use nucleus_ifc_kernel::{Operation, SinkClass};
     // Spent BEFORE the frame is built. A frame that exists is a frame that could
@@ -256,6 +293,214 @@ pub async fn ask(_port: u32, _line: &str) -> std::io::Result<String> {
         std::io::ErrorKind::Unsupported,
         "vsock is Linux-only; there is no credential broker on this platform",
     ))
+}
+
+// ── Streamed calls (#2696 P4) ─────────────────────────────────────────────
+//
+// A perform frame carries its whole body in one signed line, which the host
+// buffers before it can verify it, so it is bounded at 256 KiB. A model call
+// is larger and its reply streams. A streamed call signs only its open frame;
+// the body follows as bounded chunks on the same connection and the reply
+// comes back the same way (`nucleus_cred_protocol::stream`).
+
+/// Build the open frame for a STREAMED call, spending the authority.
+///
+/// The same obligation as [`perform_line`], discharged the same way: the
+/// `Authority` is spent at `(WebFetch, HTTPEgress)` before the frame exists,
+/// which records the attempt and refuses an unwitnessed or mis-scoped bundle.
+///
+/// # Errors
+/// The authority could not be spent.
+pub fn stream_open_line(
+    authority: portcullis_effects::authority::Authority,
+    key: &[u8],
+    request: &nucleus_cred_protocol::StreamRequest,
+) -> Result<String, portcullis_effects::authority::SpendError> {
+    signed_egress_line(authority, key, request)
+}
+
+/// Open a connection to the host broker for a streamed call.
+///
+/// # Errors
+/// The connection could not be made in time, or the endpoint's transport does
+/// not exist on this platform.
+pub async fn dial(endpoint: &Endpoint) -> std::io::Result<Box<dyn BrokerConn>> {
+    let connect = async {
+        match endpoint {
+            Endpoint::Vsock(port) => dial_vsock(*port).await,
+            Endpoint::Unix(path) => tokio::net::UnixStream::connect(path)
+                .await
+                .map(|stream| Box::new(stream) as Box<dyn BrokerConn>),
+        }
+    };
+    match tokio::time::timeout(REQUEST_TIMEOUT, connect).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the broker did not accept the stream within the request timeout",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn dial_vsock(port: u32) -> std::io::Result<Box<dyn BrokerConn>> {
+    tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(VMADDR_CID_HOST, port))
+        .await
+        .map(|stream| Box::new(stream) as Box<dyn BrokerConn>)
+}
+
+/// The non-Linux arm: no vsock, so no vsock broker, and an error rather than
+/// a bypass, for the reason [`ask`]'s non-Linux arm gives.
+#[cfg(not(target_os = "linux"))]
+async fn dial_vsock(_port: u32) -> std::io::Result<Box<dyn BrokerConn>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "vsock is Linux-only; there is no credential broker on this platform",
+    ))
+}
+
+/// A streamed call the host granted: its head, and the reply as it arrives.
+pub struct Relayed {
+    /// The host's head: granted, with the upstream's status and media type.
+    pub head: nucleus_cred_protocol::StreamHead,
+    /// The upstream's reply. Ends with an error, never cleanly, when the
+    /// host's end frame says the reply was not relayed whole, so a truncated
+    /// reply cannot be read as a complete one.
+    pub body: axum::body::Body,
+}
+
+/// Why a streamed call produced no reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayError {
+    /// The host refused, with its reason (coarse for policy, named for the
+    /// pod's own egress balance and size bounds).
+    Refused(String),
+    /// The host could not be talked to, or broke the framing.
+    Transport(String),
+}
+
+/// Relay one streamed call over `conn`: write `open_line`, stream `body` up as
+/// chunks, and return the host's head and a body that streams the reply.
+///
+/// The upload runs concurrently with waiting for the head, because the host
+/// may refuse part way through the upload (the pod's egress balance ran out)
+/// and the refusal must be read, not lost behind a blocked write.
+///
+/// A workload body that fails part way is NOT ended: the host then sees the
+/// connection close mid-body and aborts the upstream request, rather than
+/// completing a truncated one the upstream might act on.
+///
+/// # Errors
+/// [`RelayError`].
+pub async fn relay<C>(
+    conn: C,
+    open_line: &str,
+    body: axum::body::Body,
+) -> Result<Relayed, RelayError>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    use nucleus_cred_protocol::stream::io::{
+        Chunk, read_chunk, read_line, write_chunks, write_end,
+    };
+    use nucleus_cred_protocol::stream::{GUEST_HEAD_WAIT, GUEST_REPLY_WAIT, MAX_STREAM_LINE_BYTES};
+    use tokio::io::AsyncWriteExt;
+    use tokio_stream::StreamExt;
+
+    let (reader, mut writer) = tokio::io::split(conn);
+    writer
+        .write_all(open_line.as_bytes())
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+
+    let upload = tokio::spawn(async move {
+        let mut parts = body.into_data_stream();
+        while let Some(part) = parts.next().await {
+            let Ok(bytes) = part else {
+                return;
+            };
+            if write_chunks(&mut writer, &bytes).await.is_err() {
+                return;
+            }
+        }
+        let _ = write_end(&mut writer).await;
+    });
+
+    let mut reader = tokio::io::BufReader::new(reader);
+    let head_line = match tokio::time::timeout(
+        GUEST_HEAD_WAIT,
+        read_line(&mut reader, MAX_STREAM_LINE_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(line)) => line,
+        Ok(Err(e)) => {
+            upload.abort();
+            return Err(RelayError::Transport(e.to_string()));
+        }
+        Err(_) => {
+            upload.abort();
+            return Err(RelayError::Transport(
+                "the broker sent no answer in time".to_string(),
+            ));
+        }
+    };
+    let Ok(head) = serde_json::from_str::<nucleus_cred_protocol::StreamHead>(&head_line) else {
+        upload.abort();
+        return Err(RelayError::Transport(
+            "the credential broker sent an unreadable answer".to_string(),
+        ));
+    };
+    if !head.granted {
+        upload.abort();
+        return Err(RelayError::Refused(head.reason));
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let broke = |why: &str| std::io::Error::other(format!("the reply was cut short: {why}"));
+        loop {
+            match tokio::time::timeout(GUEST_REPLY_WAIT, read_chunk(&mut reader)).await {
+                Ok(Ok(Chunk::Data(data))) => {
+                    if tx.send(Ok(data)).await.is_err() {
+                        // The workload hung up; stop reading.
+                        return;
+                    }
+                }
+                Ok(Ok(Chunk::End)) => break,
+                Ok(Err(e)) => {
+                    let _ = tx.send(Err(broke(&e.to_string()))).await;
+                    return;
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(broke("the broker went quiet"))).await;
+                    return;
+                }
+            }
+        }
+        let end = match tokio::time::timeout(
+            GUEST_REPLY_WAIT,
+            read_line(&mut reader, MAX_STREAM_LINE_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(line)) => serde_json::from_str::<nucleus_cred_protocol::StreamEnd>(&line).ok(),
+            _ => None,
+        };
+        match end {
+            Some(end) if end.complete => {}
+            Some(end) => {
+                let _ = tx.send(Err(broke(&end.reason))).await;
+            }
+            None => {
+                let _ = tx.send(Err(broke("no end frame"))).await;
+            }
+        }
+    });
+    Ok(Relayed {
+        head,
+        body: axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+    })
 }
 
 /// Largest reply the guest will read from the host.
@@ -458,6 +703,51 @@ mod tests {
         ));
         assert_eq!(
             perform_line(authority, TEST_KEY, &perform_request()).unwrap_err(),
+            SpendError::Unwitnessed
+        );
+    }
+
+    /// A streamed call's open frame is paid for exactly as a perform is: a
+    /// witnessed egress authority signs it and leaves one receipt, and an
+    /// unwitnessed one produces no frame.
+    #[test]
+    fn a_stream_open_frame_spends_the_authority_like_a_perform() {
+        use portcullis_effects::authority::{Authority, SpendError};
+        use std::sync::Arc;
+
+        let request = nucleus_cred_protocol::StreamRequest {
+            require_approval: false,
+            approval_wait_seconds: 0,
+            operation: "WebFetch".to_string(),
+            target: "model-api".to_string(),
+            justification: "routine".to_string(),
+            nonce: "n-1".to_string(),
+            method: nucleus_cred_protocol::EgressMethod::Post,
+            path: "/complete".to_string(),
+            query: None,
+            content_type: "application/json".to_string(),
+            headers: std::collections::BTreeMap::new(),
+        };
+        let bundle = || {
+            nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
+                nucleus_ifc_kernel::Operation::WebFetch,
+                nucleus_ifc_kernel::SinkClass::HTTPEgress,
+            )
+        };
+        let log = Arc::new(portcullis_effects::receipt::ReceiptLog::new());
+        let line = stream_open_line(
+            Authority::new(bundle()).witnessed_by(Arc::clone(&log)),
+            TEST_KEY,
+            &request,
+        )
+        .expect("spendable");
+        assert!(nucleus_cred_protocol::frame::is_authentic(
+            line.trim_end(),
+            Some(TEST_KEY)
+        ));
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            stream_open_line(Authority::new(bundle()), TEST_KEY, &request).unwrap_err(),
             SpendError::Unwitnessed
         );
     }

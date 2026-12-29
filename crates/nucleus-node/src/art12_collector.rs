@@ -21,8 +21,6 @@
 
 use std::path::{Path, PathBuf};
 
-use tokio::io::AsyncWriteExt;
-
 /// Where a session's collected records live on the host.
 ///
 /// Under the node's state dir, never under the pod's work dir: this is the
@@ -67,23 +65,15 @@ pub async fn append_record(
     state_dir: &Path,
     session_id: &str,
     line: &str,
-) -> Result<(), std::io::Error> {
-    let path = session_log_path(state_dir, session_id);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut f = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .await?;
-    f.write_all(line.trim_end().as_bytes()).await?;
-    f.write_all(b"\n").await?;
-    // Flushed AND synced: an accepted record that is only in the page cache is
+) -> Result<nucleus_jsonl::Durable, std::io::Error> {
+    // One O_APPEND write per record (see `nucleus_jsonl` for the tearing this
+    // replaced), and synced: an accepted record that is only in the page cache is
     // lost by a host crash, and the pod has already been told it is safe.
-    f.flush().await?;
-    f.sync_data().await?;
-    Ok(())
+    nucleus_jsonl::append_line_synced_async(
+        session_log_path(state_dir, session_id),
+        line.to_owned(),
+    )
+    .await
 }
 
 /// What the HOST observed of a session's Article 12 records.
@@ -195,12 +185,19 @@ pub async fn art12_append(
     let sig = headers
         .get("X-Nucleus-Signature")
         .and_then(|v| v.to_str().ok());
+    // The session id on this route is the pod id (`provision_pod_env`), so the
+    // node can ask its own registry which certificate it issued this pod.
+    let expected_authority = match uuid::Uuid::parse_str(&sid) {
+        Ok(pod_id) => state.authority.certificate_fingerprint(pod_id).await,
+        Err(_) => None,
+    };
     accept(
         &state.state_dir,
         state.trust_gate.art12_secret(),
         &sid,
         sig,
         &body,
+        expected_authority,
     )
     .await
 }
@@ -222,12 +219,18 @@ pub async fn art12_append(
 /// * storage failure — reported as failure, never as success. A pod told
 ///   "accepted" for a record the host did not keep carries on believing it was
 ///   witnessed.
+/// * wrong authority — when this node issued the pod a certificate
+///   (`expected_authority`), a record that names a different fingerprint, or
+///   none, is refused (#2437). The proxy stamps the certificate it verified at
+///   boot into every record; a mismatch means the record was not produced by
+///   the kernel this node authorized.
 pub async fn accept(
     state_dir: &Path,
     secret: Option<&[u8]>,
     raw_session_id: &str,
     signature: Option<&str>,
     body: &str,
+    expected_authority: Option<[u8; 32]>,
 ) -> (axum::http::StatusCode, &'static str) {
     use axum::http::StatusCode;
 
@@ -254,9 +257,15 @@ pub async fn accept(
         tracing::warn!(%session_id, "rejected an unauthenticated Article 12 record");
         return (StatusCode::UNAUTHORIZED, "bad signature");
     }
+    if let Some(expected) = expected_authority
+        && let Err(reason) = check_authority_binding(body, &expected)
+    {
+        tracing::warn!(%session_id, reason, "rejected an Article 12 record with the wrong authority");
+        return (StatusCode::FORBIDDEN, reason);
+    }
 
     match append_record(state_dir, &session_id, body).await {
-        Ok(()) => (StatusCode::NO_CONTENT, ""),
+        Ok(kept) => record_accepted(kept, &session_log_path(state_dir, &session_id), body),
         Err(e) => {
             tracing::error!(%session_id, error = %e, "could not store an Article 12 record");
             (StatusCode::INTERNAL_SERVER_ERROR, "storage failed")
@@ -264,9 +273,112 @@ pub async fn accept(
     }
 }
 
+/// The reply that tells a pod its record is kept.
+///
+/// Built only from the [`nucleus_jsonl::Durable`] proof a synced append returns, and
+/// taking it by value, so this node cannot acknowledge a record it did not durably
+/// store. The pod carries on believing it was witnessed once it sees this.
+fn record_accepted(
+    kept: nucleus_jsonl::Durable,
+    log: &Path,
+    body: &str,
+) -> (axum::http::StatusCode, &'static str) {
+    // And only for THIS record in THIS session's log.
+    if !kept.proves(log, body) {
+        tracing::error!("an Article 12 acknowledgement was built from another record's proof");
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "storage failed",
+        );
+    }
+    (axum::http::StatusCode::NO_CONTENT, "")
+}
+
+/// Whether a shipped record names the certificate this node issued its pod.
+///
+/// The record is parsed as the shared `Art12Record` type so the check reads the
+/// same field a verifier reads (`authority.fingerprint`, inside the signed
+/// preimage), not a regex over the body.
+fn check_authority_binding(body: &str, expected: &[u8; 32]) -> Result<(), &'static str> {
+    let rec: portcullis::art12_record::Art12Record =
+        serde_json::from_str(body).map_err(|_| "record is not an Article 12 record")?;
+    match rec.authority_fingerprint() {
+        None => Err("record names no authority but this pod holds a certificate"),
+        Some(fp) if fp == hex::encode(expected) => Ok(()),
+        Some(_) => Err("record names an authority this node did not issue to this pod"),
+    }
+}
+
+/// The container driver's Article 12 provisioning: a pod-side log under the
+/// pod's data volume (never the workspace). No ship URL: a container's network
+/// namespace has no guaranteed route back to the node's listener, so — like a
+/// Firecracker pod until vsock shipping lands — the executor attests the head
+/// the POD reported. Until #2437 a container pod kept no Article 12 log at all.
+pub fn provision_container_env(env: &mut Vec<String>) {
+    env.push("NUCLEUS_TOOL_PROXY_ART12_LOG=/data/pod/art12.jsonl".to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 204 a pod reads as "your record is kept" is built only from the proof for
+    /// THAT record in THAT session's log.
+    #[tokio::test]
+    async fn an_acknowledgement_needs_the_proof_for_its_own_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = session_log_path(dir.path(), "s1");
+        let kept = append_record(dir.path(), "s1", "{\"seq\":1}")
+            .await
+            .unwrap();
+        assert_eq!(
+            record_accepted(kept, &log, "{\"seq\":2}").0,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "one record's proof acknowledged another"
+        );
+        let kept = append_record(dir.path(), "s1", "{\"seq\":3}")
+            .await
+            .unwrap();
+        assert_eq!(
+            record_accepted(kept, &log, "{\"seq\":3}").0,
+            axum::http::StatusCode::NO_CONTENT
+        );
+    }
+
+    /// Records from concurrent requests on one session must each land whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_records_never_tear_a_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Vec::new();
+        for t in 0..64 {
+            let d = dir.path().to_path_buf();
+            tasks.push(tokio::spawn(async move {
+                let line = format!(r#"{{"seq":{t},"pad":"{}"}}"#, "x".repeat(4096));
+                let _kept = append_record(&d, "s1", &line).await.unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let raw = std::fs::read_to_string(session_log_path(dir.path(), "s1")).unwrap();
+        let mut seqs: Vec<u64> = raw
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l)
+                    .unwrap_or_else(|_| panic!("a torn line: {}", &l[..l.len().min(60)]))["seq"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (0..64).collect::<Vec<u64>>());
+    }
+
+    fn receipt_key() -> [u8; 32] {
+        ring::rand::generate(&ring::rand::SystemRandom::new())
+            .expect("generate test receipt key")
+            .expose()
+    }
 
     /// **The cross-session replay, refused.** A record legitimately signed for
     /// session A must not be accepted into session B's chain. Before the
@@ -279,11 +391,11 @@ mod tests {
     /// meaningful restriction on "whose chain it lands in".
     #[test]
     fn a_record_signed_for_one_session_is_refused_by_another() {
-        let secret = b"node-wide-receipt-secret";
+        let secret = &receipt_key();
         let body = r#"{"event":"decision"}"#;
 
         let sig_for_a = {
-            use hmac::{digest::KeyInit, Hmac, Mac};
+            use hmac::{Hmac, Mac, digest::KeyInit};
             let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("key");
             mac.update(&nucleus_client::art12_signed_bytes(
                 "session-a",
@@ -337,10 +449,10 @@ mod tests {
     #[tokio::test]
     async fn records_accumulate_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        append_record(dir.path(), "s1", "{\"seq\":1}")
+        let _kept = append_record(dir.path(), "s1", "{\"seq\":1}")
             .await
             .unwrap();
-        append_record(dir.path(), "s1", "{\"seq\":2}")
+        let _kept = append_record(dir.path(), "s1", "{\"seq\":2}")
             .await
             .unwrap();
         let body = std::fs::read_to_string(session_log_path(dir.path(), "s1")).unwrap();
@@ -352,8 +464,8 @@ mod tests {
     #[tokio::test]
     async fn sessions_are_kept_apart() {
         let dir = tempfile::tempdir().unwrap();
-        append_record(dir.path(), "s1", "{\"a\":1}").await.unwrap();
-        append_record(dir.path(), "s2", "{\"b\":2}").await.unwrap();
+        let _kept = append_record(dir.path(), "s1", "{\"a\":1}").await.unwrap();
+        let _kept = append_record(dir.path(), "s2", "{\"b\":2}").await.unwrap();
         let one = std::fs::read_to_string(session_log_path(dir.path(), "s1")).unwrap();
         assert!(!one.contains("\"b\""), "s2's record leaked into s1's log");
     }
@@ -376,7 +488,8 @@ mod tests {
     #[tokio::test]
     async fn an_unsigned_record_is_refused_and_not_stored() {
         let dir = tempfile::tempdir().unwrap();
-        let (code, _) = accept(dir.path(), Some(b"k"), "s1", None, "{}").await;
+        let key = receipt_key();
+        let (code, _) = accept(dir.path(), Some(&key), "s1", None, "{}", None).await;
         assert_eq!(code, StatusCode::UNAUTHORIZED);
         assert!(
             !session_log_path(dir.path(), "s1").exists(),
@@ -390,12 +503,14 @@ mod tests {
     #[tokio::test]
     async fn a_wrongly_signed_record_is_refused() {
         let dir = tempfile::tempdir().unwrap();
+        let key = receipt_key();
         let (code, _) = accept(
             dir.path(),
-            Some(b"k"),
+            Some(&key),
             "s1",
-            Some(&sign(b"other", "s1", "{}")),
+            Some(&sign(&receipt_key(), "s1", "{}")),
             "{}",
+            None,
         )
         .await;
         assert_eq!(code, StatusCode::UNAUTHORIZED);
@@ -408,12 +523,14 @@ mod tests {
     async fn a_correctly_signed_record_is_stored() {
         let dir = tempfile::tempdir().unwrap();
         let body = "{\"seq\":1}";
+        let key = receipt_key();
         let (code, _) = accept(
             dir.path(),
-            Some(b"k"),
+            Some(&key),
             "s1",
-            Some(&sign(b"k", "s1", body)),
+            Some(&sign(&key, "s1", body)),
             body,
+            None,
         )
         .await;
         assert_eq!(code, StatusCode::NO_CONTENT);
@@ -429,7 +546,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let body = "{}";
         // Even a signature valid under the EMPTY key must not get in.
-        let (code, _) = accept(dir.path(), None, "s1", Some(&sign(b"", "s1", body)), body).await;
+        let (code, _) = accept(
+            dir.path(),
+            None,
+            "s1",
+            Some(&sign(b"", "s1", body)),
+            body,
+            None,
+        )
+        .await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!session_log_path(dir.path(), "s1").exists());
     }
@@ -439,15 +564,102 @@ mod tests {
     async fn a_traversing_session_id_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let body = "{}";
+        let key = receipt_key();
         let (code, _) = accept(
             dir.path(),
-            Some(b"k"),
+            Some(&key),
             "../escaped",
-            Some(&sign(b"k", "s1", body)),
+            Some(&sign(&key, "s1", body)),
             body,
+            None,
         )
         .await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert!(!dir.path().join("../escaped.jsonl").exists());
+    }
+
+    fn bound_record(fingerprint_hex: Option<&str>) -> String {
+        let ext = fingerprint_hex
+            .map(|fp| format!(r#","extensions":{{"authority.fingerprint":"{fp}"}}"#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"schema_version":1,"seq":1,"timestamp_unix":1,"session_id":"s","transport":"http","actor":{{"kind":"unknown"}},"operation":"run_bash","subject":"ls","verdict":"allow","gate_class":"hard","policy_checksum":"c","dlc_admission":"unprovisioned","lockdown_active":false{ext},"prev_hash":"","hash":"","signature":""}}"#
+        )
+    }
+
+    const ISSUED: [u8; 32] = [7u8; 32];
+
+    /// #2437: a record naming the certificate this node issued is stored.
+    #[tokio::test]
+    async fn a_record_naming_the_issued_authority_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = bound_record(Some(&hex::encode(ISSUED)));
+        let key = receipt_key();
+        let (code, _) = accept(
+            dir.path(),
+            Some(&key),
+            "s1",
+            Some(&sign(&key, "s1", &body)),
+            &body,
+            Some(ISSUED),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        assert!(session_log_path(dir.path(), "s1").exists());
+    }
+
+    /// A validly SIGNED record that names a certificate this node did not issue
+    /// to this pod is refused and not stored: the signature proves the pod sent
+    /// it, the fingerprint proves which kernel decided it, and they disagree.
+    #[tokio::test]
+    async fn a_record_naming_another_authority_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = bound_record(Some(&hex::encode([8u8; 32])));
+        let key = receipt_key();
+        let (code, reason) = accept(
+            dir.path(),
+            Some(&key),
+            "s1",
+            Some(&sign(&key, "s1", &body)),
+            &body,
+            Some(ISSUED),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{reason}");
+        assert!(!session_log_path(dir.path(), "s1").exists());
+    }
+
+    /// A pod that holds a certificate cannot ship records that name none: the
+    /// binding is mandatory, not best-effort, once the node has issued one.
+    #[tokio::test]
+    async fn a_record_naming_no_authority_is_refused_when_the_pod_holds_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = bound_record(None);
+        let key = receipt_key();
+        let (code, _) = accept(
+            dir.path(),
+            Some(&key),
+            "s1",
+            Some(&sign(&key, "s1", &body)),
+            &body,
+            Some(ISSUED),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(!session_log_path(dir.path(), "s1").exists());
+    }
+
+    /// The container driver keeps an Article 12 log under the pod`s data
+    /// volume, never the workspace (the proxy refuses a workspace path).
+    #[test]
+    fn container_pods_keep_an_article_12_log_outside_the_workspace() {
+        let mut env = Vec::new();
+        provision_container_env(&mut env);
+        let log = env
+            .iter()
+            .find_map(|e| e.strip_prefix("NUCLEUS_TOOL_PROXY_ART12_LOG="))
+            .expect("the container driver provisions an Article 12 log");
+        assert!(log.starts_with("/data/pod/"), "{log}");
+        assert!(!log.starts_with("/workspace"), "{log}");
     }
 }

@@ -12,16 +12,16 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    http::{header, Method, Request, StatusCode},
+    http::{Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
 use nucleus_control_plane::{
     AgentDriverRef, Destination, InputRef, JobSpec, JobState, MockJobRunner,
 };
 use nucleus_control_plane_server::{
-    build_app, registry::RunnerRegistry, state::build_demo_state, AppState,
+    AppState, build_app, registry::RunnerRegistry, state::build_demo_state,
 };
-use nucleus_envelope::{verify_bundle, Bundle, TrustAnchor};
+use nucleus_envelope::{Bundle, TrustAnchor, verify_bundle};
 use nucleus_lineage::{InMemorySink, Jwks};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -164,6 +164,120 @@ async fn submit_then_poll_then_fetch_bundle() {
     assert_eq!(report.edge_count, 5);
 }
 
+/// `GET /v1/jobs/{id}/attestation?format=…` — the standard exports, signed by
+/// the build platform's own lineage key (the key whose JWKS verifies the
+/// bundle), with the produced artifact as a subject.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_job_serves_a_platform_signed_attestation_in_every_format() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+
+    let state = fresh_state();
+    let app = build_app(state.clone());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/jobs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&sample_spec()).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let job_id = read_json(resp.into_body()).await["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    poll_until_completed(app.clone(), &job_id, 100).await;
+
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+
+    // The artifact digest the signed lineage records for this job.
+    let bundle: Bundle = serde_json::from_value(
+        read_json(get(format!("/v1/jobs/{job_id}/bundle")).await.into_body()).await,
+    )
+    .unwrap();
+    let artifact_digest = bundle
+        .envelope
+        .edges
+        .iter()
+        .find(|e| matches!(e.kind, nucleus_lineage::EdgeKind::ArtifactProduced))
+        .and_then(|e| e.child.content_hash_hex())
+        .expect("the mock runner records its artifact's digest")
+        .to_string();
+
+    let jwks = state.issuer.publish_jwks();
+    let x = URL_SAFE_NO_PAD
+        .decode(jwks["keys"][0]["x"].as_str().unwrap())
+        .unwrap();
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&x.try_into().unwrap()).unwrap();
+
+    for (format, sigstore, predicate) in [
+        (
+            "in-toto",
+            false,
+            "https://nucleus.coproduct.io/agent-provenance/v2",
+        ),
+        ("slsa", false, "https://slsa.dev/provenance/v1"),
+        (
+            "sigstore",
+            true,
+            "https://nucleus.coproduct.io/agent-provenance/v2",
+        ),
+        ("sigstore-slsa", true, "https://slsa.dev/provenance/v1"),
+    ] {
+        let resp = get(format!("/v1/jobs/{job_id}/attestation?format={format}")).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{format}");
+        let doc = read_json(resp.into_body()).await;
+        let dsse = if sigstore { &doc["dsseEnvelope"] } else { &doc };
+        let payload = B64.decode(dsse["payload"].as_str().unwrap()).unwrap();
+        let pae = nucleus_envelope::binding::pae_bytes(
+            dsse["payloadType"].as_str().unwrap(),
+            &[&payload],
+        );
+        let sig: [u8; 64] = B64
+            .decode(dsse["signatures"][0]["sig"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        ed25519_dalek::Verifier::verify(&vk, &pae, &ed25519_dalek::Signature::from_bytes(&sig))
+            .unwrap_or_else(|e| panic!("{format}: platform signature must verify: {e}"));
+        let stmt: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(stmt["predicateType"], predicate, "{format}");
+        let digests: Vec<&str> = stmt["subject"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["digest"]["sha256"].as_str().unwrap())
+            .collect();
+        assert!(
+            digests.contains(&artifact_digest.as_str()),
+            "{format}: artifact {artifact_digest} must be a subject: {digests:?}"
+        );
+    }
+
+    // An unknown or missing format is a 400, never a default.
+    for uri in [
+        format!("/v1/jobs/{job_id}/attestation?format=c2pa"),
+        format!("/v1/jobs/{job_id}/attestation"),
+    ] {
+        assert_eq!(
+            get(uri.clone()).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{uri}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_driver_returns_422() {
     let app = build_app(fresh_state());
@@ -210,6 +324,10 @@ async fn bundle_on_in_progress_job_returns_409() {
         .jobs
         .insert(JobState::Queued {
             submitted_at: chrono::Utc::now(),
+            // Planted directly, read back through an auth-disabled app: the
+            // reader is the sentinel principal, which owns only sentinel-owned
+            // jobs (ADR 0001) — exactly what an auth-disabled submission records.
+            owner: nucleus_control_plane_server::auth::UNAUTHENTICATED_SUB.to_string(),
         })
         .unwrap();
     let app = build_app(state);
@@ -354,6 +472,62 @@ async fn sse_streams_lifecycle_to_completion() {
     );
 }
 
+#[tokio::test]
+async fn sse_delivers_terminal_event_when_body_poll_is_delayed() {
+    use nucleus_control_plane_server::events::JobEvent;
+
+    let state = fresh_state();
+    let owner = nucleus_control_plane_server::auth::UNAUTHENTICATED_SUB.to_string();
+    let queued = JobState::Queued {
+        submitted_at: chrono::Utc::now(),
+        owner: owner.clone(),
+    };
+    let id = state.jobs.insert(queued.clone()).unwrap();
+    state
+        .events
+        .publish(&id, JobEvent::StateChanged { state: queued });
+    let resp = build_app(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/jobs/{id}/events/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let failed = JobState::Failed {
+        started_at: None,
+        failed_at: chrono::Utc::now(),
+        reason: "job interrupted".into(),
+        owner,
+    };
+    state.jobs.update(&id, failed.clone()).unwrap();
+    state
+        .events
+        .publish(&id, JobEvent::StateChanged { state: failed });
+    state.events.publish(
+        &id,
+        JobEvent::Closing {
+            reason: "terminal_state",
+        },
+    );
+    state.events.close(&id);
+
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        resp.into_body().collect(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .to_bytes();
+    let stream = std::str::from_utf8(&body).unwrap();
+    let (_, after_failure) = stream.split_once("\"state\":\"failed\"").expect(stream);
+    assert!(after_failure.contains("event: closing"), "{stream}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_for_unknown_job_returns_404() {
     let app = build_app(fresh_state());
@@ -406,6 +580,10 @@ async fn sse_late_subscriber_to_completed_job_gets_catchup_and_closes() {
                 bundle,
                 delivered: true,
             }),
+            // Planted directly, read back through an auth-disabled app: the
+            // reader is the sentinel principal, which owns only sentinel-owned
+            // jobs (ADR 0001) — exactly what an auth-disabled submission records.
+            owner: nucleus_control_plane_server::auth::UNAUTHENTICATED_SUB.to_string(),
         })
         .unwrap();
 
@@ -737,25 +915,25 @@ async fn idempotency_key_with_different_body_creates_new_job() {
 
 mod spiffe_auth {
     use super::*;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
-    use ed25519_dalek::{Signer as _, SigningKey, SECRET_KEY_LENGTH};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64URL};
+    use ed25519_dalek::{SECRET_KEY_LENGTH, Signer as _, SigningKey};
     use nucleus_control_plane_server::SpiffeAuthConfig;
     use nucleus_oidc_core::{Jwk, Jwks as OidcJwks};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct Signer {
+    pub(super) struct Signer {
         signing_key: SigningKey,
         kid: String,
     }
 
     impl Signer {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 signing_key: SigningKey::from_bytes(&[31u8; SECRET_KEY_LENGTH]),
                 kid: "test-kid".to_string(),
             }
         }
-        fn jwks(&self) -> OidcJwks {
+        pub(super) fn jwks(&self) -> OidcJwks {
             let vk = self.signing_key.verifying_key();
             OidcJwks {
                 keys: vec![Jwk {
@@ -771,7 +949,7 @@ mod spiffe_auth {
                 }],
             }
         }
-        fn mint(&self, sub: &str, aud: &str) -> String {
+        pub(super) fn mint(&self, sub: &str, aud: &str) -> String {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -885,6 +1063,29 @@ mod spiffe_auth {
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
     }
 
+    /// #2433 acceptance: the owner recorded on a submitted job is the
+    /// already-verified SPIFFE subject `RequireSpiffeAuth` extracted from
+    /// the caller's JWT-SVID — not something the caller supplies itself,
+    /// and not silently blank.
+    #[tokio::test]
+    async fn submitted_job_records_the_verified_caller_as_owner() {
+        let signer = Signer::new();
+        let state = auth_enabled_state(&signer);
+        let sub = "spiffe://test.nucleus.local/ns/agents/sa/coder";
+        let token = signer.mint(sub, "https://control.test/api");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/jobs")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(serde_json::to_vec(&sample_spec()).unwrap()))
+            .unwrap();
+        let resp = build_app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body = read_json(resp.into_body()).await;
+        assert_eq!(body["state"]["owner"], sub);
+    }
+
     #[tokio::test]
     async fn healthz_works_even_with_auth_enabled() {
         let signer = Signer::new();
@@ -899,5 +1100,243 @@ mod spiffe_auth {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
+
+/// Ownership scoping (#2441, ADR 0001): a job is visible and controllable
+/// ONLY to the principal that submitted it, and a different principal is
+/// answered exactly as if the job did not exist.
+mod ownership {
+    use super::*;
+    use nucleus_control_plane_server::SpiffeAuthConfig;
+
+    const AUD: &str = "https://control.test/api";
+    const CODER: &str = "spiffe://test.nucleus.local/ns/agents/sa/coder";
+    const REVIEWER: &str = "spiffe://test.nucleus.local/ns/agents/sa/reviewer";
+
+    fn auth_state(signer: &super::spiffe_auth::Signer) -> AppState {
+        let rr = RunnerRegistry::new().register("mock", Box::new(MockJobRunner));
+        let sink: Arc<dyn nucleus_lineage::LineageSink> = Arc::new(InMemorySink::new());
+        let mut s = build_demo_state(rr, sink, "test.nucleus.local", "agents", "subject")
+            .expect("build_demo_state");
+        s.spiffe_auth = Some(Arc::new(SpiffeAuthConfig::new(
+            signer.jwks(),
+            AUD,
+            "spiffe://test.nucleus.local/ns/agents/sa/",
+        )));
+        s
+    }
+
+    async fn submit_as(app: axum::Router, token: &str, idem: Option<&str>) -> (StatusCode, Value) {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/jobs")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(k) = idem {
+            b = b.header("idempotency-key", k);
+        }
+        let req = b
+            .body(Body::from(serde_json::to_vec(&sample_spec()).unwrap()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, read_json(resp.into_body()).await)
+    }
+
+    async fn status_as(app: axum::Router, token: &str, method: Method, uri: &str) -> StatusCode {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_job_is_not_found_for_any_principal_but_its_owner() {
+        let signer = super::spiffe_auth::Signer::new();
+        let app = build_app(auth_state(&signer));
+        let coder = signer.mint(CODER, AUD);
+        let reviewer = signer.mint(REVIEWER, AUD);
+
+        let (status, body) = submit_as(app.clone(), &coder, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = body["job_id"].as_str().expect("job_id").to_string();
+        assert_eq!(body["state"]["owner"], CODER);
+
+        // The owner sees it on every job-scoped route …
+        assert_eq!(
+            status_as(app.clone(), &coder, Method::GET, &format!("/v1/jobs/{id}")).await,
+            StatusCode::OK
+        );
+        // … and a different, fully authenticated principal in the same trust
+        // domain is told it does not exist — on every job route, including
+        // the mutating one and the bundle (the thing the caller paid for).
+        for (method, path) in [
+            (Method::GET, format!("/v1/jobs/{id}")),
+            (Method::GET, format!("/v1/jobs/{id}/bundle")),
+            (
+                Method::GET,
+                format!("/v1/jobs/{id}/attestation?format=in-toto"),
+            ),
+            (Method::GET, format!("/v1/jobs/{id}/events/stream")),
+            (Method::POST, format!("/v1/jobs/{id}/cancel")),
+        ] {
+            assert_eq!(
+                status_as(app.clone(), &reviewer, method.clone(), &path).await,
+                StatusCode::NOT_FOUND,
+                "{method} {path} must be not-found for a non-owner"
+            );
+        }
+        // Non-vacuity: the reviewer's token is good — it can submit its own job.
+        let (status, _) = submit_as(app.clone(), &reviewer, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // And the non-owner's cancel attempt changed nothing: the owner still
+        // sees the job in a non-cancelled state.
+        let req = Request::builder()
+            .uri(format!("/v1/jobs/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {coder}"))
+            .body(Body::empty())
+            .unwrap();
+        let body = read_json(app.oneshot(req).await.unwrap().into_body()).await;
+        assert_ne!(body["state"]["reason"], "cancelled by client request");
+    }
+
+    #[tokio::test]
+    async fn idempotency_keys_are_scoped_to_the_principal() {
+        let signer = super::spiffe_auth::Signer::new();
+        let app = build_app(auth_state(&signer));
+        let coder = signer.mint(CODER, AUD);
+        let reviewer = signer.mint(REVIEWER, AUD);
+
+        let (_, a1) = submit_as(app.clone(), &coder, Some("shared-key")).await;
+        let (_, a2) = submit_as(app.clone(), &coder, Some("shared-key")).await;
+        let (_, b1) = submit_as(app.clone(), &reviewer, Some("shared-key")).await;
+        assert_eq!(
+            a1["job_id"], a2["job_id"],
+            "same principal, same key: replay"
+        );
+        assert_ne!(
+            a1["job_id"], b1["job_id"],
+            "a different principal with the same key must NOT be handed the first job's id"
+        );
+        assert_eq!(b1["state"]["owner"], REVIEWER);
+    }
+
+    /// The gRPC surface (#2442): the interceptor-verified principal is the
+    /// owner of record, `Get` is not-found for anyone else, and a call with
+    /// no verified principal at all is refused rather than admitted.
+    mod grpc {
+        use super::*;
+        use nucleus_control_plane_server::auth::{principal_from_grpc, verify_jwt_svid};
+        use nucleus_control_plane_server::grpc::GrpcJobService;
+        use nucleus_proto::control_plane::{
+            AgentDriverRef as PbDriver, InlineInput, JobIdMessage, JobSubmission,
+            job_service_server::JobService,
+        };
+
+        fn submission() -> JobSubmission {
+            JobSubmission {
+                task: "summarize".into(),
+                policy_profile: "report-extraction".into(),
+                destination_in_response: true,
+                agent_driver: Some(PbDriver {
+                    name: "mock".into(),
+                    version: String::new(),
+                    config_json: String::new(),
+                }),
+                inline_input: Some(InlineInput {
+                    content_json: r#"{"raw":"hello"}"#.into(),
+                }),
+            }
+        }
+
+        #[tokio::test]
+        async fn get_is_not_found_for_a_non_owner_and_refused_without_a_principal() {
+            let signer = super::super::spiffe_auth::Signer::new();
+            let state = auth_state(&signer);
+            let cfg = state.spiffe_auth.clone().expect("auth enabled");
+            let coder = verify_jwt_svid(&signer.mint(CODER, AUD), &cfg).unwrap();
+            let reviewer = verify_jwt_svid(&signer.mint(REVIEWER, AUD), &cfg).unwrap();
+            let svc = GrpcJobService::new(state);
+
+            let mut submit = tonic::Request::new(submission());
+            submit.extensions_mut().insert(coder.clone());
+            let id = svc.submit(submit).await.unwrap().into_inner().job_id;
+
+            let mut as_reviewer = tonic::Request::new(JobIdMessage { job_id: id.clone() });
+            as_reviewer.extensions_mut().insert(reviewer);
+            assert_eq!(
+                svc.get(as_reviewer).await.unwrap_err().code(),
+                tonic::Code::NotFound,
+                "another principal's job is NOT FOUND, never PERMISSION_DENIED"
+            );
+
+            let mut as_coder = tonic::Request::new(JobIdMessage { job_id: id.clone() });
+            as_coder.extensions_mut().insert(coder);
+            assert_eq!(svc.get(as_coder).await.unwrap().into_inner().job_id, id);
+
+            // Mounted without the interceptor (no principal on the call): refused.
+            let bare = tonic::Request::new(JobIdMessage { job_id: id });
+            assert_eq!(
+                svc.get(bare).await.unwrap_err().code(),
+                tonic::Code::Unauthenticated
+            );
+            let bare_submit = tonic::Request::new(submission());
+            assert_eq!(
+                svc.submit(bare_submit).await.unwrap_err().code(),
+                tonic::Code::Unauthenticated
+            );
+        }
+
+        #[test]
+        fn the_interceptor_verifies_the_same_bearer_token_rest_does() {
+            let signer = super::super::spiffe_auth::Signer::new();
+            let state = auth_state(&signer);
+            let cfg = state.spiffe_auth.clone().expect("auth enabled");
+
+            let none = tonic::Request::new(());
+            assert_eq!(
+                principal_from_grpc(&none, Some(&cfg)).unwrap_err().code(),
+                tonic::Code::Unauthenticated
+            );
+            let mut basic = tonic::Request::new(());
+            basic
+                .metadata_mut()
+                .insert("authorization", "Basic abc".parse().unwrap());
+            assert_eq!(
+                principal_from_grpc(&basic, Some(&cfg)).unwrap_err().code(),
+                tonic::Code::Unauthenticated
+            );
+            let mut wrong_aud = tonic::Request::new(());
+            let bad = format!("Bearer {}", signer.mint(CODER, "https://other/api"));
+            wrong_aud
+                .metadata_mut()
+                .insert("authorization", bad.parse().unwrap());
+            assert_eq!(
+                principal_from_grpc(&wrong_aud, Some(&cfg))
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            let mut good = tonic::Request::new(());
+            let ok = format!("Bearer {}", signer.mint(CODER, AUD));
+            good.metadata_mut()
+                .insert("authorization", ok.parse().unwrap());
+            let p = principal_from_grpc(&good, Some(&cfg)).unwrap();
+            assert_eq!(p.sub(), CODER);
+            assert!(p.authenticated());
+            assert_eq!(p.trust_domain().as_deref(), Some("test.nucleus.local"));
+            assert!(p.owns(CODER) && !p.owns(REVIEWER));
+
+            // Auth disabled (insecure-dev only): the sentinel, which owns only
+            // sentinel-owned jobs — stated, not accidental.
+            let sentinel = principal_from_grpc(&none, None).unwrap();
+            assert!(!sentinel.authenticated());
+            assert!(sentinel.owns("<unauthenticated>") && !sentinel.owns(CODER));
+            assert_eq!(sentinel.trust_domain(), None);
+        }
     }
 }

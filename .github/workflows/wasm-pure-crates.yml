@@ -37,6 +37,14 @@ on:
   merge_group:
   workflow_dispatch:
 
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -46,26 +54,61 @@ env:
 jobs:
   wasm-build:
     name: cargo build --target wasm32-unknown-unknown (pure crates)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      # `paths:` under `merge_group:` parses and is then IGNORED by GitHub, so
+      # the scoping declared above holds on pull_request and is silently dropped
+      # in the merge queue -- where speculative batches multiply it by the queue
+      # depth. This restores the declared intent for merge_group only; the
+      # PATTERN is DERIVED from the paths above and ci/merge-group-scope-parity.sh
+      # fails if they ever disagree.
+      - name: Is this change in scope?
+        id: scope
+        env:
+          # Never interpolate ${{ }} into a run script (zizmor hardening).
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.merge_group.head_sha }}
+          PATTERN: '^\.github/workflows/wasm\-pure\-crates\.yml$|^Cargo\.lock$|^crates/nucleus\-creditworthiness/|^crates/nucleus\-econ\-kernels/|^crates/nucleus\-eval/|^crates/nucleus\-externality/|^crates/nucleus\-oracle/|^crates/nucleus\-recompute/|^crates/nucleus\-rubric\-olog/|^crates/nucleus\-rubric/|^crates/nucleus\-witness\-olog/'
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "merge_group" ]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ -z "${BASE:-}" ] || [ -z "${HEAD:-}" ]; then
+            # Fail OPEN: an unknown range must run, never skip.
+            echo "relevant=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # Check the diff before matching paths. A failed diff must run the
+          # build, and a rename out of scope must still count as a removal.
+          if ! changed_paths="$(git -c core.quotePath=false diff --name-only --no-renames "$BASE" "$HEAD")"; then
+            echo "::warning::Could not compare merge-group revisions. Running the Wasm build."
+            echo "relevant=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if grep -qE -- "$PATTERN" <<< "$changed_paths"; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"; echo "in scope -- running."
+          else
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+            echo "nothing in this merge group matches; skipping the expensive steps."
+          fi
 
       - name: Add wasm32 target
+        if: steps.scope.outputs.relevant == 'true'
         run: rustup target add wasm32-unknown-unknown
 
-      - name: Cache cargo + target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Restore Rust dependencies for the Wasm build
+        if: steps.scope.outputs.relevant == 'true'
+        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2.9.1
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: wasm-pure-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            wasm-pure-${{ runner.os }}-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build pure crates for wasm32
+        if: steps.scope.outputs.relevant == 'true'
         run: |
           cargo build --locked --target wasm32-unknown-unknown \
             -p nucleus-rubric \

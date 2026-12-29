@@ -81,10 +81,13 @@ use crate::receipt_chain::{ReceiptChain, VerdictReceipt};
 use crate::token::SessionProvenance;
 use crate::{ActionTerm, PreflightContext, PreflightResult, PreflightVerdict};
 
+/// Two-phase consent: approvals are looked at by the gates, spent only on `Allow`.
+mod consent;
 #[cfg(feature = "dlc")]
 mod dlc;
 /// IFC flow gate (poison + tainted-outbound denial) — extends `impl Kernel`.
 mod ifc;
+pub use ifc::{EffectDecision, TaintHold, WorkspaceReview};
 
 /// A single decision made by the kernel.
 ///
@@ -188,6 +191,8 @@ impl Verdict {
 /// warning policy (caught by `cargo hack --each-feature`).
 #[cfg(feature = "crypto")]
 mod declassify_authority;
+#[cfg(feature = "crypto")]
+pub use declassify_authority::VerifiedDeclassification;
 /// Reason an operation was denied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -209,6 +214,13 @@ pub enum DenyReason {
     PathBlocked {
         /// The blocked path.
         path: String,
+        /// WHICH restriction refused it, when the lattice could say.
+        ///
+        /// Optional and `serde(default)` because `DenyReason` is a tagged wire
+        /// format: a payload written before this field existed must still
+        /// deserialize rather than becoming an error at a security boundary.
+        #[cfg_attr(feature = "serde", serde(default))]
+        denial: Option<crate::path::PathDenial>,
     },
     /// The command is blocked by command restrictions.
     CommandBlocked {
@@ -270,9 +282,11 @@ pub enum DenyReason {
     },
     /// Delegation constraint violation.
     ///
-    /// The operation (typically `SpawnAgent`) is denied because the session's
-    /// delegation constraints forbid it — expired, depth exhausted, or sink
-    /// class not in scope.
+    /// Retained for verdict classification (`gate_class`) and receipts. The
+    /// in-kernel `SpawnAgent` gate that produced it — `set_delegation`, never
+    /// armed on a live path — was removed in the certificate convergence:
+    /// depth, expiry and sink scope are enforced by the certificate chain at
+    /// mint (`LatticeCertificate::mint_child`) and verify time instead.
     DelegationDenied {
         /// Human-readable detail about which constraint was violated.
         detail: String,
@@ -361,6 +375,56 @@ pub enum ApprovalSource {
     },
 }
 
+/// Why a [`DecisionToken`] could not be redeemed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedeemError {
+    /// The decision authorises a different operation than the one being done.
+    ScopeMismatch {
+        /// What the decision authorises.
+        authorised: Operation,
+        /// What the effect is.
+        performing: Operation,
+    },
+    /// The decision was taken against permissions other than the ones in force.
+    StalePermissions {
+        /// Checksum of the permissions the decision was taken against.
+        decided_under: String,
+        /// Checksum of the permissions the effect would run under.
+        executing_under: String,
+    },
+}
+
+impl std::fmt::Display for RedeemError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        /// First eight hex characters: enough to tell two digests apart in a
+        /// message a human reads. The full digest belongs in the trace.
+        fn short(d: &str) -> &str {
+            d.get(..8).unwrap_or(d)
+        }
+        match self {
+            Self::ScopeMismatch {
+                authorised,
+                performing,
+            } => write!(
+                f,
+                "decision authorises {authorised:?}, this effect is {performing:?}"
+            ),
+            Self::StalePermissions {
+                decided_under,
+                executing_under,
+            } => write!(
+                f,
+                "decision was taken against permissions {} but this effect runs under {}: \
+                 a decision does not carry across a change of policy",
+                short(decided_under),
+                short(executing_under)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RedeemError {}
+
 /// Proof that Kernel::decide() returned Allow.
 ///
 /// This token is:
@@ -370,25 +434,81 @@ pub enum ApprovalSource {
 ///
 /// Only Kernel::decide() can create this token. Kani proof
 /// `proof_decision_token_unforgeable` verifies no other construction path exists.
+///
+/// The only way to USE one is [`DecisionToken::redeem`], which checks both
+/// that the decision authorises this operation and that it was taken against
+/// the permissions now in force.
 #[must_use = "DecisionToken must be consumed by executing the authorized operation"]
 pub struct DecisionToken {
     /// The operation this token authorizes.
     pub(crate) operation: Operation,
     /// The decision sequence number for audit correlation.
     pub(crate) sequence: u64,
+    /// Checksum of the effective permissions this decision was taken against.
+    ///
+    /// The affine discipline on this type proves a token cannot be used TWICE.
+    /// It proves nothing about whether the token is still TRUE: the consume-side
+    /// check compared two `Operation`s and never consulted the state the
+    /// decision was made under. A token decided against one policy could be
+    /// redeemed under another.
+    ///
+    /// Carrying the fingerprint makes that answerable at the redeem site without
+    /// threading the kernel there. It is the first step of a validity interval,
+    /// and the honest name for what it bounds: not elapsed time, but whether the
+    /// thing the decision depended on is the thing being executed under.
+    pub(crate) permissions: String,
     /// Prevents external construction.
     _seal: (),
 }
 
 impl DecisionToken {
-    /// The operation this token authorizes.
-    pub fn operation(&self) -> Operation {
-        self.operation
+    /// Consume this token to perform `performing` under `executing_under`.
+    ///
+    /// The only public way to use a `DecisionToken`, and it checks both things a
+    /// redeemer must check:
+    ///
+    /// * **scope** — the decision authorises the operation being performed;
+    /// * **currency** — the decision was taken against the very permissions the
+    ///   effect is about to run under.
+    ///
+    /// Taking `self` by value makes this the token's single use, so the affine
+    /// discipline and the two checks are one event rather than three things a
+    /// call site is trusted to do in order. A new effect method cannot read the
+    /// token without performing them: there is nothing else to call.
+    ///
+    /// # Errors
+    ///
+    /// [`RedeemError::ScopeMismatch`] when the decision authorises a different
+    /// operation; [`RedeemError::StalePermissions`] when it was taken against a
+    /// different policy.
+    pub fn redeem(self, executing_under: &str, performing: Operation) -> Result<(), RedeemError> {
+        if self.operation != performing {
+            return Err(RedeemError::ScopeMismatch {
+                authorised: self.operation,
+                performing,
+            });
+        }
+        if self.permissions != executing_under {
+            return Err(RedeemError::StalePermissions {
+                decided_under: self.permissions,
+                executing_under: executing_under.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// The decision sequence number for audit correlation.
     pub fn sequence(&self) -> u64 {
         self.sequence
+    }
+
+    /// Checksum of the effective permissions this decision was taken against.
+    ///
+    /// A redeemer compares this with the permissions it is about to execute
+    /// under, and refuses on a mismatch.
+    #[must_use]
+    pub fn permissions(&self) -> &str {
+        &self.permissions
     }
 }
 
@@ -451,6 +571,9 @@ pub struct Kernel {
     /// lattice allows an operation, the isolation level can deny it
     /// (e.g., network operations in an airgapped environment).
     isolation: IsolationLattice,
+    /// What the operator declared about the workspace; immutable for the
+    /// session, like `isolation` ([`WorkspaceReview`]).
+    workspace: WorkspaceReview,
     /// Append-only session trace.
     trace: Vec<Decision>,
     /// Next sequence number.
@@ -538,14 +661,6 @@ pub struct Kernel {
     // `flow_graph` (`FlowGraph::release_burn_ledger`) so BOTH mint policies — the
     // Ed25519 token here and the keyless k-of-n memory path, which has no kernel —
     // burn against the SAME shared ledger. See `kernel/declassify_authority.rs`.
-    /// Optional delegation constraints for this session.
-    ///
-    /// When present, `SpawnAgent` operations are checked against scope,
-    /// depth, and expiry before being allowed. Set via [`Kernel::set_delegation`].
-    delegation: Option<portcullis_core::delegation::DelegationConstraints>,
-    /// Current delegation depth — incremented each time a `SpawnAgent`
-    /// operation is allowed. Used with `delegation.can_delegate_further()`.
-    delegation_depth: u32,
     /// Certificate sink scope — restricts which paths, hosts, and git refs
     /// the delegated agent can target.
     ///
@@ -609,6 +724,7 @@ impl Kernel {
             effective: initial,
             initial_hash,
             isolation,
+            workspace: WorkspaceReview::Unreviewed,
             trace: Vec::new(),
             next_seq: 0,
             consumed_usd: Decimal::ZERO,
@@ -625,8 +741,6 @@ impl Kernel {
             #[cfg(feature = "dlc")]
             dlc_admission: None,
             enterprise: None,
-            delegation: None,
-            delegation_depth: 0,
             sink_scope: None,
             #[cfg(feature = "crypto")]
             trusted_public_keys: Vec::new(),
@@ -663,6 +777,7 @@ impl Kernel {
             effective: initial,
             initial_hash,
             isolation,
+            workspace: WorkspaceReview::Unreviewed,
             trace: Vec::new(),
             next_seq: 0,
             consumed_usd: Decimal::ZERO,
@@ -679,8 +794,6 @@ impl Kernel {
             #[cfg(feature = "dlc")]
             dlc_admission: None,
             enterprise: None,
-            delegation: None,
-            delegation_depth: 0,
             sink_scope: None,
             #[cfg(feature = "crypto")]
             trusted_public_keys: Vec::new(),
@@ -880,11 +993,17 @@ impl Kernel {
     /// The flow graph is always active; this method provides precise
     /// per-action flow checking via causal parents. The cached `flow_label`
     /// is updated from the inserted graph node's propagated label.
+    ///
+    /// `parents` names each parent's role (#3459): the action's authority
+    /// comes from its `control` parents alone — the instruction sources — and
+    /// every other label dimension from all of them. An action with no
+    /// control parent has no authority, so a write, exec or publish is
+    /// refused. See [`crate::flow_graph::FlowGraph::insert_action`].
     pub fn decide_with_parents(
         &mut self,
         operation: Operation,
         subject: &str,
-        parents: &[u64],
+        parents: crate::flow_graph::ActionParents<'_>,
     ) -> (Decision, Option<DecisionToken>) {
         let graph = &mut self.flow_graph;
 
@@ -991,14 +1110,14 @@ impl Kernel {
         let now = chrono::Utc::now().timestamp() as u64;
         let provenance = SessionProvenance {
             certificate_fingerprint,
-            root_identity: verified.root_identity.clone(),
-            leaf_identity: verified.leaf_identity.clone(),
-            chain_depth: verified.chain_depth,
+            root_identity: verified.root_identity().to_string(),
+            leaf_identity: verified.leaf_identity().to_string(),
+            chain_depth: verified.chain_depth(),
         };
-        let initial_hash = verified.effective.checksum();
+        let initial_hash = verified.effective().checksum();
         // Capture sink scope before moving effective permissions.
         // A fully-unrestricted scope (all vecs empty) is stored as None.
-        let scope = verified.sink_scope;
+        let scope = verified.sink_scope().clone();
         let sink_scope = if scope.allowed_paths.is_empty()
             && scope.allowed_hosts.is_empty()
             && scope.allowed_git_refs.is_empty()
@@ -1009,9 +1128,10 @@ impl Kernel {
         };
         Self {
             session_id: Uuid::new_v4(),
-            effective: verified.effective,
+            effective: verified.effective().clone(),
             initial_hash,
             isolation: IsolationLattice::localhost(),
+            workspace: WorkspaceReview::Unreviewed,
             trace: Vec::new(),
             next_seq: 0,
             consumed_usd: Decimal::ZERO,
@@ -1028,8 +1148,6 @@ impl Kernel {
             #[cfg(feature = "dlc")]
             dlc_admission: None,
             enterprise: None,
-            delegation: None,
-            delegation_depth: 0,
             sink_scope,
             #[cfg(feature = "crypto")]
             trusted_public_keys: Vec::new(),
@@ -1053,12 +1171,12 @@ impl Kernel {
         let now = chrono::Utc::now().timestamp() as u64;
         let provenance = SessionProvenance {
             certificate_fingerprint,
-            root_identity: verified.root_identity.clone(),
-            leaf_identity: verified.leaf_identity.clone(),
-            chain_depth: verified.chain_depth,
+            root_identity: verified.root_identity().to_string(),
+            leaf_identity: verified.leaf_identity().to_string(),
+            chain_depth: verified.chain_depth(),
         };
-        let initial_hash = verified.effective.checksum();
-        let scope = verified.sink_scope;
+        let initial_hash = verified.effective().checksum();
+        let scope = verified.sink_scope().clone();
         let sink_scope = if scope.allowed_paths.is_empty()
             && scope.allowed_hosts.is_empty()
             && scope.allowed_git_refs.is_empty()
@@ -1069,9 +1187,10 @@ impl Kernel {
         };
         Self {
             session_id: Uuid::new_v4(),
-            effective: verified.effective,
+            effective: verified.effective().clone(),
             initial_hash,
             isolation,
+            workspace: WorkspaceReview::Unreviewed,
             trace: Vec::new(),
             next_seq: 0,
             consumed_usd: Decimal::ZERO,
@@ -1088,8 +1207,6 @@ impl Kernel {
             #[cfg(feature = "dlc")]
             dlc_admission: None,
             enterprise: None,
-            delegation: None,
-            delegation_depth: 0,
             sink_scope,
             #[cfg(feature = "crypto")]
             trusted_public_keys: Vec::new(),
@@ -1098,6 +1215,19 @@ impl Kernel {
             signing_key: None,
             receipt_chain: None,
         }
+    }
+
+    /// [`Self::from_certificate`] for a pod whose operator declared its
+    /// workspace ([`WorkspaceReview`], ADR 0014 §10). The only constructor that
+    /// can state [`WorkspaceReview::ReviewGated`].
+    pub fn from_certificate_in_workspace(
+        verified: VerifiedPermissions,
+        certificate_fingerprint: [u8; 32],
+        workspace: WorkspaceReview,
+    ) -> Self {
+        let mut kernel = Self::from_certificate(verified, certificate_fingerprint);
+        kernel.workspace = workspace;
+        kernel
     }
 
     /// The core decision function. Complete mediation.
@@ -1134,9 +1264,22 @@ impl Kernel {
         operation: Operation,
         subject: &str,
     ) -> (Decision, Option<DecisionToken>) {
+        self.decide_held(operation, subject, ifc::TaintExit::Closed)
+    }
+
+    /// [`Self::decide`], with what to do once every check but approval passes.
+    fn decide_held(
+        &mut self,
+        operation: Operation,
+        subject: &str,
+        exit: ifc::TaintExit,
+    ) -> (Decision, Option<DecisionToken>) {
         let pre_hash = self.effective.checksum();
         let pre_exposure_count = self.exposure.count();
         let contributed_label = exposure_core::classify_operation(operation);
+        // Approvals the gates below find are reserved here, and spent only by
+        // `record_allow` — so every refusal leaves them unspent (#3443).
+        let mut draw = consent::ConsentDraw::new(operation);
 
         // 0. Isolation minimum check — does runtime isolation meet policy requirement?
         if let Some(ref minimum) = self.effective.minimum_isolation {
@@ -1189,79 +1332,6 @@ impl Kernel {
                 false,
                 false,
             );
-        }
-
-        // 2b. Delegation constraint check (for SpawnAgent operations).
-        //
-        // When delegation constraints are set, SpawnAgent is gated on:
-        //   a) Expiry — is the delegation still valid?
-        //   b) Depth — can this session delegate further?
-        //   c) Scope — is AgentSpawn in the allowed sink classes?
-        if operation == Operation::SpawnAgent {
-            if let Some(ref delegation) = self.delegation {
-                let now_unix = now.timestamp() as u64;
-
-                // a) Expiry check
-                if !delegation.is_valid(now_unix) {
-                    return self.record_with_exposure(
-                        operation,
-                        subject,
-                        Verdict::Deny(DenyReason::DelegationDenied {
-                            detail: format!(
-                                "delegation expired at {} (now={})",
-                                delegation.expires_at, now_unix,
-                            ),
-                        }),
-                        &pre_hash,
-                        pre_exposure_count,
-                        contributed_label,
-                        false,
-                        false,
-                    );
-                }
-
-                // b) Depth check
-                if !delegation.can_delegate_further(self.delegation_depth) {
-                    return self.record_with_exposure(
-                        operation,
-                        subject,
-                        Verdict::Deny(DenyReason::DelegationDenied {
-                            detail: format!(
-                                "delegation depth exhausted: current_depth={}, max={}",
-                                self.delegation_depth, delegation.max_delegation_depth,
-                            ),
-                        }),
-                        &pre_hash,
-                        pre_exposure_count,
-                        contributed_label,
-                        false,
-                        false,
-                    );
-                }
-
-                // c) Scope check — AgentSpawn must be in allowed_sinks
-                if !delegation
-                    .scope
-                    .allowed_sinks
-                    .contains(&portcullis_core::SinkClass::AgentSpawn)
-                {
-                    return self.record_with_exposure(
-                        operation,
-                        subject,
-                        Verdict::Deny(DenyReason::DelegationDenied {
-                            detail: format!(
-                                "AgentSpawn not in delegation scope (allowed: {:?})",
-                                delegation.scope.allowed_sinks,
-                            ),
-                        }),
-                        &pre_hash,
-                        pre_exposure_count,
-                        contributed_label,
-                        false,
-                        false,
-                    );
-                }
-            }
         }
 
         // 3. Capability level check
@@ -1364,8 +1434,8 @@ impl Kernel {
                     );
                 }
                 RuleVerdict::RequiresApproval => {
-                    // Check if there's a pre-granted approval
-                    if !self.consume_approval(operation) {
+                    // Reserve, do not spend: the checks below can still refuse.
+                    if !self.reserve(&mut draw, consent::ConsentGate::Policy) {
                         return self.record_with_exposure(
                             operation,
                             subject,
@@ -1408,17 +1478,24 @@ impl Kernel {
         }
 
         // 4. Path check (for file operations)
-        if is_path_operation(operation)
-            && !self
-                .effective
+        // Ask WHY rather than WHETHER: `deny_reason` is the same decision
+        // procedure `can_access` is a view of, so this neither changes the
+        // verdict nor adds a second check -- it keeps the evidence the lattice
+        // already computed instead of discarding it.
+        let path_denial = if is_path_operation(operation) {
+            self.effective
                 .paths
-                .can_access(std::path::Path::new(subject))
-        {
+                .deny_reason(std::path::Path::new(subject))
+        } else {
+            None
+        };
+        if let Some(denial) = path_denial {
             return self.record_with_exposure(
                 operation,
                 subject,
                 Verdict::Deny(DenyReason::PathBlocked {
                     path: subject.to_string(),
+                    denial: Some(denial),
                 }),
                 &pre_hash,
                 pre_exposure_count,
@@ -1492,27 +1569,23 @@ impl Kernel {
             *flow_label = flow_label.join(intrinsic);
         }
 
-        // 7. Static approval check (obligations from lattice structure)
-        if self.effective.requires_approval(operation) {
-            if self.consume_approval(operation) {
-                // Approved — record exposure from this allowed operation
-                self.exposure = exposure_core::apply_record(&self.exposure, operation);
-                let state_uninhabitable =
-                    !ExposureSet::empty().is_uninhabitable() && self.exposure.is_uninhabitable();
-                if operation == Operation::SpawnAgent && self.delegation.is_some() {
-                    self.delegation_depth += 1;
-                }
-                return self.record_with_exposure(
-                    operation,
-                    subject,
-                    Verdict::Allow,
-                    &pre_hash,
-                    pre_exposure_count,
-                    contributed_label,
-                    state_uninhabitable,
-                    false,
-                );
-            }
+        // 6b. An action held for an approval of itself (#3255): no count of
+        // pre-granted approvals discharges it, so it never reaches step 7.
+        if exit == ifc::TaintExit::ActionBoundApproval {
+            let (count, label) = (pre_exposure_count, contributed_label);
+            let held = Verdict::RequiresApproval;
+            return self.record_with_exposure(
+                operation, subject, held, &pre_hash, count, label, false, true,
+            );
+        }
+
+        // 7. Static approval check (obligations from lattice structure). The
+        // same question a policy rule asks at 3d, so it shares that approval;
+        // and an approval found here no longer returns `Allow` — the exposure
+        // gate below still runs (#3443).
+        if self.effective.requires_approval(operation)
+            && !self.reserve(&mut draw, consent::ConsentGate::Policy)
+        {
             return self.record_with_exposure(
                 operation,
                 subject,
@@ -1534,28 +1607,10 @@ impl Kernel {
         // This ensures exfil ops remain gated for the entire session once
         // the uninhabitable_state has been reached, not just at the transition point.
         let projected = exposure_core::project_exposure(&self.exposure, operation);
-        if (self.exposure.is_uninhabitable() || projected.is_uninhabitable())
-            && is_exfil_operation(operation)
-        {
-            // Check if there's a pre-granted approval
-            if self.consume_approval(operation) {
-                let pre_complete = self.exposure.is_uninhabitable();
-                self.exposure = exposure_core::apply_record(&self.exposure, operation);
-                let newly_completed = !pre_complete && self.exposure.is_uninhabitable();
-                if operation == Operation::SpawnAgent && self.delegation.is_some() {
-                    self.delegation_depth += 1;
-                }
-                return self.record_with_exposure(
-                    operation,
-                    subject,
-                    Verdict::Allow,
-                    &pre_hash,
-                    pre_exposure_count,
-                    contributed_label,
-                    newly_completed,
-                    true,
-                );
-            }
+        let gated = (self.exposure.is_uninhabitable() || projected.is_uninhabitable())
+            && is_exfil_operation(operation);
+        // Its own approval, on top of any static one reserved above (#3443).
+        if gated && !self.reserve(&mut draw, consent::ConsentGate::Exposure) {
             return self.record_with_exposure(
                 operation,
                 subject,
@@ -1568,26 +1623,9 @@ impl Kernel {
             );
         }
 
-        // All checks passed — record exposure and allow
-        let pre_complete = self.exposure.is_uninhabitable();
-        self.exposure = exposure_core::apply_record(&self.exposure, operation);
-        let state_uninhabitable = !pre_complete && self.exposure.is_uninhabitable();
-
-        // Increment delegation depth when a SpawnAgent is allowed.
-        if operation == Operation::SpawnAgent && self.delegation.is_some() {
-            self.delegation_depth += 1;
-        }
-
-        self.record_with_exposure(
-            operation,
-            subject,
-            Verdict::Allow,
-            &pre_hash,
-            pre_exposure_count,
-            contributed_label,
-            state_uninhabitable,
-            false,
-        )
+        // All checks passed: the one `Allow`, which spends what was reserved.
+        let (count, label) = (pre_exposure_count, contributed_label);
+        self.record_allow(draw, subject, &pre_hash, count, label, gated)
     }
 
     /// Decide a typed [`ActionTerm`] by preflighting it, then lowering to the
@@ -1598,14 +1636,21 @@ impl Kernel {
     /// `Operation + subject` kernel path. The resulting [`Decision`] carries
     /// the serialized term and preflight result for audit/replay.
     pub fn decide_term(&mut self, term: ActionTerm) -> (Decision, Option<DecisionToken>) {
+        self.decide_term_held(term, ifc::TaintExit::Closed)
+    }
+
+    fn decide_term_held(
+        &mut self,
+        term: ActionTerm,
+        exit: ifc::TaintExit,
+    ) -> (Decision, Option<DecisionToken>) {
         let operation = term.operation();
         let subject = term.subject().to_string();
         let preflight =
             crate::action_term::preflight_action(&term, &PreflightContext::new(&self.effective));
 
-        #[allow(deprecated)] // decide_term delegates to decide; this is the migration bridge
         let (mut decision, token) = match preflight.verdict {
-            PreflightVerdict::Pass => self.decide(operation, &subject),
+            PreflightVerdict::Pass => self.decide_held(operation, &subject, exit),
             PreflightVerdict::RequiresApproval => {
                 let pre_hash = self.effective.checksum();
                 let pre_exposure_count = self.exposure.count();
@@ -1679,65 +1724,7 @@ impl Kernel {
             return denied;
         }
 
-        // DLC-D verified admission (`kernel::dlc`): deny-narrowing, inert
-        // until `set_dlc_admission` provisions credentials.
-        #[cfg(feature = "dlc")]
-        if let Some(denied) = self.dlc_admission_gate(&term) {
-            return denied;
-        }
-
-        // Only the Cedar consult below uses `operation`; bind it under the same
-        // cfg so non-cedar feature combos don't trip `-D unused-variables`.
-        #[cfg(feature = "cedar")]
-        let operation = term.operation();
-
-        // Cedar policy consult (#1634): after the IFC check, if a Cedar policy is
-        // loaded, deny any operation Cedar does not `permit`. Uses the session's
-        // current flow label (integrity/authority/confidentiality) as context.
-        // No policy loaded ⇒ skipped entirely (default-on feature is inert here).
-        #[cfg(feature = "cedar")]
-        if let Some(ref cedar) = self.cedar_evaluator {
-            let label = self.flow_label.unwrap_or_else(|| {
-                portcullis_core::IFCLabel::user_prompt(chrono::Utc::now().timestamp() as u64)
-            });
-            let subject = term.subject().to_string();
-            let result = cedar.evaluate(
-                &self.session_id.to_string(),
-                operation,
-                &subject,
-                label.integrity,
-                label.authority,
-                label.confidentiality,
-            );
-            if !result.is_allowed() {
-                let pre_hash = self.effective.checksum();
-                let pre_exposure_count = self.exposure.count();
-                let contributed_label = exposure_core::classify_operation(operation);
-                let detail = if result.reasons.is_empty() {
-                    "no matching Cedar `permit` rule (default deny)".to_string()
-                } else {
-                    result.reasons.join(", ")
-                };
-                tracing::warn!(?operation, subject, %detail, "Cedar denied operation");
-                let (mut decision, token) = self.record_with_exposure(
-                    operation,
-                    &subject,
-                    Verdict::Deny(DenyReason::CedarDenied { detail }),
-                    &pre_hash,
-                    pre_exposure_count,
-                    contributed_label,
-                    false,
-                    false,
-                );
-                decision.action_term = Some(term.clone());
-                if let Some(last) = self.trace.last_mut() {
-                    last.action_term = Some(term);
-                }
-                return (decision, token);
-            }
-        }
-
-        self.decide_term(term)
+        self.decide_term_past_flow(term, ifc::TaintExit::Closed)
     }
 
     /// Load a Cedar policy that gates every subsequent decision through
@@ -1816,10 +1803,18 @@ impl Kernel {
         Ok(self.effective.budget.max_cost_usd - self.consumed_usd)
     }
 
+    /// Return a reservation made with [`Self::charge`] that never became
+    /// spend (a sub-pod the node refused to create). Saturates at zero.
+    pub fn refund(&mut self, cost_usd: Decimal) {
+        if cost_usd > Decimal::ZERO {
+            self.consumed_usd = (self.consumed_usd - cost_usd).max(Decimal::ZERO);
+        }
+    }
+
     /// Grant pre-approval for an operation (with a count).
     ///
-    /// The approval is consumed by [`Kernel::decide`] when the operation
-    /// requires approval and an approval is available.
+    /// [`Kernel::decide`] spends approvals only when its verdict is `Allow`:
+    /// one for a policy rule or obligation, one for the exposure gate.
     pub fn grant_approval(&mut self, operation: Operation, count: u32) {
         let entry = self.approvals.entry(operation).or_insert(0);
         *entry = entry.saturating_add(count);
@@ -1891,34 +1886,6 @@ impl Kernel {
         self.enterprise.as_ref()
     }
 
-    /// Set delegation constraints for this session.
-    ///
-    /// When set, `SpawnAgent` operations are checked against:
-    /// 1. **Expiry** — `is_valid(now)` rejects expired delegations
-    /// 2. **Depth** — `can_delegate_further(depth)` rejects exhausted chains
-    /// 3. **Scope** — `allowed_sinks` must contain `AgentSpawn`
-    ///
-    /// Must be called before the first `decide()` — delegation constraints
-    /// are immutable for the session lifetime.
-    pub fn set_delegation(
-        &mut self,
-        constraints: portcullis_core::delegation::DelegationConstraints,
-    ) {
-        self.delegation = Some(constraints);
-    }
-
-    /// Get the delegation constraints, if set.
-    pub fn delegation(&self) -> Option<&portcullis_core::delegation::DelegationConstraints> {
-        self.delegation.as_ref()
-    }
-
-    /// Get the current delegation depth.
-    ///
-    /// Starts at 0 and increments each time a `SpawnAgent` operation is allowed.
-    pub fn delegation_depth(&self) -> u32 {
-        self.delegation_depth
-    }
-
     /// Get the certificate sink scope, if set.
     ///
     /// Present when the kernel was created from a delegation certificate
@@ -1966,6 +1933,11 @@ impl Kernel {
     /// Get the runtime isolation level.
     pub fn isolation(&self) -> &IsolationLattice {
         &self.isolation
+    }
+
+    /// What the operator declared about the workspace.
+    pub fn workspace(&self) -> WorkspaceReview {
+        self.workspace
     }
 
     /// Get the current runtime exposure accumulator.
@@ -2045,9 +2017,21 @@ impl Kernel {
         self.next_seq += 1;
 
         let token = if matches!(verdict, Verdict::Allow) {
+            // NORMALIZED, not `post_hash`. The kernel decides against
+            // `self.effective` as written; an executor enforces
+            // `policy.clone().normalize()`, and `normalize` is not the identity —
+            // it applies the uninhabitable-state constraint, which ADDS approval
+            // obligations. So the two sides hold different values of the same
+            // policy, and comparing the raw checksum would refuse every token
+            // for a policy that normalization changes.
+            //
+            // Computed only on the Allow branch, so the deny path does not pay
+            // for it, and `normalize` is idempotent (`permission_normalize_is_
+            // idempotent`) so an already-normalized policy costs a clone.
             Some(DecisionToken {
                 operation,
                 sequence: seq,
+                permissions: self.effective.clone().normalize().checksum(),
                 _seal: (),
             })
         } else {
@@ -2124,17 +2108,6 @@ impl Kernel {
 
         self.trace.push(decision.clone());
         (decision, token)
-    }
-
-    /// Try to consume one pre-granted approval for the operation.
-    fn consume_approval(&mut self, operation: Operation) -> bool {
-        if let Some(count) = self.approvals.get_mut(&operation) {
-            if *count > 0 {
-                *count -= 1;
-                return true;
-            }
-        }
-        false
     }
 }
 

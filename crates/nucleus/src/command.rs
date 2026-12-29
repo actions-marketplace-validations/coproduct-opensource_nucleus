@@ -33,12 +33,12 @@ use portcullis::{
 // would be `E0038`. `ShellEffect` (sync) is still needed in scope for the
 // `spawn_checked` call. Under `feature = "async"`, `AsyncShellSpawnEffect` must
 // also be in scope to name `run_argv_async` on the concrete handle.
-use portcullis_effects::authority::Authority;
 #[cfg(feature = "async")]
 use portcullis_effects::AsyncShellSpawnEffect;
-use portcullis_effects::{production_effects_concrete, PolicyEnforced, RealEffects, ShellEffect};
+use portcullis_effects::authority::Authority;
+use portcullis_effects::{PolicyEnforced, RealEffects, ShellEffect, production_effects_concrete};
 
-use crate::hardening::HostSandbox;
+use crate::hardening::ChildConfinement;
 
 const MIN_EXEC_COST_USD: f64 = 0.000001;
 
@@ -79,16 +79,42 @@ pub enum ContainmentMode {
     /// Explicit developer opt-in to bare host execution (Tier-1 `--local`).
     /// Attests only `localhost()` isolation; emits an audit warning on use.
     /// A policy that requires anything stronger will fail closed.
+    ///
+    /// "Bare" means no namespace or seccomp confinement, never root: a root
+    /// runtime's child still drops to
+    /// [`DEFAULT_CHILD_UID`](crate::DEFAULT_CHILD_UID) (owner decision,
+    /// 2026-10-02). Only a non-root runtime's child runs at the runtime's uid,
+    /// and only with [`UnsandboxedOptIn::Explicit`](crate::UnsandboxedOptIn)
+    /// (the tool-proxy's `--unsandboxed`); without it every spawn is refused
+    /// with [`NucleusError::UnsandboxedNotOptedIn`].
     Unsandboxed,
-    /// Linux host hardening via a `pre_exec` hook (no-new-privs + rlimits today;
-    /// seccomp/landlock are a tracked follow-up). Attests a strengthened *file*
+    /// Linux host hardening via a `pre_exec` hook: no-new-privs, rlimits and the
+    /// workload syscall filter ([`SyscallFilter::WorkloadDenylist`](crate::SyscallFilter),
+    /// #2696 P3b); Landlock is a tracked follow-up (P3c). Attests a strengthened *file*
     /// dimension only; on non-Linux this mode fails closed with
     /// `HardeningUnavailable`. Cannot satisfy `sandboxed()`/`microvm()` policies.
+    ///
+    /// A root runtime's child also drops to
+    /// [`DEFAULT_CHILD_UID`](crate::DEFAULT_CHILD_UID) (owner decision,
+    /// 2026-10-02); a non-root one self-restricts at the runtime's uid.
     HostHardened,
     /// The Executor is itself running inside a managed microVM guest (the VM is
     /// the boundary). Attests `microvm()`. Must only be declared when the process
     /// is provably inside the sandbox (e.g. the tool-proxy's enforced
-    /// `SandboxProof` at startup). No in-process hardening is applied.
+    /// `SandboxProof` at startup).
+    ///
+    /// The VM is the boundary against the HOST, not against the runtime: in
+    /// the guest the tool-proxy is PID 1 and root and holds every pod secret in
+    /// its environment. So each child drops to the workload uid
+    /// ([`DEFAULT_CHILD_UID`](crate::DEFAULT_CHILD_UID)) and is hardened, by
+    /// the same [`ChildConfinement`](crate::ChildConfinement) the workload
+    /// launch uses, the workload syscall filter included. It used to get
+    /// nothing, and ran as guest root.
+    ///
+    /// Only a root runtime can drop. A non-root runtime under this mode
+    /// refuses every spawn with
+    /// [`NucleusError::ChildSeparationUnavailable`] rather than running the
+    /// child at its own uid (#3120).
     MicroVM,
 }
 
@@ -125,8 +151,40 @@ pub struct Executor<'a> {
     /// Isolation the policy demands (`effective_minimum_isolation`); the achieved
     /// containment must meet this or the spawn is refused (most-paranoid #2).
     required_isolation: IsolationLattice,
+    /// Checksum of the permissions this executor runs under.
+    ///
+    /// A `DecisionToken` carries the checksum of the permissions it was decided
+    /// against, and `run` refuses a token whose checksum is not this one. Before
+    /// this, the redeem-side check compared two `Operation`s and consulted no
+    /// state at all, so a token decided under one policy was redeemable under
+    /// any other.
+    permissions: String,
     /// The declared containment posture. Default fails closed.
     containment: ContainmentMode,
+    /// The operator's opt-in to the bare host tier. `Absent` unless declared
+    /// ([`Self::allow_unsandboxed_local`], [`Self::with_unsandboxed_opt_in`]):
+    /// a non-root `Unsandboxed` executor without it refuses every spawn.
+    unsandboxed_opt_in: crate::UnsandboxedOptIn,
+    /// The node operator's waiver of Landlock for a kernel that lacks it
+    /// (#2696 P3c). `Absent` unless declared ([`Self::with_landlock_waiver`]):
+    /// a `MicroVM` executor on such a kernel then refuses every spawn.
+    landlock_waiver: crate::LandlockWaiver,
+    /// The ceiling on every child's resource limits (#2572). The node ceiling
+    /// unless the pod's own is given ([`Self::with_rlimit_policy`]); a policy
+    /// can only lower it, so the unset case is the loosest a child can get,
+    /// never unlimited.
+    rlimit_policy: crate::RlimitPolicy,
+    /// The syscall classes every child is denied beyond the workload denylist
+    /// (#2907), derived from the pod's lattice. Derived from this executor's
+    /// own lattice with [`portcullis::NetworkEgress::Declared`] unless the
+    /// pod's is given ([`Self::with_seccomp_policy`]): a caller that has not
+    /// said its pod has no egress keeps the internet socket, and the lattice's
+    /// exec denial applies either way.
+    seccomp_policy: portcullis::SeccompPolicy,
+    /// Whether this executor's children may write the sandbox root, read off
+    /// the same normalized lattice as everything above (#2907). Not settable:
+    /// the policy decides it, so no caller can widen it.
+    workspace_writes: crate::WorkspaceWrites,
     /// The sealed effects home (B1) that *both* the synchronous and the async
     /// spawns delegate to. Held as the **concrete** `PolicyEnforced<RealEffects>`
     /// (from [`production_effects_concrete`]), not a trait object, for one
@@ -153,6 +211,7 @@ impl<'a> Executor<'a> {
         budget: &'a AtomicBudget,
     ) -> Self {
         let normalized = policy.clone().normalize();
+        let permissions = normalized.checksum();
         // The required isolation is the policy's declared minimum; absent any
         // requirement it resolves to the weakest level (localhost = "no requirement").
         let required_isolation = normalized.effective_minimum_isolation();
@@ -165,6 +224,9 @@ impl<'a> Executor<'a> {
         let effects = Arc::new(production_effects_concrete(core_capabilities(
             &normalized.capabilities,
         )));
+        let seccomp_policy =
+            portcullis::SeccompPolicy::derive(&normalized, portcullis::NetworkEgress::Declared);
+        let workspace_writes = crate::WorkspaceWrites::of(&normalized, sandbox.root_path());
         Self {
             capabilities: normalized.capabilities,
             obligations: normalized.obligations,
@@ -176,9 +238,29 @@ impl<'a> Executor<'a> {
             approver: None,
             allowed_env: BTreeMap::new(),
             required_isolation,
+            permissions,
             containment: ContainmentMode::Unconfigured,
+            unsandboxed_opt_in: crate::UnsandboxedOptIn::Absent,
+            landlock_waiver: crate::LandlockWaiver::Absent,
+            rlimit_policy: crate::RlimitPolicy::node_ceiling(),
+            seccomp_policy,
+            workspace_writes,
             effects,
         }
+    }
+
+    /// Deny every child the syscall classes the pod's lattice derives (#2907).
+    #[must_use]
+    pub fn with_seccomp_policy(mut self, policy: portcullis::SeccompPolicy) -> Self {
+        self.seccomp_policy = policy;
+        self
+    }
+
+    /// Bound every child's resource limits by the pod's policy (#2572).
+    #[must_use]
+    pub fn with_rlimit_policy(mut self, policy: crate::RlimitPolicy) -> Self {
+        self.rlimit_policy = policy;
+        self
     }
 
     /// Explicitly opt into bare host execution (Tier-1 `nucleus run --local`).
@@ -186,9 +268,34 @@ impl<'a> Executor<'a> {
     /// This is the conscious, audited downgrade: the spawned process is a normal
     /// host child with only env/cwd scoping. It attests `localhost()` isolation,
     /// so any policy requiring stronger isolation will still fail closed.
+    ///
+    /// The name IS the explicit opt-in: it declares the mode and
+    /// [`UnsandboxedOptIn::Explicit`](crate::UnsandboxedOptIn::Explicit)
+    /// together. [`Self::with_containment`] with `Unsandboxed` alone does not,
+    /// and a non-root runtime then refuses every spawn by name.
     #[must_use]
     pub fn allow_unsandboxed_local(mut self) -> Self {
         self.containment = ContainmentMode::Unsandboxed;
+        self.unsandboxed_opt_in = crate::UnsandboxedOptIn::Explicit;
+        self
+    }
+
+    /// Carry the operator's bare-tier opt-in (the tool-proxy's
+    /// `--unsandboxed`) to the confinement decision. Meaningful only under
+    /// `Unsandboxed` on a non-root runtime; it grants nothing elsewhere.
+    #[must_use]
+    pub fn with_unsandboxed_opt_in(mut self, opt_in: crate::UnsandboxedOptIn) -> Self {
+        self.unsandboxed_opt_in = opt_in;
+        self
+    }
+
+    /// Carry the node operator's Landlock waiver (the tool-proxy's
+    /// `--workload-without-landlock`) to the confinement decision. Meaningful
+    /// only under `MicroVM` on a kernel below Landlock ABI 2; it cannot turn
+    /// an enforceable ruleset off.
+    #[must_use]
+    pub fn with_landlock_waiver(mut self, waiver: crate::LandlockWaiver) -> Self {
+        self.landlock_waiver = waiver;
         self
     }
 
@@ -355,9 +462,9 @@ impl<'a> Executor<'a> {
     ///   close it with `Stdio::null()`.
     ///
     /// The invariant hardening is threaded through `run_argv`: the environment
-    /// allowlist as `&self.allowed_env`, and — under
-    /// [`ContainmentMode::HostHardened`] — `HostSandbox::harden_std` as the
-    /// injected `harden` hook (`None` reproduces the un-hardened spawn).
+    /// allowlist as `&self.allowed_env`, and the executor's
+    /// [`ChildConfinement`] as the injected `harden` hook — always `Some`, for
+    /// every containment mode, so there is no un-hardened branch to take.
     ///
     /// Keeping all three public methods routed through this one function lets the
     /// executor-proof gate require an `Authority` as the final parameter
@@ -366,6 +473,10 @@ impl<'a> Executor<'a> {
     /// un-preflighted spawn is a compile error rather than a runtime check. The
     /// bundle is a sealed 7-witness proof that only `preflight_action` can mint;
     /// it is now threaded on into `run_argv` (the sealed home requires it too).
+    /// Every synchronous spawn, inside the execute-on-consume guard: the watched
+    /// files are snapshotted before the child runs and any change it made is
+    /// reverted and refused after it exits, whatever its exit status
+    /// (`consume_guard`).
     fn spawn_checked(
         &self,
         program: &str,
@@ -373,13 +484,77 @@ impl<'a> Executor<'a> {
         cwd: &std::path::Path,
         stdin_data: Option<&str>,
         authority: Authority,
+    ) -> Result<Output> {
+        // Decided BEFORE anything is snapshotted or spawned, and handed to the
+        // spawn by value: `spawn_unguarded` cannot be called without one.
+        let confinement = self.child_confinement()?;
+        self.hand_over_workspace(confinement);
+        let before = crate::consume_guard::Snapshot::take(self.sandbox.root_dir())?;
+        let result = self.spawn_unguarded(program, args, cwd, stdin_data, confinement, authority);
+        let reverted = before.revert_changes(self.sandbox.root_dir())?;
+        if !reverted.is_empty() {
+            let command = std::iter::once(program)
+                .chain(args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Err(crate::consume_guard::refusal(&command, &reverted));
+        }
+        result.map_err(NucleusError::from)
+    }
+
+    /// How every child this executor spawns is confined — asked of the one
+    /// decider ([`ChildConfinement::for_containment`]), never re-derived here.
+    ///
+    /// # Errors
+    /// [`NucleusError::IsolationNotConfigured`] when no posture was declared.
+    pub fn child_confinement(&self) -> Result<ChildConfinement> {
+        ChildConfinement::for_containment(
+            self.containment,
+            self.unsandboxed_opt_in,
+            self.landlock_waiver,
+        )
+    }
+
+    /// Give the sandbox root to a dropped child's uid so it can enter and
+    /// write its working directory — the same best-effort step the workload
+    /// launch takes for its work dir. Not the security control (the drop is);
+    /// a read-only scratch legitimately refuses it.
+    fn hand_over_workspace(&self, confinement: ChildConfinement) {
+        if let Err(e) = confinement.hand_over(self.sandbox.root_path()) {
+            tracing::warn!(
+                root = %self.sandbox.root_path().display(),
+                error = %e,
+                "could not hand the sandbox root to the child uid; the child runs \
+                 without ownership of it (expected when the scratch is read-only)"
+            );
+        }
+    }
+
+    fn spawn_unguarded(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &std::path::Path,
+        stdin_data: Option<&str>,
+        confinement: ChildConfinement,
+        authority: Authority,
     ) -> io::Result<Output> {
-        // Under HostHardened, hand the sealed home `HostSandbox::harden_std` as
-        // the pre-spawn hook; otherwise `None` (un-hardened spawn). The concrete
-        // hardening lives in this crate, so it is injected as a callback.
-        let harden: Option<&(dyn Fn(&mut Command) + Send + Sync)> = (self.containment
-            == ContainmentMode::HostHardened)
-            .then_some(&HostSandbox::harden_std as &(dyn Fn(&mut Command) + Send + Sync));
+        // The hook is ALWAYS installed: there is no `None` to forget. Under
+        // MicroVM the child leaves the runtime's (root) uid exactly as the
+        // workload does; `hardening.rs` has the table.
+        // The ruleset's failure, named, before the spawn turns it into an errno.
+        confinement
+            .preflight_filesystem(&self.workspace_writes)
+            .map_err(io::Error::other)?;
+        // The limits are the policy's, as evidence, decided before the fork.
+        // The hook's `SpawnHardening` answer has no receipt to go to here.
+        let rlimits = self.rlimit_policy.at_ceiling();
+        let syscalls = self.seccomp_policy;
+        let writes = self.workspace_writes.clone();
+        let hook = move |cmd: &mut Command| {
+            let _ = confinement.apply(cmd, rlimits, syscalls, &writes);
+        };
+        let harden: Option<&(dyn Fn(&mut Command) + Send + Sync)> = Some(&hook);
 
         // Delegate to the sealed home. `stdin_data` (an `Option<&str>`) becomes
         // `Option<&[u8]>` via `str::as_bytes` — the child receives the exact same
@@ -404,14 +579,10 @@ impl<'a> Executor<'a> {
     pub fn run(
         &self,
         command: &str,
-        decision: &DecisionToken,
+        decision: DecisionToken,
         authority: Authority,
     ) -> Result<Output> {
-        debug_assert_eq!(
-            decision.operation(),
-            Operation::RunBash,
-            "DecisionToken operation mismatch"
-        );
+        decision.redeem(&self.permissions, Operation::RunBash)?;
         // Fail-closed isolation gate: refuse unless containment is declared and
         // meets the policy's required isolation (most-paranoid #2).
         self.enforce_isolation()?;
@@ -426,12 +597,8 @@ impl<'a> Executor<'a> {
             reason: "malformed command (unbalanced quotes)".into(),
         })?;
 
-        if args.is_empty() {
-            return Err(NucleusError::CommandDenied {
-                command: command.to_string(),
-                reason: "empty command".into(),
-            });
-        }
+        // The ONE argv predicate both spawn boundaries apply (#2573).
+        refuse_bad_argv(&args, command)?;
 
         // Check capability level
         self.check_capability(command, &args, None)?;
@@ -465,7 +632,7 @@ impl<'a> Executor<'a> {
     pub fn status(
         &self,
         command: &str,
-        decision: &DecisionToken,
+        decision: DecisionToken,
         authority: Authority,
     ) -> Result<ExitStatus> {
         let output = self.run(command, decision, authority)?;
@@ -479,33 +646,59 @@ impl<'a> Executor<'a> {
     ///
     /// Requires an `Authority` (mint via `preflight_action`, then wrap). This is
     /// the executor-proof gate: an un-preflighted spawn is a *compile* error, not a
-    /// runtime check. The following omits the proof and does **not** compile
-    /// (mirrors the sealed-bundle `compile_fail` doctest in
-    /// `nucleus_ifc_kernel::discharge`):
+    /// runtime check.
+    ///
+    /// ## Why the snippet below passes the wrong number of arguments on purpose
+    ///
+    /// This doctest used to omit the last argument entirely:
+    ///
+    /// ```ignore
+    /// let _ = executor.run_args(args, None, None, dt);   // four arguments
+    /// ```
+    ///
+    /// and its comment claimed the snippet failed because "the sealed proof is
+    /// missing". **It did not.** Compiled directly, that snippet reports
+    ///
+    /// ```text
+    /// error[E0061]: this method takes 5 arguments but 4 arguments were supplied
+    /// ```
+    ///
+    /// — measured, not inferred. `compile_fail` passes when a snippet fails for
+    /// ANY reason, so an arity error satisfied it exactly as well as a missing
+    /// authority would: the test would have stayed green if the fifth parameter
+    /// were `verbose: bool`. It pinned the arity of the signature and nothing
+    /// about authorisation (ADR 0007 D-3, and I-1 — a gate whose green is
+    /// indistinguishable from vacuity). The comment also named
+    /// `&DischargedBundle`, a parameter this signature has not had for some time.
+    ///
+    /// So the snippet now supplies the right NUMBER of arguments and the wrong
+    /// KIND, which makes the failure a type error about `Authority` specifically:
     ///
     /// ```compile_fail
     /// use nucleus::Executor;
     /// use nucleus::portcullis::kernel::DecisionToken;
     ///
     /// fn un_preflighted_spawn(executor: &Executor, args: &[String], dt: &DecisionToken) {
-    ///     // No trailing `&DischargedBundle` — the sealed proof is missing, so
-    ///     // this call cannot be typed. There is no way to spawn without one.
-    ///     let _ = executor.run_args(args, None, None, dt);
+    ///     // Right arity, no authority. `()` is not an `Authority`, and an
+    ///     // `Authority` cannot be conjured — `Authority::new` takes a sealed
+    ///     // `DischargedBundle` whose constructor is private to discharge.
+    ///     let _ = executor.run_args(args, None, None, dt, ());
     /// }
     /// ```
+    ///
+    /// Established by perturbation rather than assumed, the discipline the
+    /// `Authority` doctests in `portcullis-effects` already document: pass a real
+    /// `Authority` as that fifth argument and the snippet COMPILES, so the failure
+    /// does depend on the authority and on nothing else.
     pub fn run_args(
         &self,
         args: &[String],
         stdin: Option<&str>,
         directory: Option<&str>,
-        decision: &DecisionToken,
+        decision: DecisionToken,
         authority: Authority,
     ) -> Result<Output> {
-        debug_assert_eq!(
-            decision.operation(),
-            Operation::RunBash,
-            "DecisionToken operation mismatch"
-        );
+        decision.redeem(&self.permissions, Operation::RunBash)?;
         self.run_args_internal(args, stdin, directory, None, authority)
     }
 
@@ -515,15 +708,11 @@ impl<'a> Executor<'a> {
         args: &[String],
         stdin: Option<&str>,
         directory: Option<&str>,
-        decision: &DecisionToken,
+        decision: DecisionToken,
         approval: &ApprovalToken,
         authority: Authority,
     ) -> Result<Output> {
-        debug_assert_eq!(
-            decision.operation(),
-            Operation::RunBash,
-            "DecisionToken operation mismatch"
-        );
+        decision.redeem(&self.permissions, Operation::RunBash)?;
         self.run_args_internal(args, stdin, directory, Some(approval), authority)
     }
 
@@ -543,12 +732,8 @@ impl<'a> Executor<'a> {
             guard.check()?;
         }
 
-        if args.is_empty() {
-            return Err(NucleusError::CommandDenied {
-                command: String::new(),
-                reason: "empty command".into(),
-            });
-        }
+        // The ONE argv predicate both spawn boundaries apply (#2573).
+        refuse_bad_argv(args, &args.join(" "))?;
 
         // Build a display string for logging/auditing (not for execution)
         let display_command = args.join(" ");
@@ -600,22 +785,17 @@ impl<'a> Executor<'a> {
         };
 
         self.spawn_checked(program, program_args, &work_dir, stdin_data, authority)
-            .map_err(Into::into)
     }
 
     /// Execute a command with an approval token for approval-gated operations.
     pub fn run_with_approval(
         &self,
         command: &str,
-        decision: &DecisionToken,
+        decision: DecisionToken,
         approval: &ApprovalToken,
         authority: Authority,
     ) -> Result<Output> {
-        debug_assert_eq!(
-            decision.operation(),
-            Operation::RunBash,
-            "DecisionToken operation mismatch"
-        );
+        decision.redeem(&self.permissions, Operation::RunBash)?;
         // Fail-closed isolation gate (most-paranoid #2).
         self.enforce_isolation()?;
         // Check temporal constraints
@@ -629,12 +809,8 @@ impl<'a> Executor<'a> {
             reason: "malformed command (unbalanced quotes)".into(),
         })?;
 
-        if args.is_empty() {
-            return Err(NucleusError::CommandDenied {
-                command: command.to_string(),
-                reason: "empty command".into(),
-            });
-        }
+        // The ONE argv predicate both spawn boundaries apply (#2573).
+        refuse_bad_argv(&args, command)?;
 
         // Check capability level (with approval token)
         self.check_capability(command, &args, Some(approval))?;
@@ -677,14 +853,10 @@ impl<'a> Executor<'a> {
         &self,
         command: &str,
         timeout: Duration,
-        decision: &DecisionToken,
+        decision: DecisionToken,
         authority: Authority,
     ) -> Result<Output> {
-        debug_assert_eq!(
-            decision.operation(),
-            Operation::RunBash,
-            "DecisionToken operation mismatch"
-        );
+        decision.redeem(&self.permissions, Operation::RunBash)?;
         // Fail-closed isolation gate (most-paranoid #2).
         self.enforce_isolation()?;
         // Check temporal constraints
@@ -698,12 +870,8 @@ impl<'a> Executor<'a> {
             reason: "malformed command (unbalanced quotes)".into(),
         })?;
 
-        if args.is_empty() {
-            return Err(NucleusError::CommandDenied {
-                command: command.to_string(),
-                reason: "empty command".into(),
-            });
-        }
+        // The ONE argv predicate both spawn boundaries apply (#2573).
+        refuse_bad_argv(&args, command)?;
 
         // Check capability level
         self.check_capability(command, &args, None)?;
@@ -734,15 +902,11 @@ impl<'a> Executor<'a> {
         &self,
         command: &str,
         timeout: Duration,
-        decision: &DecisionToken,
+        decision: DecisionToken,
         approval: &ApprovalToken,
         authority: Authority,
     ) -> Result<Output> {
-        debug_assert_eq!(
-            decision.operation(),
-            Operation::RunBash,
-            "DecisionToken operation mismatch"
-        );
+        decision.redeem(&self.permissions, Operation::RunBash)?;
         // Fail-closed isolation gate (most-paranoid #2).
         self.enforce_isolation()?;
         // Check temporal constraints
@@ -756,12 +920,8 @@ impl<'a> Executor<'a> {
             reason: "malformed command (unbalanced quotes)".into(),
         })?;
 
-        if args.is_empty() {
-            return Err(NucleusError::CommandDenied {
-                command: command.to_string(),
-                reason: "empty command".into(),
-            });
-        }
+        // The ONE argv predicate both spawn boundaries apply (#2573).
+        refuse_bad_argv(&args, command)?;
 
         // Check capability level (with approval token)
         self.check_capability(command, &args, Some(approval))?;
@@ -794,8 +954,8 @@ impl<'a> Executor<'a> {
     /// impossible — the trait is not dyn-compatible). The sealed home reproduces
     /// the previous inline builder exactly: `env_clear` + `envs(allowed_env)`,
     /// piped stdout/stderr, `Stdio::null()` stdin (the timeout paths never feed
-    /// stdin, so `None` is passed), `kill_on_drop(true)`, the host-hardening hook
-    /// under [`ContainmentMode::HostHardened`], and `tokio::time::timeout` around
+    /// stdin, so `None` is passed), `kill_on_drop(true)`, the executor's
+    /// [`ChildConfinement`] as the hook, and `tokio::time::timeout` around
     /// the wait.
     ///
     /// Behavior is preserved byte-for-byte, including the error mapping: the
@@ -811,18 +971,28 @@ impl<'a> Executor<'a> {
         timeout: Duration,
         authority: Authority,
     ) -> Result<Output> {
-        // Under HostHardened, hand the sealed home `HostSandbox::harden_tokio` as
-        // the pre-spawn hook; otherwise `None` (un-hardened spawn). Mirrors the
-        // synchronous `spawn_checked` harden-injection, on `tokio::process`.
-        let harden: Option<&(dyn Fn(&mut tokio::process::Command) + Send + Sync)> =
-            (self.containment == ContainmentMode::HostHardened).then_some(
-                &HostSandbox::harden_tokio as &(dyn Fn(&mut tokio::process::Command) + Send + Sync),
-            );
+        // The same confinement as the synchronous spawn, on `tokio::process`.
+        let confinement = self.child_confinement()?;
+        confinement.preflight_filesystem(&self.workspace_writes)?;
+        self.hand_over_workspace(confinement);
+        let rlimits = self.rlimit_policy.at_ceiling();
+        let syscalls = self.seccomp_policy;
+        let writes = self.workspace_writes.clone();
+        let hook = move |cmd: &mut tokio::process::Command| {
+            let _ = confinement.apply(cmd.as_std_mut(), rlimits, syscalls, &writes);
+        };
+        let harden: Option<&(dyn Fn(&mut tokio::process::Command) + Send + Sync)> = Some(&hook);
+
+        // The execute-on-consume guard, as on the synchronous path: a timed-out
+        // command can have written before it was killed, so the comparison runs
+        // on every outcome.
+        let before = crate::consume_guard::Snapshot::take(self.sandbox.root_dir())?;
 
         // The previous inline spawn used `Stdio::null()` for stdin (no input), so
         // pass `None`. `Some(timeout)` asks the sealed home to wrap the wait in
         // `tokio::time::timeout`.
-        self.effects
+        let result = self
+            .effects
             .run_argv_async(
                 program,
                 program_args,
@@ -842,7 +1012,16 @@ impl<'a> Executor<'a> {
                 } else {
                     NucleusError::from(e)
                 }
-            })
+            });
+        let reverted = before.revert_changes(self.sandbox.root_dir())?;
+        if !reverted.is_empty() {
+            let command = std::iter::once(program)
+                .chain(program_args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Err(crate::consume_guard::refusal(&command, &reverted));
+        }
+        result
     }
 
     /// Check if the command requires a certain capability level.
@@ -852,6 +1031,21 @@ impl<'a> Executor<'a> {
         args: &[String],
         approval: Option<&ApprovalToken>,
     ) -> Result<()> {
+        let Some(key) = self.consent_required(command, args)? else {
+            return Ok(());
+        };
+        match approval {
+            Some(token) if token.matches(&key) => Ok(()),
+            Some(_) => Err(NucleusError::InvalidApproval { operation: key }),
+            None => Err(NucleusError::ApprovalRequired { operation: key }),
+        }
+    }
+
+    /// The approval running `args` needs here, if any: `Some(key)` when this
+    /// executor will ask for one, `None` when it will not. Refuses a `Never`
+    /// capability outright. The ONE decider for both [`Self::check_capability`]
+    /// and [`Self::consent`] (ADR 0007 G-1).
+    fn consent_required(&self, command: &str, args: &[String]) -> Result<Option<String>> {
         // Determine required capability based on command type
         let (operation, capability_name, level) = if is_git_push_command(args) {
             (Operation::GitPush, "git_push", self.capabilities.git_push)
@@ -879,23 +1073,29 @@ impl<'a> Executor<'a> {
             });
         }
 
-        if self.obligations.requires(operation) {
-            if let Some(token) = approval {
-                if token.matches(command) {
-                    Ok(())
-                } else {
-                    Err(NucleusError::InvalidApproval {
-                        operation: command.to_string(),
-                    })
-                }
-            } else {
-                Err(NucleusError::ApprovalRequired {
-                    operation: command.to_string(),
-                })
-            }
-        } else {
-            Ok(())
-        }
+        // The command executor used to key approvals on the RAW COMMAND
+        // (`echo hello`) — no operation at all, and so a third vocabulary
+        // beside the kernel's and the sandbox's. Measured on a live pod: the
+        // kernel deferred `RunBash echo nucleus-agency`, a person approved
+        // exactly that, and this gate then asked for `echo nucleus-agency` and
+        // refused the retry as unapproved. Same defect as #2406, one layer
+        // over. One name, from `approval::approval_key`.
+        Ok(self
+            .obligations
+            .requires(operation)
+            .then(|| crate::approval::approval_key(operation, command)))
+    }
+
+    /// Which approval [`Self::run_args`] will ask for before running `args`:
+    /// `Some(key)` when this executor will ask, `None` when it will not. It
+    /// refuses now what the run would refuse at its argv and capability
+    /// checks. It asks no approver and spends nothing, so a caller can collect
+    /// every approval the run needs and spend them together immediately
+    /// before it (#3446).
+    pub fn consent(&self, args: &[String]) -> Result<Option<String>> {
+        let display_command = args.join(" ");
+        refuse_bad_argv(args, &display_command)?;
+        self.consent_required(&display_command, args)
     }
 
     fn max_duration_for_run(&self) -> Option<Duration> {
@@ -948,6 +1148,20 @@ fn program_basename(prog: &str) -> &str {
 }
 
 /// Check if the command is a git push operation.
+/// Refuse a malformed argv with the shared predicate (`portcullis_effects::argv`),
+/// as a `CommandDenied` whose reason carries the shared prefix. This is the
+/// executor's half of the parity with `RealEffects::run_argv`, which applies
+/// the same function to the same argv and refuses with the same message —
+/// see `tests::argv_parity`.
+fn refuse_bad_argv(args: &[String], display: &str) -> Result<()> {
+    portcullis_effects::argv::split_and_check(args)
+        .map(|_| ())
+        .map_err(|rejection| NucleusError::CommandDenied {
+            command: display.to_string(),
+            reason: rejection.message(),
+        })
+}
+
 fn is_git_push_command(args: &[String]) -> bool {
     args.len() >= 2 && program_basename(&args[0]) == "git" && args[1] == "push"
 }
@@ -963,857 +1177,5 @@ fn is_pr_command(args: &[String]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Path-qualified git/gh must classify by operation, not slip into `run_bash`.
-    /// Before the basename fix the three path-qualified asserts RED (`/usr/bin/git
-    /// push` has args[0]="/usr/bin/git" != "git"), so a `git_push=Never` policy with
-    /// `run_bash` open is bypassed by path-qualifying the binary.
-    #[test]
-    fn path_qualified_git_ops_are_classified() {
-        assert!(is_git_push_command(&["/usr/bin/git".into(), "push".into()]));
-        assert!(is_git_commit_command(&[
-            "/usr/bin/git".into(),
-            "commit".into()
-        ]));
-        assert!(is_pr_command(&[
-            "/usr/local/bin/gh".into(),
-            "pr".into(),
-            "create".into()
-        ]));
-        // Baseline unchanged.
-        assert!(is_git_push_command(&["git".into(), "push".into()]));
-        // No false positive: a different program whose basename isn't `git`.
-        assert!(!is_git_push_command(&["mygit".into(), "push".into()]));
-    }
-    use crate::budget::AtomicBudget;
-    use crate::sandbox::Sandbox;
-    // Sanctioned cross-crate test-only bundle: runs a real `preflight_action` on a
-    // known-good term. This is the only supported way for out-of-module tests to
-    // obtain a sealed `DischargedBundle` (the constructor is private to discharge).
-    use nucleus_ifc_kernel::discharge::test_helpers::bundle_for;
-    use nucleus_ifc_kernel::{Operation, SinkClass};
-
-    /// Every test in this module drives the SHELL executor, so its bundle must be
-    /// one earned for running a shell — not the generic write-scoped helper.
-    ///
-    /// This is the point of the scope check rather than an obstacle to it: a
-    /// bundle discharged for WriteFiles/WorkspaceWrite does not authorise
-    /// RunBash/BashExec, and `require_scope` refuses it. Before the check existed
-    /// these tests passed with a bundle earned for a different action entirely,
-    /// which is exactly the confused-deputy shape the check closes.
-    fn allowed_bundle() -> nucleus_ifc_kernel::discharge::DischargedBundle {
-        bundle_for(Operation::RunBash, SinkClass::BashExec)
-    }
-    use portcullis::kernel::Kernel;
-    use portcullis::BudgetLattice;
-    use rust_decimal::Decimal;
-    use tempfile::tempdir;
-
-    fn test_policy() -> PermissionLattice {
-        let mut policy = PermissionLattice::default();
-        policy.capabilities.read_files = CapabilityLevel::Never;
-        policy.capabilities.run_bash = CapabilityLevel::LowRisk;
-        policy.capabilities.web_fetch = CapabilityLevel::Never;
-        policy.capabilities.web_search = CapabilityLevel::Never;
-        policy.obligations = Obligations::default();
-        policy.commands = CommandLattice::permissive();
-        policy
-    }
-
-    fn test_budget() -> BudgetLattice {
-        BudgetLattice {
-            max_cost_usd: Decimal::try_from(10.0).unwrap(),
-            consumed_usd: Decimal::ZERO,
-            max_input_tokens: 100_000,
-            max_output_tokens: 10_000,
-        }
-    }
-
-    fn zero_budget() -> BudgetLattice {
-        BudgetLattice {
-            max_cost_usd: Decimal::ZERO,
-            consumed_usd: Decimal::ZERO,
-            max_input_tokens: 100_000,
-            max_output_tokens: 10_000,
-        }
-    }
-
-    /// Helper: get a DecisionToken for RunBash from a kernel matching the test policy.
-    #[allow(deprecated)] // Migration to decide_term tracked in #1194
-    fn run_token(kernel: &mut Kernel, subject: &str) -> DecisionToken {
-        let (_decision, tok) = kernel.decide(Operation::RunBash, subject);
-        tok.expect("test kernel should allow RunBash")
-    }
-
-    #[test]
-    fn test_basic_command() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        let dt = run_token(&mut kernel, "echo hello");
-        let output = executor
-            .run("echo hello", &dt, Authority::new(allowed_bundle()))
-            .unwrap();
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("hello"));
-    }
-
-    #[test]
-    fn test_budget_exhausted_blocks_execution() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = zero_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        let dt = run_token(&mut kernel, "echo hello");
-        let result = executor.run("echo hello", &dt, Authority::new(allowed_bundle()));
-        assert!(matches!(result, Err(NucleusError::BudgetExhausted { .. })));
-    }
-
-    #[test]
-    fn test_blocked_command() {
-        let tmp = tempdir().unwrap();
-        let mut policy = test_policy();
-        policy.commands = CommandLattice::default(); // Has blocklist
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        // rm -rf should be blocked by executor's command policy.
-        // Kernel also blocks it (CommandBlocked), so force a token to test the executor layer.
-        let dt = kernel.issue_approved_token(
-            Operation::RunBash,
-            "test: bypass kernel for executor blocklist test",
-        );
-        let result = executor.run("rm -rf /", &dt, Authority::new(allowed_bundle()));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    #[allow(deprecated)] // Migration to decide_term tracked in #1194
-    fn test_never_capability() {
-        let tmp = tempdir().unwrap();
-        let mut policy = test_policy();
-        policy.capabilities.run_bash = CapabilityLevel::Never;
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        // Kernel will deny — no token. Use issue_approved_token to force a token for test.
-        let (_d, tok) = kernel.decide(Operation::RunBash, "echo hello");
-        assert!(tok.is_none(), "kernel should deny Never capability");
-
-        let forced = kernel.issue_approved_token(Operation::RunBash, "test: force token");
-        let result = executor.run("echo hello", &forced, Authority::new(allowed_bundle()));
-        assert!(matches!(
-            result,
-            Err(NucleusError::InsufficientCapability { .. })
-        ));
-    }
-
-    #[test]
-    fn test_approval_required_without_callback() {
-        let tmp = tempdir().unwrap();
-        let mut policy = test_policy();
-        policy.obligations.insert(Operation::RunBash);
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        // Kernel requires approval — force a token via issue_approved_token to test executor layer
-        let forced = kernel.issue_approved_token(Operation::RunBash, "test: force token");
-        let result = executor.run("echo hello", &forced, Authority::new(allowed_bundle()));
-        assert!(matches!(result, Err(NucleusError::ApprovalRequired { .. })));
-    }
-
-    #[test]
-    fn test_approval_with_token() {
-        let tmp = tempdir().unwrap();
-        let mut policy = test_policy();
-        policy.obligations.insert(Operation::RunBash);
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .with_approval_callback(|_| true)
-            .allow_unsandboxed_local(); // Always approve
-
-        // Grant approval in kernel, then get a token
-        kernel.grant_approval(Operation::RunBash, 1);
-        let dt = run_token(&mut kernel, "echo hello");
-
-        let approval = executor.request_approval("echo hello").unwrap();
-        let result = executor.run_with_approval(
-            "echo hello",
-            &dt,
-            &approval,
-            Authority::new(allowed_bundle()),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_uninhabitable_requires_approval_for_exfiltration() {
-        let tmp = tempdir().unwrap();
-        let mut policy = PermissionLattice::default();
-        policy.capabilities.read_files = CapabilityLevel::Always; // Private data
-        policy.capabilities.web_fetch = CapabilityLevel::LowRisk; // Untrusted content
-        policy.capabilities.run_bash = CapabilityLevel::LowRisk; // Allows curl
-        policy.obligations = Obligations::default();
-        policy.commands = CommandLattice::permissive();
-
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        // curl is an exfiltration vector, uninhabitable_state should require approval
-        // Force a token to test the executor-level check
-        let forced = kernel.issue_approved_token(Operation::RunBash, "test: force for exfil check");
-        let result = executor.run(
-            "curl http://example.com",
-            &forced,
-            Authority::new(allowed_bundle()),
-        );
-        assert!(matches!(result, Err(NucleusError::ApprovalRequired { .. })));
-    }
-
-    #[test]
-    fn test_uninhabitable_requires_approval_for_interpreter_invocation() {
-        let tmp = tempdir().unwrap();
-        let mut policy = PermissionLattice::default();
-        policy.capabilities.read_files = CapabilityLevel::Always; // Private data
-        policy.capabilities.web_fetch = CapabilityLevel::LowRisk; // Untrusted content
-        policy.capabilities.run_bash = CapabilityLevel::LowRisk; // Allows shell
-        policy.obligations = Obligations::default();
-        policy.commands = CommandLattice::permissive();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        let forced =
-            kernel.issue_approved_token(Operation::RunBash, "test: force for interpreter check");
-        let result = executor.run(
-            "bash -c \"echo hi\"",
-            &forced,
-            Authority::new(allowed_bundle()),
-        );
-        assert!(matches!(result, Err(NucleusError::ApprovalRequired { .. })));
-    }
-
-    #[test]
-    fn test_run_args_basic() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        let args = vec!["echo".to_string(), "hello".to_string(), "world".to_string()];
-        let dt = run_token(&mut kernel, "echo hello world");
-        let output = executor
-            .run_args(&args, None, None, &dt, Authority::new(allowed_bundle()))
-            .unwrap();
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("hello world"));
-    }
-
-    #[test]
-    fn test_run_args_prevents_shell_injection() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        // With array form, shell metacharacters are passed literally
-        let args = vec!["echo".to_string(), "$(whoami)".to_string()];
-        let dt = run_token(&mut kernel, "echo $(whoami)");
-        let output = executor
-            .run_args(&args, None, None, &dt, Authority::new(allowed_bundle()))
-            .unwrap();
-        // Should print the literal string, not execute whoami
-        assert!(String::from_utf8_lossy(&output.stdout).contains("$(whoami)"));
-    }
-
-    #[test]
-    fn test_run_args_with_stdin() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        let args = vec!["cat".to_string()];
-        let dt = run_token(&mut kernel, "cat");
-        let output = executor
-            .run_args(
-                &args,
-                Some("hello from stdin"),
-                None,
-                &dt,
-                Authority::new(allowed_bundle()),
-            )
-            .unwrap();
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("hello from stdin"));
-    }
-
-    #[test]
-    fn test_run_args_empty_command() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        let args: Vec<String> = vec![];
-        // Kernel also blocks empty commands, so force a token to test executor layer
-        let dt = kernel.issue_approved_token(Operation::RunBash, "test: empty command");
-        let result = executor.run_args(&args, None, None, &dt, Authority::new(allowed_bundle()));
-        assert!(matches!(result, Err(NucleusError::CommandDenied { .. })));
-    }
-
-    #[test]
-    fn test_run_args_directory_escape() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        let args = vec!["pwd".to_string()];
-        let dt = run_token(&mut kernel, "pwd");
-        // Attempt to escape sandbox using absolute path
-        let result = executor.run_args(
-            &args,
-            None,
-            Some("/etc"),
-            &dt,
-            Authority::new(allowed_bundle()),
-        );
-        assert!(matches!(result, Err(NucleusError::SandboxEscape { .. })));
-    }
-
-    #[test]
-    fn test_env_isolation_clears_parent_env() {
-        // Set a secret in the parent environment
-        std::env::set_var("TEST_PARENT_SECRET", "super-secret-value");
-
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .allow_unsandboxed_local();
-
-        // Try to access the parent env var - should NOT be visible
-        let dt = run_token(&mut kernel, "printenv TEST_PARENT_SECRET");
-        let output = executor
-            .run(
-                "printenv TEST_PARENT_SECRET",
-                &dt,
-                Authority::new(allowed_bundle()),
-            )
-            .unwrap();
-
-        // Command should succeed but output should be empty (var not found)
-        // printenv returns exit code 1 when var is not found
-        assert!(!output.status.success(), "env var should not be accessible");
-
-        // Clean up
-        std::env::remove_var("TEST_PARENT_SECRET");
-    }
-
-    #[test]
-    fn test_env_isolation_passes_allowed_env() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-
-        // Explicitly allow a specific env var
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .with_env_var("ALLOWED_TOKEN", "test-value-123")
-            .allow_unsandboxed_local();
-
-        // The allowed var should be visible
-        let dt = run_token(&mut kernel, "printenv ALLOWED_TOKEN");
-        let output = executor
-            .run(
-                "printenv ALLOWED_TOKEN",
-                &dt,
-                Authority::new(allowed_bundle()),
-            )
-            .unwrap();
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("test-value-123"));
-    }
-
-    #[test]
-    fn test_env_isolation_with_multiple_vars() {
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-
-        let mut env = BTreeMap::new();
-        env.insert("VAR_A".to_string(), "value_a".to_string());
-        env.insert("VAR_B".to_string(), "value_b".to_string());
-
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .with_env(env)
-            .allow_unsandboxed_local();
-
-        // Both vars should be visible
-        let dt_a = run_token(&mut kernel, "printenv VAR_A");
-        let output_a = executor
-            .run("printenv VAR_A", &dt_a, Authority::new(allowed_bundle()))
-            .unwrap();
-        assert!(output_a.status.success());
-        assert!(String::from_utf8_lossy(&output_a.stdout).contains("value_a"));
-
-        let dt_b = run_token(&mut kernel, "printenv VAR_B");
-        let output_b = executor
-            .run("printenv VAR_B", &dt_b, Authority::new(allowed_bundle()))
-            .unwrap();
-        assert!(output_b.status.success());
-        assert!(String::from_utf8_lossy(&output_b.stdout).contains("value_b"));
-    }
-
-    #[test]
-    fn test_env_isolation_run_args() {
-        // Verify env isolation also works for run_args
-        std::env::set_var("TEST_RUN_ARGS_SECRET", "leaked-secret");
-
-        let tmp = tempdir().unwrap();
-        let policy = test_policy();
-        let budget_policy = test_budget();
-        let mut kernel = Kernel::new(policy.clone());
-
-        let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-        let budget = AtomicBudget::new(&budget_policy);
-        let guard = MonotonicGuard::seconds(10);
-        let executor = Executor::new(&policy, &sandbox, &budget)
-            .with_time_guard(&guard)
-            .with_env_var("ALLOWED_VAR", "allowed-value")
-            .allow_unsandboxed_local();
-
-        // Parent env should not be visible
-        let args = vec!["printenv".to_string(), "TEST_RUN_ARGS_SECRET".to_string()];
-        let dt1 = run_token(&mut kernel, "printenv TEST_RUN_ARGS_SECRET");
-        let output = executor
-            .run_args(&args, None, None, &dt1, Authority::new(allowed_bundle()))
-            .unwrap();
-        assert!(
-            !output.status.success(),
-            "parent env should not be accessible"
-        );
-
-        // But allowed env should be visible
-        let args = vec!["printenv".to_string(), "ALLOWED_VAR".to_string()];
-        let dt2 = run_token(&mut kernel, "printenv ALLOWED_VAR");
-        let output = executor
-            .run_args(&args, None, None, &dt2, Authority::new(allowed_bundle()))
-            .unwrap();
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("allowed-value"));
-
-        // Clean up
-        std::env::remove_var("TEST_RUN_ARGS_SECRET");
-    }
-
-    // ───────────────────────────────────────────────────────────────────────
-    // Fail-closed isolation gate (most-paranoid #2)
-    // ───────────────────────────────────────────────────────────────────────
-    mod isolation_gate {
-        use super::*;
-
-        /// Default `Unconfigured` containment refuses to spawn — the hard-flip
-        /// fail-closed default that closes "silently run as a bare host process".
-        #[test]
-        fn unconfigured_default_refuses_spawn() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy();
-            let mut kernel = Kernel::new(policy.clone());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            // NOTE: no containment builder called — stays Unconfigured.
-            let executor = Executor::new(&policy, &sandbox, &budget).with_time_guard(&guard);
-
-            let dt = run_token(&mut kernel, "echo hi");
-            let err = executor
-                .run("echo hi", &dt, Authority::new(allowed_bundle()))
-                .unwrap_err();
-            assert!(
-                matches!(err, NucleusError::IsolationNotConfigured),
-                "expected IsolationNotConfigured, got {err:?}"
-            );
-        }
-
-        /// `run_args` is gated too (not just `run`).
-        #[test]
-        fn unconfigured_refuses_run_args() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy();
-            let mut kernel = Kernel::new(policy.clone());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget).with_time_guard(&guard);
-
-            let args = vec!["echo".to_string(), "hi".to_string()];
-            let dt = run_token(&mut kernel, "echo hi");
-            let err = executor
-                .run_args(&args, None, None, &dt, Authority::new(allowed_bundle()))
-                .unwrap_err();
-            assert!(
-                matches!(err, NucleusError::IsolationNotConfigured),
-                "got {err:?}"
-            );
-        }
-
-        /// Explicit Tier-1 opt-in to unsandboxed execution allows spawn when the
-        /// policy demands no stronger isolation.
-        #[test]
-        fn unsandboxed_opt_in_allows_spawn() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy();
-            let mut kernel = Kernel::new(policy.clone());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget)
-                .with_time_guard(&guard)
-                .allow_unsandboxed_local();
-
-            let dt = run_token(&mut kernel, "echo hi");
-            let output = executor
-                .run("echo hi", &dt, Authority::new(allowed_bundle()))
-                .unwrap();
-            assert!(output.status.success());
-        }
-
-        /// A policy requiring a microVM is refused — never silently downgraded —
-        /// when the Executor can only attest unsandboxed host execution. This is
-        /// the fail-closed-without-a-VM property (the "not contained" state is
-        /// simulated purely via the declared containment mode; no KVM needed).
-        #[test]
-        fn microvm_required_but_unsandboxed_refuses() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy().with_minimum_isolation(IsolationLattice::microvm());
-            // Kernel built WITH microvm isolation so it still mints a token; the
-            // Executor gate is what must refuse.
-            let mut kernel = Kernel::with_isolation(policy.clone(), IsolationLattice::microvm());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget)
-                .with_time_guard(&guard)
-                .allow_unsandboxed_local();
-
-            let dt = run_token(&mut kernel, "echo hi");
-            let err = executor
-                .run("echo hi", &dt, Authority::new(allowed_bundle()))
-                .unwrap_err();
-            assert!(
-                matches!(err, NucleusError::IsolationInsufficient { .. }),
-                "expected IsolationInsufficient, got {err:?}"
-            );
-        }
-
-        /// When the Executor attests it is inside a microVM, a microVM-requiring
-        /// policy passes the gate.
-        #[test]
-        fn microvm_required_and_in_microvm_allows() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy().with_minimum_isolation(IsolationLattice::microvm());
-            let mut kernel = Kernel::with_isolation(policy.clone(), IsolationLattice::microvm());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget)
-                .with_time_guard(&guard)
-                .in_microvm();
-
-            let dt = run_token(&mut kernel, "echo hi");
-            let output = executor
-                .run("echo hi", &dt, Authority::new(allowed_bundle()))
-                .unwrap();
-            assert!(output.status.success());
-        }
-
-        /// On non-Linux hosts, requesting host hardening fails CLOSED rather than
-        /// silently running unhardened. (On Linux this path attests a strengthened
-        /// file dimension instead; see the Linux smoke test.)
-        #[cfg(not(target_os = "linux"))]
-        #[test]
-        fn host_hardening_fails_closed_off_linux() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy();
-            let mut kernel = Kernel::new(policy.clone());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget)
-                .with_time_guard(&guard)
-                .with_host_hardening();
-
-            let dt = run_token(&mut kernel, "echo hi");
-            let err = executor
-                .run("echo hi", &dt, Authority::new(allowed_bundle()))
-                .unwrap_err();
-            assert!(
-                matches!(err, NucleusError::HardeningUnavailable { .. }),
-                "expected HardeningUnavailable off-Linux, got {err:?}"
-            );
-        }
-
-        /// Linux smoke test: a host-hardened child actually has seccomp/no-new-privs
-        /// posture. Marked ignore — needs a Linux host; validated in Linux CI.
-        #[cfg(target_os = "linux")]
-        #[test]
-        #[ignore = "requires Linux host; run in linux CI (NoNewPrivs check)"]
-        fn host_hardened_child_has_no_new_privs() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy();
-            let mut kernel = Kernel::new(policy.clone());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget)
-                .with_time_guard(&guard)
-                .with_host_hardening();
-
-            let dt = run_token(&mut kernel, "cat /proc/self/status");
-            let output = executor
-                .run(
-                    "cat /proc/self/status",
-                    &dt,
-                    Authority::new(allowed_bundle()),
-                )
-                .unwrap();
-            let status = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                status
-                    .lines()
-                    .any(|l| l.starts_with("NoNewPrivs:") && l.contains('1')),
-                "hardened child should have NoNewPrivs:1, got:\n{status}"
-            );
-        }
-    }
-
-    // ───────────────────────────────────────────────────────────────────────
-    // Async timeout spawn (B3): `run_with_timeout*` now DELEGATE to the sealed
-    // async home `AsyncShellSpawnEffect::run_argv_async`. These exercise the
-    // delegated path end-to-end to prove behavior is preserved: a fast command
-    // succeeds, a slow command hits the timeout and maps to `TimeViolation`
-    // (kill_on_drop reaps the child), and env isolation still holds.
-    // ───────────────────────────────────────────────────────────────────────
-    #[cfg(feature = "async")]
-    mod async_timeout {
-        use super::*;
-
-        /// A command that finishes inside the timeout returns its output — the
-        /// happy path through the delegated `run_argv_async`.
-        #[tokio::test]
-        async fn run_with_timeout_returns_output() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy();
-            let mut kernel = Kernel::new(policy.clone());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget)
-                .with_time_guard(&guard)
-                .allow_unsandboxed_local();
-
-            let dt = run_token(&mut kernel, "echo hello");
-            let output = executor
-                .run_with_timeout(
-                    "echo hello",
-                    Duration::from_secs(5),
-                    &dt,
-                    Authority::new(allowed_bundle()),
-                )
-                .await
-                .unwrap();
-            assert!(output.status.success());
-            assert!(String::from_utf8_lossy(&output.stdout).contains("hello"));
-        }
-
-        /// A command that outlives the timeout maps to `TimeViolation` (the
-        /// child is killed on drop), preserving the pre-relocation error.
-        #[tokio::test]
-        async fn run_with_timeout_times_out() {
-            let tmp = tempdir().unwrap();
-            let policy = test_policy();
-            let mut kernel = Kernel::new(policy.clone());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget)
-                .with_time_guard(&guard)
-                .allow_unsandboxed_local();
-
-            let dt = run_token(&mut kernel, "sleep 30");
-            let err = executor
-                .run_with_timeout(
-                    "sleep 30",
-                    Duration::from_millis(100),
-                    &dt,
-                    Authority::new(allowed_bundle()),
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, NucleusError::TimeViolation { .. }),
-                "expected TimeViolation, got {err:?}"
-            );
-        }
-
-        /// Env isolation still holds on the async path: the parent environment
-        /// is cleared, and only explicitly-allowed vars reach the child.
-        #[tokio::test]
-        async fn run_with_timeout_isolates_env() {
-            std::env::set_var("TEST_ASYNC_PARENT_SECRET", "leaked");
-
-            let tmp = tempdir().unwrap();
-            let policy = test_policy();
-            let mut kernel = Kernel::new(policy.clone());
-            let sandbox = Sandbox::new(&policy, tmp.path()).unwrap();
-            let budget = AtomicBudget::new(&test_budget());
-            let guard = MonotonicGuard::seconds(10);
-            let executor = Executor::new(&policy, &sandbox, &budget)
-                .with_time_guard(&guard)
-                .with_env_var("ALLOWED_ASYNC_VAR", "async-allowed")
-                .allow_unsandboxed_local();
-
-            // Parent secret must NOT be visible (printenv exits non-zero).
-            let dt1 = run_token(&mut kernel, "printenv TEST_ASYNC_PARENT_SECRET");
-            let secret = executor
-                .run_with_timeout(
-                    "printenv TEST_ASYNC_PARENT_SECRET",
-                    Duration::from_secs(5),
-                    &dt1,
-                    Authority::new(allowed_bundle()),
-                )
-                .await
-                .unwrap();
-            assert!(!secret.status.success(), "parent env leaked to async child");
-
-            // Allowed var must be visible.
-            let dt2 = run_token(&mut kernel, "printenv ALLOWED_ASYNC_VAR");
-            let allowed = executor
-                .run_with_timeout(
-                    "printenv ALLOWED_ASYNC_VAR",
-                    Duration::from_secs(5),
-                    &dt2,
-                    Authority::new(allowed_bundle()),
-                )
-                .await
-                .unwrap();
-            assert!(allowed.status.success());
-            assert!(String::from_utf8_lossy(&allowed.stdout).contains("async-allowed"));
-
-            std::env::remove_var("TEST_ASYNC_PARENT_SECRET");
-        }
-    }
-}
+#[path = "tests/command.rs"]
+mod tests;

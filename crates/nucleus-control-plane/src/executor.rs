@@ -18,7 +18,7 @@
 //!
 //! [`Bundle`]: nucleus_envelope::Bundle
 
-use nucleus_envelope::{verify_bundle, Bundle, BundleBuilder, TrustAnchor, VerifyBundleError};
+use nucleus_envelope::{Bundle, BundleBuilder, TrustAnchor, VerifyBundleError, verify_bundle};
 use nucleus_lineage::{
     CallSpiffeId, EdgeSigner, Jwks, LineageEdge, LineageSink, MerkleProver, SignedTreeHead,
     SinkError,
@@ -75,7 +75,10 @@ pub enum ExecuteJobError {
 /// [`PayloadBinding`]: nucleus_envelope::PayloadBinding
 // 9 args is past the threshold; an ExecuteJobOptions refactor is in
 // the backlog. Keeping flat for now so the public API stays simple.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The public entry point takes the driver, lineage services, and bundle evidence explicitly"
+)]
 pub fn execute_job(
     spec: &JobSpec,
     session_root: &CallSpiffeId,

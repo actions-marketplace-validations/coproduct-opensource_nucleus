@@ -35,9 +35,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::FromRequestParts;
-use axum::http::{header, request::Parts, StatusCode};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
+use axum::http::{StatusCode, header, request::Parts};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64URL};
 use ed25519_dalek::{Signature, VerifyingKey};
+use nucleus_github_oidc::extracted::jwt_svid_claims::{self, ClaimsVerdict};
 use nucleus_oidc_core::{JwkPublicKey, Jwks};
 use serde::Deserialize;
 use thiserror::Error;
@@ -88,29 +89,106 @@ impl SpiffeAuthConfig {
 
 /// Information the verifier extracts from a valid JWT-SVID. Handlers
 /// downstream may inspect `sub` for fine-grained federation decisions.
+///
+/// Sealed (#2450): fields are private, and a private `_seal: Seal`
+/// marker field means no struct literal compiles even from elsewhere in
+/// this crate — the tightest tier used for any of the four #2450 types,
+/// matching this type's tighter acceptance bar ("no code outside
+/// `crate::auth`"). The only constructors, [`Self::new`] (the real
+/// `verify_jwt_svid` path) and [`Self::unauthenticated`] (the honest
+/// auth-disabled sentinel), are private to this module — same rigor as
+/// `nucleus_ifc_kernel::discharge::DischargedBundle`.
+///
+/// ```compile_fail
+/// // This code does NOT compile — the fields are private, `_seal`'s type
+/// // is unnameable outside this module, and both constructors are private.
+/// use nucleus_control_plane_server::AuthenticatedPrincipal;
+/// let forged = AuthenticatedPrincipal {
+///     sub: "spiffe://prod.example.com/ns/agents/sa/forged".to_string(),
+///     aud: vec!["https://control.nucleus.local/api".to_string()],
+///     authenticated: true,
+/// };
+/// ```
 #[derive(Debug, Clone)]
 pub struct AuthenticatedPrincipal {
     /// SPIFFE subject id. `spiffe://...` URL.
-    pub sub: String,
+    sub: String,
     /// All `aud` values from the token.
-    pub aud: Vec<String>,
+    aud: Vec<String>,
     /// True iff verification was performed against a configured trust
     /// JWKS. False when auth is disabled (synthetic admit path).
-    pub authenticated: bool,
+    authenticated: bool,
+    _seal: Seal,
 }
 
+/// Unnameable outside this module — see [`AuthenticatedPrincipal`]'s doc comment.
+#[derive(Debug, Clone)]
+struct Seal;
+
 impl AuthenticatedPrincipal {
-    /// Synthetic admit path for auth-disabled deployments. The `sub`
-    /// is the literal string `"<unauthenticated>"` so handlers that
-    /// log it can't be tricked into reading it as a real SPIFFE id.
-    pub fn unauthenticated() -> Self {
+    /// Private to this module — see the struct's own doc comment.
+    fn new(sub: String, aud: Vec<String>, authenticated: bool) -> Self {
         Self {
-            sub: "<unauthenticated>".to_string(),
-            aud: Vec::new(),
-            authenticated: false,
+            sub,
+            aud,
+            authenticated,
+            _seal: Seal,
         }
     }
+
+    /// Synthetic admit path for auth-disabled deployments. The `sub`
+    /// is the literal [`UNAUTHENTICATED_SUB`] so handlers that log it
+    /// can't be tricked into reading it as a real SPIFFE id.
+    fn unauthenticated() -> Self {
+        Self::new(UNAUTHENTICATED_SUB.to_string(), Vec::new(), false)
+    }
+
+    /// The SPIFFE trust domain of this principal — the tenancy primitive
+    /// (ADR 0001): tenants are trust domains, and the authority already
+    /// enforced everywhere else in the codebase is the SPIFFE identity, so
+    /// tenancy is derived from it rather than from a bespoke, unauthenticated
+    /// tenant string. Parsed with the same lowercasing parser the OIDC
+    /// federation path uses, so a mixed-case `sub` cannot dodge an equality
+    /// check. `None` for the auth-disabled sentinel.
+    pub fn trust_domain(&self) -> Option<String> {
+        nucleus_oidc_core::SpiffeId::parse(&self.sub)
+            .ok()
+            .map(|id| id.trust_domain)
+    }
+
+    /// Does this principal own a resource recorded against `owner`
+    /// (a `JobState::owner`)? Equality on the verified `sub`. Under an
+    /// auth-disabled (`insecure-dev`) build every caller is the sentinel and
+    /// so is every owner — stated explicitly here rather than falling out of
+    /// a string comparison by accident.
+    pub fn owns(&self, owner: &str) -> bool {
+        if !self.authenticated {
+            return owner == UNAUTHENTICATED_SUB;
+        }
+        self.sub == owner
+    }
+
+    /// SPIFFE subject id. `spiffe://...` URL (or the literal
+    /// `"<unauthenticated>"` sentinel — see [`Self::unauthenticated`]).
+    pub fn sub(&self) -> &str {
+        &self.sub
+    }
+
+    /// All `aud` values from the token.
+    pub fn aud(&self) -> &[String] {
+        &self.aud
+    }
+
+    /// True iff verification was performed against a configured trust JWKS.
+    pub fn authenticated(&self) -> bool {
+        self.authenticated
+    }
 }
+
+/// The `sub` of the auth-disabled sentinel principal — ONE definition, shared
+/// by the REST extractor and the gRPC interceptor, so an ownership check can
+/// name it explicitly instead of two surfaces spelling it independently.
+pub const UNAUTHENTICATED_SUB: &str = "<unauthenticated>";
 
 /// Reasons a JWT-SVID may be rejected.
 #[derive(Debug, Error)]
@@ -137,6 +215,11 @@ pub enum AuthError {
     AudienceMismatch,
     #[error("subject {sub:?} does not start with allowed prefix")]
     SubjectPrefixMismatch { sub: String },
+    /// The `sub` is not the one canonical spelling of a SPIFFE ID
+    /// (`docs/spiffe-taxonomy.md`). The prefix test reads it as a string, which
+    /// is sound only for that spelling.
+    #[error("subject {sub:?} is not a canonical SPIFFE ID")]
+    NonCanonicalSubject { sub: String },
     #[error("system clock before unix epoch (server misconfigured)")]
     ClockBeforeEpoch,
 }
@@ -155,12 +238,46 @@ impl AuthError {
             | AuthError::BadSignature
             | AuthError::Expired { .. }
             | AuthError::NotYetValid { .. } => StatusCode::UNAUTHORIZED,
-            AuthError::AudienceMismatch | AuthError::SubjectPrefixMismatch { .. } => {
-                StatusCode::FORBIDDEN
-            }
+            AuthError::AudienceMismatch
+            | AuthError::SubjectPrefixMismatch { .. }
+            | AuthError::NonCanonicalSubject { .. } => StatusCode::FORBIDDEN,
             AuthError::ClockBeforeEpoch => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
+
+    /// The gRPC twin of [`Self::status`]: 401-class → `UNAUTHENTICATED`,
+    /// 403-class → `PERMISSION_DENIED`, server misconfiguration → `INTERNAL`.
+    pub fn grpc_status(&self) -> tonic::Status {
+        match self.status() {
+            StatusCode::UNAUTHORIZED => tonic::Status::unauthenticated(self.to_string()),
+            StatusCode::FORBIDDEN => tonic::Status::permission_denied(self.to_string()),
+            _ => tonic::Status::internal(self.to_string()),
+        }
+    }
+}
+
+/// The gRPC counterpart of [`RequireSpiffeAuth`] (#2442): verify the
+/// `authorization: Bearer <JWT-SVID>` metadata against the SAME
+/// [`SpiffeAuthConfig`] the REST extractor uses. `config == None` is the
+/// auth-disabled admit path, reachable only under `insecure-dev`
+/// (`require_auth_or_insecure`), and `main.rs` refuses to bind the gRPC
+/// listener at all without auth in a production build.
+pub fn principal_from_grpc<T>(
+    request: &tonic::Request<T>,
+    config: Option<&SpiffeAuthConfig>,
+) -> Result<AuthenticatedPrincipal, tonic::Status> {
+    let Some(config) = config else {
+        return Ok(AuthenticatedPrincipal::unauthenticated());
+    };
+    let header = request
+        .metadata()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AuthError::MissingAuthorizationHeader.grpc_status())?;
+    let token = header
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| AuthError::NotBearer.grpc_status())?;
+    verify_jwt_svid(token, config).map_err(|e| e.grpc_status())
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,32 +387,52 @@ pub fn verify_jwt_svid(
         .map_err(|_| AuthError::ClockBeforeEpoch)?
         .as_secs();
 
-    if claims.exp + config.clock_skew_secs < now {
-        return Err(AuthError::Expired {
-            exp: claims.exp,
-            now,
-        });
-    }
-    if let Some(nbf) = claims.nbf {
-        if nbf > now + config.clock_skew_secs {
-            return Err(AuthError::NotYetValid { nbf, now });
+    // The claims decision (exp/nbf with skew leeway, aud membership, sub
+    // prefix) is the Aeneas-extracted core in `nucleus-github-oidc`
+    // (`extracted::jwt_svid_claims`, #2452): `decide_claims` and the byte
+    // loops are extracted to Lean and their soundness / fail-closed /
+    // completeness theorems proved over the generated defs; `claims_verdict`
+    // is the audience fold (not extractable: nested borrow) composed with
+    // them. This is the call that puts the theorems on the live path. Check
+    // order is the original order, so the first failing predicate is the
+    // error reported.
+    let auds = claims.aud.into_vec();
+    let aud_refs: Vec<&[u8]> = auds.iter().map(|a| a.as_bytes()).collect();
+    match jwt_svid_claims::claims_verdict(
+        claims.exp,
+        claims.nbf,
+        now,
+        config.clock_skew_secs,
+        &aud_refs,
+        config.allowed_audience.as_bytes(),
+        claims.sub.as_bytes(),
+        config.allowed_subject_prefix.as_bytes(),
+    ) {
+        ClaimsVerdict::Admit => {}
+        ClaimsVerdict::Expired => {
+            return Err(AuthError::Expired {
+                exp: claims.exp,
+                now,
+            });
+        }
+        ClaimsVerdict::NotYetValid => {
+            // `NotYetValid` is only raised with `nbf = Some` (Lean:
+            // `not_yet_valid_has_nbf`); the fallback is unreachable.
+            return Err(AuthError::NotYetValid {
+                nbf: claims.nbf.unwrap_or(now),
+                now,
+            });
+        }
+        ClaimsVerdict::AudienceMismatch => return Err(AuthError::AudienceMismatch),
+        ClaimsVerdict::SubjectPrefixMismatch => {
+            return Err(AuthError::SubjectPrefixMismatch { sub: claims.sub });
         }
     }
-
-    let auds = claims.aud.into_vec();
-    if !auds.iter().any(|a| a == &config.allowed_audience) {
-        return Err(AuthError::AudienceMismatch);
+    if nucleus_oidc_core::spiffe_federation::SpiffeId::parse(&claims.sub).is_err() {
+        return Err(AuthError::NonCanonicalSubject { sub: claims.sub });
     }
 
-    if !claims.sub.starts_with(&config.allowed_subject_prefix) {
-        return Err(AuthError::SubjectPrefixMismatch { sub: claims.sub });
-    }
-
-    Ok(AuthenticatedPrincipal {
-        sub: claims.sub,
-        aud: auds,
-        authenticated: true,
-    })
+    Ok(AuthenticatedPrincipal::new(claims.sub, auds, true))
 }
 
 /// Outcome of bootstrap-time SPIFFE config resolution from optional
@@ -311,6 +448,16 @@ pub enum SpiffeConfigError {
          trust_jwks/allowed_audience/allowed_subject_prefix, or NONE. Got {set_count}/3."
     )]
     Partial { set_count: usize },
+
+    /// The subject prefix does not end at a segment boundary of a canonical
+    /// SPIFFE ID. The check is a byte prefix, so `spiffe://td/ns/a` would also
+    /// admit `spiffe://td/ns/ab/…` and `spiffe://td` would admit
+    /// `spiffe://td.evil/…`.
+    #[error(
+        "allowed_subject_prefix {0:?} must be `spiffe://<trust-domain>/` followed by zero or \
+         more path segments, each followed by `/`"
+    )]
+    SubjectPrefix(String),
 
     /// Production build booted with SPIFFE auth UNCONFIGURED. The orchestration
     /// API (submit/get/cancel/stream job) must not run open — fail-closed
@@ -352,10 +499,21 @@ pub fn resolve_spiffe_auth(
     ) {
         (0, _, _, _) => Ok(None),
         (3, Some(jwks), Some(aud), Some(prefix)) => {
+            if !is_segment_prefix(&prefix) {
+                return Err(SpiffeConfigError::SubjectPrefix(prefix));
+            }
             Ok(Some(SpiffeAuthConfig::new(jwks, aud, prefix)))
         }
         _ => Err(SpiffeConfigError::Partial { set_count }),
     }
+}
+
+/// Is `prefix` a canonical SPIFFE ID prefix ending at a segment boundary:
+/// `spiffe://<td>/` then zero or more `<segment>/`? Decided by the same parser
+/// the subject goes through, on `prefix` completed with one segment.
+pub fn is_segment_prefix(prefix: &str) -> bool {
+    prefix.ends_with('/')
+        && nucleus_oidc_core::spiffe_federation::SpiffeId::parse(&format!("{prefix}x")).is_ok()
 }
 
 /// Fail-closed gate (most-paranoid #6): a PRODUCTION build REQUIRES SPIFFE
@@ -422,11 +580,142 @@ impl FromRequestParts<AppState> for RequireSpiffeAuth {
 }
 
 #[cfg(test)]
+pub(crate) use tests::job_principals;
+
+#[cfg(test)]
 mod tests {
+    /// Only verified subjects or the existing dev sentinel reach the route fixture.
+    pub(crate) fn job_principals(subjects: &[&str]) -> Vec<AuthenticatedPrincipal> {
+        let f = Fixture::new();
+        let cfg = config(f.jwks());
+        let mut callers: Vec<_> = subjects
+            .iter()
+            .map(|subject| {
+                let jwt = f.mint(subject, "https://control.nucleus.local/api", 600);
+                let caller = verify_jwt_svid(&jwt, &cfg).unwrap();
+                assert!(caller.authenticated());
+                assert_eq!(caller.sub(), *subject);
+                caller
+            })
+            .collect();
+        callers.push(AuthenticatedPrincipal::unauthenticated());
+        callers
+    }
+
     use super::*;
-    use ed25519_dalek::{Signer as _, SigningKey, SECRET_KEY_LENGTH};
+    use ed25519_dalek::{SECRET_KEY_LENGTH, Signer as _, SigningKey};
     use nucleus_oidc_core::Jwk;
     use serde_json::json;
+
+    /// The subject-prefix site, walked (`docs/spiffe-taxonomy.md`, property 2):
+    /// over every prefix and every subject a bounded alphabet makes, a prefix
+    /// the config accepts admits a subject exactly when the subject is a
+    /// canonical ID strictly below it, at a segment boundary, in its trust
+    /// domain. The admission predicate is the one `verify_jwt_svid` runs.
+    #[test]
+    fn an_admitted_subject_is_below_its_prefix_at_a_segment_boundary() {
+        let tds = [
+            "td.example",
+            "td.example.evil",
+            "td.examplex",
+            "TD.example",
+            "td.example:1",
+        ];
+        let words = ["ns", "a", "ab", "", ".", "..", "%2F", "A", "a;b"];
+        let seg_ok = |g: &str| {
+            !g.is_empty()
+                && g != "."
+                && g != ".."
+                && g.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        let td_ok = |t: &str| {
+            t.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+        };
+        let mut paths: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..3 {
+            let longer: Vec<Vec<&str>> = paths
+                .iter()
+                .filter(|p| p.len() < 3)
+                .flat_map(|p| words.iter().map(move |w| [p.clone(), vec![*w]].concat()))
+                .collect();
+            paths.extend(longer);
+            paths.sort();
+            paths.dedup();
+        }
+        let (mut accepted_prefixes, mut admitted, mut checks) = (0usize, 0usize, 0usize);
+        for ptd in tds {
+            for built in paths.iter().filter(|p| p.len() <= 2) {
+                for slash in [false, true] {
+                    let mut prefix = format!("spiffe://{ptd}");
+                    for g in built {
+                        prefix.push('/');
+                        prefix.push_str(g);
+                    }
+                    if slash {
+                        prefix.push('/');
+                    }
+                    // Judge the string, not how it was built: `[""]` without a slash
+                    // spells the same prefix as `[]` with one.
+                    let body = prefix["spiffe://".len()..].strip_suffix('/');
+                    let mut parts = body.unwrap_or("").split('/');
+                    let ptd_eff = parts.next().unwrap_or("");
+                    let pp: Vec<&str> = parts.collect();
+                    let want_prefix = body.is_some()
+                        && !ptd_eff.is_empty()
+                        && td_ok(ptd_eff)
+                        && pp.iter().all(|g| seg_ok(g));
+                    assert_eq!(is_segment_prefix(&prefix), want_prefix, "{prefix:?}");
+                    if !want_prefix {
+                        continue;
+                    }
+                    let ptd = ptd_eff;
+                    accepted_prefixes += 1;
+                    for std in tds {
+                        for sp in paths.iter().filter(|p| !p.is_empty()) {
+                            let sub = format!("spiffe://{std}/{}", sp.join("/"));
+                            let got =
+                                jwt_svid_claims::has_prefix(sub.as_bytes(), prefix.as_bytes())
+                                    && nucleus_oidc_core::spiffe_federation::SpiffeId::parse(&sub)
+                                        .is_ok();
+                            let want = std == ptd
+                                && td_ok(std)
+                                && sp.iter().all(|g| seg_ok(g))
+                                && sp.len() > pp.len()
+                                && sp[..pp.len()] == pp[..];
+                            assert_eq!(got, want, "prefix {prefix:?} subject {sub:?}");
+                            admitted += usize::from(got);
+                            checks += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "subject-prefix walk: {accepted_prefixes} prefixes, {checks} subjects, {admitted} admitted"
+        );
+        assert!(admitted > 0 && checks > admitted);
+    }
+
+    #[test]
+    fn resolve_refuses_a_prefix_without_a_segment_boundary() {
+        let f = Fixture::new();
+        for bad in [
+            "spiffe://td",
+            "spiffe://td/ns/a",
+            "spiffe://td/ns/../",
+            "spiffe://TD/",
+        ] {
+            let err = resolve_spiffe_auth(
+                Some(f.jwks()),
+                Some("aud".to_string()),
+                Some(bad.to_string()),
+            )
+            .unwrap_err();
+            assert!(matches!(err, SpiffeConfigError::SubjectPrefix(_)), "{bad}");
+        }
+    }
 
     /// Fail-closed: a PRODUCTION build (no `insecure-dev`) must REFUSE to boot
     /// when SPIFFE auth is unconfigured. On main the `None` branch only warned
@@ -531,10 +820,10 @@ mod tests {
         let cfg = config(f.jwks());
         let principal = verify_jwt_svid(&token, &cfg).unwrap();
         assert_eq!(
-            principal.sub,
+            principal.sub(),
             "spiffe://prod.example.com/ns/agents/sa/coder"
         );
-        assert!(principal.authenticated);
+        assert!(principal.authenticated());
     }
 
     /// M-3 strong-binding regression for the control-plane JWT-SVID trust
@@ -778,6 +1067,6 @@ mod tests {
 
         let cfg = config(f.jwks());
         let p = verify_jwt_svid(&token, &cfg).unwrap();
-        assert_eq!(p.aud.len(), 2);
+        assert_eq!(p.aud().len(), 2);
     }
 }

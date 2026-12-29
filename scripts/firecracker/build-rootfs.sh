@@ -49,11 +49,13 @@ POD_SPEC="${POD_SPEC:-$ROOT_DIR/examples/openclaw-demo/firecracker-pod.yaml}"
 GUEST_INIT_BIN="${GUEST_INIT_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-guest-init}"
 INIT_SRC="${INIT_SRC:-$SCRIPT_DIR/guest-init.sh}"
 PROXY_BIN="${PROXY_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-tool-proxy}"
+EGRESS_HTTP_BIN="${EGRESS_HTTP_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-egress-http}"
 NET_PROBE_BIN="${NET_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-net-probe}"
 WORKLOAD_PROBE_BIN="${WORKLOAD_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-workload-probe}"
 EGRESS_PROBE_BIN="${EGRESS_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-egress-probe}"
 PODLIST_PROBE_BIN="${PODLIST_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-podlist-probe}"
 ADVERSARY_PROBE_BIN="${ADVERSARY_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-adversary-probe}"
+MCP_BIN="${MCP_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-mcp}"
 NET_ALLOW="${NET_ALLOW:-}"
 NET_DENY="${NET_DENY:-}"
 # NOTE: Secrets are now injected at runtime via kernel command line (nucleus.auth_secret, nucleus.approval_secret)
@@ -84,8 +86,8 @@ Environment:
   OVERLAY_DIR             Directory copied over the rootfs after the nucleus
                           binaries, for a workload runtime or agent CLI. Opaque
                           to nucleus. Paths that would shadow the mediating
-                          runtime (/init, nucleus-tool-proxy, nucleus-net-probe,
-                          guest-net.sh) are restored and the attempt reported.
+                          runtime (/init, nucleus-tool-proxy, the probes) are
+                          restored and the attempt reported.
     --verify                Verify required binaries exist without building
     -h, --help              Show this help message
 
@@ -156,6 +158,7 @@ WORKLOAD_PROBE_BIN="${WORKLOAD_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucle
 EGRESS_PROBE_BIN="${EGRESS_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-egress-probe}"
 PODLIST_PROBE_BIN="${PODLIST_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-podlist-probe}"
 ADVERSARY_PROBE_BIN="${ADVERSARY_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-adversary-probe}"
+MCP_BIN="${MCP_BIN:-$ROOT_DIR/target/$TARGET/release/nucleus-mcp}"
             shift 2
             ;;
         --output)
@@ -199,11 +202,66 @@ ADVERSARY_PROBE_BIN="${ADVERSARY_PROBE_BIN:-$ROOT_DIR/target/$TARGET/release/nuc
     esac
 done
 
+
+# Host tooling preflight.
+#
+# `--verify` checked the nucleus binaries -- the things that are almost always
+# present -- and not the host tools, which are the things that are actually
+# missing. On a stock Mac neither mke2fs nor docker exists, so this script used
+# to run several minutes of cargo builds and only then die on
+# `mke2fs: command not found`. Check first, and say what to do.
+preflight_host_tooling() {
+    local missing=0
+
+    if ! command -v mke2fs >/dev/null 2>&1; then
+        missing=1
+        echo "MISSING: mke2fs (e2fsprogs) -- needed to write the ext4 image" >&2
+        case "$(uname -s)" in
+            Darwin)
+                cat >&2 <<'HINT'
+  macOS has no ext4 tooling, so this script cannot build a rootfs on the host.
+  Run it inside the Linux VM instead:
+      limactl start nucleus-kvm
+      limactl shell nucleus-kvm -- bash -lc 'cd <repo> && scripts/firecracker/build-rootfs.sh'
+  The repo must be mounted in that VM (lima's `mounts:` in ~/.lima/nucleus-kvm/lima.yaml).
+HINT
+                ;;
+            *)
+                echo "  Install it:  apt-get install e2fsprogs  |  dnf install e2fsprogs" >&2
+                ;;
+        esac
+    fi
+
+    # The base filesystem comes from a Debian tarball, sourced either from a
+    # local file or by exporting a container image.
+    if [ -n "${DEBIAN_TARBALL:-}" ]; then
+        if [ ! -f "$DEBIAN_TARBALL" ]; then
+            missing=1
+            echo "MISSING: DEBIAN_TARBALL is set to '$DEBIAN_TARBALL', which does not exist" >&2
+        fi
+    elif ! command -v docker >/dev/null 2>&1; then
+        missing=1
+        cat >&2 <<'HINT'
+MISSING: a Debian base filesystem -- needs either docker or a prebuilt tarball
+  Either install docker, or point at a tarball you already have:
+      DEBIAN_TARBALL=/path/to/debian-rootfs.tar scripts/firecracker/build-rootfs.sh
+HINT
+    fi
+
+    if [ "$missing" -ne 0 ]; then
+        echo "" >&2
+        echo "Host tooling preflight failed -- nothing was built." >&2
+        return 1
+    fi
+    echo "Host tooling preflight: OK (mke2fs, Debian base source)"
+}
+
 # Verify mode: just check if binaries exist
 if [ "$VERIFY_ONLY" = true ]; then
     echo "Verifying binaries for $ARCH ($TARGET)..."
+    preflight_host_tooling || exit 1
     missing=0
-    for bin in "$PROXY_BIN" "$NET_PROBE_BIN" "$WORKLOAD_PROBE_BIN" "$EGRESS_PROBE_BIN"; do
+    for bin in "$PROXY_BIN" "$EGRESS_HTTP_BIN" "$NET_PROBE_BIN" "$WORKLOAD_PROBE_BIN" "$EGRESS_PROBE_BIN"; do
         if [ ! -f "$bin" ]; then
             echo "  MISSING: $bin"
             missing=1
@@ -246,6 +304,26 @@ if [ ! -f "$EGRESS_PROBE_BIN" ]; then
     exit 1
 fi
 
+# Hard requirements, not `[ -f ]` copies.
+#
+# These two were copied only if they happened to exist, so a rootfs missing them
+# built successfully and shipped quietly without them (#2377). The CI gate
+# ci/release-builds-rootfs-inputs.sh already treats all seven binaries as needed;
+# this makes the script agree with the gate instead of disagreeing silently.
+#
+# ALLOW_MISSING_PROBES=1 is the deliberate escape hatch for building a stripped
+# image on purpose. Absence should be a choice someone made, not an accident.
+if [ "${ALLOW_MISSING_PROBES:-0}" != "1" ]; then
+    for probe in "$PODLIST_PROBE_BIN" "$ADVERSARY_PROBE_BIN"; do
+        if [ ! -f "$probe" ]; then
+            echo "Missing $probe" >&2
+            echo "Build with: scripts/cross-build.sh --arch $ARCH" >&2
+            echo "  (set ALLOW_MISSING_PROBES=1 to build an image without it on purpose)" >&2
+            exit 1
+        fi
+    done
+fi
+
 if [ ! -f "$POD_SPEC" ]; then
     echo "Missing $POD_SPEC" >&2
     exit 1
@@ -254,11 +332,6 @@ fi
 if [ ! -f "$GUEST_INIT_BIN" ] && [ ! -f "$INIT_SRC" ]; then
     echo "Missing $GUEST_INIT_BIN" >&2
     echo "Build with: scripts/cross-build.sh --arch $ARCH" >&2
-    exit 1
-fi
-
-if [ ! -f "$SCRIPT_DIR/guest-net.sh" ]; then
-    echo "Missing $SCRIPT_DIR/guest-net.sh" >&2
     exit 1
 fi
 
@@ -276,6 +349,8 @@ if [ "$LEGACY_SECRETS" = true ]; then
     fi
     echo "WARNING: --legacy-secrets is deprecated. Secrets should be injected at runtime." >&2
 fi
+
+preflight_host_tooling || exit 1
 
 echo "Building rootfs for architecture: $ARCH"
 echo "  Target: $TARGET"
@@ -330,14 +405,62 @@ cp "$POD_SPEC" "$ROOTFS_DIR/etc/nucleus/pod.yaml"
 #
 # Copied from the build host rather than apt-installed, so the rootfs build stays
 # offline and needs no package manager inside the target tree.
-if [ -d /etc/ssl/certs ] && [ -s /etc/ssl/certs/ca-certificates.crt ]; then
+# The source path is NOT universal. Debian/Ubuntu keep the bundle at
+# /etc/ssl/certs/ca-certificates.crt; macOS ships /etc/ssl/cert.pem and has no
+# such file, so hardcoding the Debian path made an Apple Silicon build print a
+# warning and emit an image that panics as PID 1 with
+# `failed to build HTTP client: builder error` -- the exact failure this block
+# exists to prevent, reintroduced by the lookup rather than the copy.
+CA_BUNDLE_SRC="${CA_BUNDLE_SRC:-}"
+if [ -z "$CA_BUNDLE_SRC" ]; then
+    for candidate in \
+        /etc/ssl/certs/ca-certificates.crt \
+        /etc/pki/tls/certs/ca-bundle.crt \
+        /etc/ssl/cert.pem \
+        "${HOMEBREW_PREFIX:-/opt/homebrew}/etc/ca-certificates/cert.pem"
+    do
+        [ -s "$candidate" ] && { CA_BUNDLE_SRC="$candidate"; break; }
+    done
+fi
+
+if [ -n "$CA_BUNDLE_SRC" ]; then
+    # An explicitly-set CA_BUNDLE_SRC that does not exist must say so. Without
+    # this the `cp` below fails under `set -e` and the build dies on a bare
+    # "No such file or directory" naming a path the caller has to guess at.
+    if [ ! -s "$CA_BUNDLE_SRC" ]; then
+        echo "ERROR: CA_BUNDLE_SRC='$CA_BUNDLE_SRC' does not exist or is empty." >&2
+        exit 1
+    fi
     mkdir -p "$ROOTFS_DIR/etc/ssl/certs"
-    cp /etc/ssl/certs/ca-certificates.crt "$ROOTFS_DIR/etc/ssl/certs/ca-certificates.crt"
-    echo "Installed CA bundle from build host"
-else
-    echo "WARNING: no CA bundle at /etc/ssl/certs/ca-certificates.crt on the build host." >&2
+    cp "$CA_BUNDLE_SRC" "$ROOTFS_DIR/etc/ssl/certs/ca-certificates.crt"
+    # `-s` only proves non-empty. A truncated or non-PEM file is non-empty and
+    # would sail through to the same PID 1 panic, so count actual certificates.
+    ca_count=$(grep -c 'BEGIN CERTIFICATE' "$ROOTFS_DIR/etc/ssl/certs/ca-certificates.crt" || true)
+    if [ "${ca_count:-0}" -lt 1 ]; then
+        echo "ERROR: $CA_BUNDLE_SRC contains no PEM certificates." >&2
+        exit 1
+    fi
+    echo "Installed CA bundle from build host: $CA_BUNDLE_SRC ($ca_count certificates)"
+    # The guest layer's own copy (nucleus_spec::guest_layout::CA_BUNDLE), which
+    # the runtime reads first. The Debian path above stays for workloads that
+    # expect it; the runtime no longer depends on the image providing one.
+    cp "$ROOTFS_DIR/etc/ssl/certs/ca-certificates.crt" "$ROOTFS_DIR/etc/nucleus/ca-bundle.pem"
+elif [ "${ALLOW_NO_CA_BUNDLE:-0}" = "1" ]; then
+    echo "WARNING: no CA bundle found; ALLOW_NO_CA_BUNDLE=1 so continuing." >&2
     echo "         The guest tool-proxy will refuse to start with drand enabled." >&2
-    echo "         Install ca-certificates on the build host, or build with drand off." >&2
+else
+    # Hard failure, not a warning. The old warning produced a rootfs that looked
+    # built and could never boot; a build that cannot succeed should not exit 0.
+    echo "ERROR: no CA bundle found on the build host. Looked in:" >&2
+    echo "         /etc/ssl/certs/ca-certificates.crt   (Debian/Ubuntu)" >&2
+    echo "         /etc/pki/tls/certs/ca-bundle.crt     (RHEL/Fedora)" >&2
+    echo "         /etc/ssl/cert.pem                    (macOS, Alpine)" >&2
+    echo "         \$HOMEBREW_PREFIX/etc/ca-certificates/cert.pem" >&2
+    echo "       The tool-proxy is PID 1 and builds an HTTPS client at startup," >&2
+    echo "       so without a CA store the microVM panics instead of booting." >&2
+    echo "       Point CA_BUNDLE_SRC at a bundle, or set ALLOW_NO_CA_BUNDLE=1 if" >&2
+    echo "       you are deliberately building an image with drand disabled." >&2
+    exit 1
 fi
 
 # Copy network policy files if provided
@@ -375,6 +498,9 @@ cp "$EGRESS_PROBE_BIN" "$ROOTFS_DIR/usr/local/bin/nucleus-egress-probe"
 # runs it as the workload); guarded like podlist so lanes that do not build it
 # skip cleanly rather than error.
 [ -f "$ADVERSARY_PROBE_BIN" ] && cp "$ADVERSARY_PROBE_BIN" "$ROOTFS_DIR/usr/local/bin/nucleus-adversary-probe"
+# The MCP bridge an agent in the pod uses (#2696 P2); the release builds it,
+# boot lanes that do not are skipped like the probes above.
+[ -f "$MCP_BIN" ] && cp "$MCP_BIN" "$ROOTFS_DIR/usr/local/bin/nucleus-mcp"
 
 # Copy init binary (prefer Rust binary, fall back to shell script)
 if [ -f "$GUEST_INIT_BIN" ]; then
@@ -384,9 +510,6 @@ else
     cp "$INIT_SRC" "$ROOTFS_DIR/init"
     echo "Using shell script init (fallback)"
 fi
-
-# Copy network setup script
-cp "$SCRIPT_DIR/guest-net.sh" "$ROOTFS_DIR/usr/local/bin/guest-net.sh"
 
 # Overlay: an operator-supplied directory copied over the rootfs.
 #
@@ -414,8 +537,7 @@ if [ -n "${OVERLAY_DIR:-}" ]; then
         "usr/local/bin/nucleus-tool-proxy" \
         "usr/local/bin/nucleus-net-probe" \
         "usr/local/bin/nucleus-workload-probe" \
-        "usr/local/bin/nucleus-egress-probe" \
-        "usr/local/bin/guest-net.sh"; do
+        "usr/local/bin/nucleus-egress-probe"; do
         if [ -e "$OVERLAY_DIR/$guarded" ]; then
             echo "WARNING: overlay shadowed $guarded; restoring the nucleus binary" >&2
         fi
@@ -431,7 +553,9 @@ if [ -n "${OVERLAY_DIR:-}" ]; then
 # runs it as the workload); guarded like podlist so lanes that do not build it
 # skip cleanly rather than error.
 [ -f "$ADVERSARY_PROBE_BIN" ] && cp "$ADVERSARY_PROBE_BIN" "$ROOTFS_DIR/usr/local/bin/nucleus-adversary-probe"
-    cp "$SCRIPT_DIR/guest-net.sh" "$ROOTFS_DIR/usr/local/bin/guest-net.sh"
+# The MCP bridge an agent in the pod uses (#2696 P2); the release builds it,
+# boot lanes that do not are skipped like the probes above.
+[ -f "$MCP_BIN" ] && cp "$MCP_BIN" "$ROOTFS_DIR/usr/local/bin/nucleus-mcp"
     if [ -e "$OVERLAY_DIR/init" ]; then
         echo "WARNING: overlay shadowed /init; restoring the nucleus init" >&2
     fi
@@ -443,13 +567,18 @@ if [ -n "${OVERLAY_DIR:-}" ]; then
 fi
 
 # Set executable permissions
+# The independently built unprivileged adapter is a required guest input.
+# Copy after overlays; absence fails the build.
+cp "$EGRESS_HTTP_BIN" "$ROOTFS_DIR/usr/local/bin/nucleus-egress-http"
+chmod +x "$ROOTFS_DIR/usr/local/bin/nucleus-egress-http"
 chmod +x "$ROOTFS_DIR/init"
 chmod +x "$ROOTFS_DIR/usr/local/bin/nucleus-tool-proxy"
 chmod +x "$ROOTFS_DIR/usr/local/bin/nucleus-net-probe"
 chmod +x "$ROOTFS_DIR/usr/local/bin/nucleus-workload-probe"
 chmod +x "$ROOTFS_DIR/usr/local/bin/nucleus-egress-probe"
+[ -f "$ROOTFS_DIR/usr/local/bin/nucleus-podlist-probe" ] && chmod +x "$ROOTFS_DIR/usr/local/bin/nucleus-podlist-probe"
 [ -f "$ROOTFS_DIR/usr/local/bin/nucleus-adversary-probe" ] && chmod +x "$ROOTFS_DIR/usr/local/bin/nucleus-adversary-probe"
-chmod +x "$ROOTFS_DIR/usr/local/bin/guest-net.sh"
+[ -f "$ROOTFS_DIR/usr/local/bin/nucleus-mcp" ] && chmod +x "$ROOTFS_DIR/usr/local/bin/nucleus-mcp"
 
 # Build ext4 image from directory
 rm -f "$ROOTFS_IMG"

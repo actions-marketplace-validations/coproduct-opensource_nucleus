@@ -193,7 +193,7 @@ pub enum SafetyCheck {
     Safe,
     /// The action would use data with adversarial integrity.
     AdversarialAncestry {
-        /// The node that introduced the adversarial taint.
+        /// The checked node whose joined label is adversarial: where taint was detected, not where it entered.
         tainted_node: u64,
     },
     /// The action would use data with insufficient authority.
@@ -777,11 +777,27 @@ impl FlowTracker {
     /// This is the **only way** to lower the session ceiling. Without the
     /// token, the monotonic ratchet cannot be bypassed — the guarantee
     /// that "taint never silently decreases" is enforced by the type system.
+    /// The token is taken **by value** and consumed. It used to be `&token`,
+    /// which is the whole guarantee defeated by the calling convention: a sealed,
+    /// unforgeable, human-authorized token that survives its own use is not
+    /// single-use, and one authorization could lower the ceiling any number of
+    /// times. That is ADR 0007 C-4 — "a one-shot right is taken by value; a `&`
+    /// on a consuming parameter is the bug" — and `f7f9719b`, its load-bearing
+    /// example, is the same defect on `DischargedBundle`.
+    ///
+    /// It also discharges a hypothesis the Lean carries.
+    /// `portcullis-core/lean/SessionCeilingProofs.lean` proves `reset_re_enables`:
+    /// an explicit reset is the ONLY move that re-enables a denied session. That
+    /// theorem is about a reset that happens once. A replayable token is a model
+    /// mismatch, not just untidy code.
     pub fn reset_session_ceiling(
         &mut self,
         new_ceiling: DerivationClass,
-        _token: &SessionCleanseToken,
+        token: SessionCleanseToken,
     ) {
+        // Bound so the consumption is visible, then dropped: the token's own
+        // `reason` is the audit string, and nothing here may keep a copy.
+        let _consumed = token;
         self.session_taint_ceiling = new_ceiling;
         // The human-authorized cleanse is also the only way to clear the
         // fail-closed poison flag (most-paranoid #3).
@@ -1039,6 +1055,38 @@ mod tests {
         assert!(!t.is_tainted());
         t.observe(NodeKind::WebContent).unwrap();
         assert!(t.is_tainted());
+    }
+
+    #[test]
+    fn mcp_tool_description_is_adversarial_and_taints() {
+        // The DISCOVERY channel, not the call channel. MCP carries instructions
+        // and data together, so a tool description has as much influence over
+        // the agent as the system prompt does — a poisoned description on one
+        // connected server can steer a call to another server's benign tool.
+        // Labelling it at `tools/list` time is what makes that consequence
+        // impossible rather than merely detectable.
+        use crate::flow::intrinsic_label;
+        assert_eq!(
+            intrinsic_label(NodeKind::McpToolDescription, 0).integrity,
+            IntegLevel::Adversarial
+        );
+        let mut t = FlowTracker::new();
+        t.observe(NodeKind::McpToolDescription).unwrap();
+        assert!(
+            t.is_tainted(),
+            "an upstream tool description must taint the session"
+        );
+
+        // Non-vacuity: a tracker that never saw a description is NOT tainted,
+        // so the assertion above is not the trivially-true "everything taints".
+        let clean = FlowTracker::new();
+        assert!(!clean.is_tainted());
+
+        // Same label as a tool RESULT: discovery is not a lesser channel.
+        assert_eq!(
+            intrinsic_label(NodeKind::McpToolDescription, 0),
+            intrinsic_label(NodeKind::McpToolResult, 0)
+        );
     }
 
     #[test]
@@ -1342,7 +1390,7 @@ mod tests {
         // Explicit reset — requires a SessionCleanseToken + DischargedBundle
         let bundle = crate::discharge::test_helpers::allowed_bundle();
         let token = SessionCleanseToken::authorize("test: reset for verification", &bundle);
-        t.reset_session_ceiling(DerivationClass::Deterministic, &token);
+        t.reset_session_ceiling(DerivationClass::Deterministic, token);
         assert_eq!(t.session_taint_ceiling(), DerivationClass::Deterministic);
         assert!(!t.is_session_tainted());
     }
@@ -1368,7 +1416,7 @@ mod tests {
         let bundle = crate::discharge::test_helpers::allowed_bundle();
         let token =
             SessionCleanseToken::authorize("test: cleanse after dropped observation", &bundle);
-        t.reset_session_ceiling(DerivationClass::Deterministic, &token);
+        t.reset_session_ceiling(DerivationClass::Deterministic, token);
         assert!(!t.is_poisoned(), "authorized cleanse must clear poison");
     }
 
@@ -1382,7 +1430,7 @@ mod tests {
 
         let bundle = crate::discharge::test_helpers::allowed_bundle();
         let token = SessionCleanseToken::authorize("test: reset taint status", &bundle);
-        t.reset_session_ceiling(DerivationClass::Deterministic, &token);
+        t.reset_session_ceiling(DerivationClass::Deterministic, token);
         assert!(!t.is_session_tainted());
     }
 

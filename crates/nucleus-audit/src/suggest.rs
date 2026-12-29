@@ -8,10 +8,10 @@
 //! capabilities entirely. This matches the nucleus approach — the agent can
 //! still do useful work, but dangerous paths require explicit approval.
 
+use portcullis::CapabilityLevel;
 use portcullis::profile::{
     BudgetSpec, CapabilitiesSpec, ObligationSpec, PathsSpec, ProfileSpec, TimeSpec,
 };
-use portcullis::CapabilityLevel;
 
 use crate::finding::{Finding, ScanReport, Severity};
 
@@ -102,11 +102,26 @@ pub fn suggest_profile(report: &ScanReport) -> ProfileSpec {
         "Auto-generated minimal profile matching observed capabilities.".to_string()
     };
 
+    // Consent is explicit: every operation the suggestion permits and does not
+    // obligate is declared autonomous, by name.
+    let autonomous = caps
+        .to_lattice()
+        .permitted_operations()
+        .into_iter()
+        .filter(|op| {
+            !obligations
+                .iter()
+                .any(|o| portcullis::Operation::from(o) == *op)
+        })
+        .map(ObligationSpec::from_operation)
+        .collect();
+
     ProfileSpec {
         name,
         description: Some(description),
         capabilities: caps,
         obligations,
+        autonomous,
         paths: Some(paths),
         budget: Some(BudgetSpec::default()),
         time: Some(TimeSpec {
@@ -216,7 +231,7 @@ pub fn format_suggestion(profile: &ProfileSpec, findings: &[Finding]) -> String 
     out.push_str("#\n\n");
 
     // Serialize the profile
-    let yaml = serde_yaml::to_string(profile).unwrap_or_else(|_| "# error serializing".into());
+    let yaml = nucleus_yaml::to_string(profile).unwrap_or_else(|_| "# error serializing".into());
     out.push_str(&yaml);
     out
 }
@@ -259,11 +274,11 @@ pub fn mcp_allowlist_snippet(report: &ScanReport) -> Option<String> {
                 deny_rules.push(format!("mcp__{}__create_pull_request", server_name));
             }
         }
-        if finding.category == "mcp_communication" {
-            if let Some(server_name) = extract_mcp_server_name(&finding.title) {
-                deny_rules.push(format!("mcp__{}__send_message", server_name));
-                deny_rules.push(format!("mcp__{}__post_message", server_name));
-            }
+        if finding.category == "mcp_communication"
+            && let Some(server_name) = extract_mcp_server_name(&finding.title)
+        {
+            deny_rules.push(format!("mcp__{}__send_message", server_name));
+            deny_rules.push(format!("mcp__{}__post_message", server_name));
         }
     }
 

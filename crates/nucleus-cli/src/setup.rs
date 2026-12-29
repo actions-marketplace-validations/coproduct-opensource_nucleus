@@ -1,20 +1,23 @@
-//! Setup command - one-line macOS setup for Nucleus
-//!
-//! Provisions a Lima VM with Firecracker, downloads artifacts, and generates secrets.
+//! Configure an Apple host or provision the legacy Lima/Linux installation.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use std::path::PathBuf;
 use std::process::Command;
 use tracing::{info, warn};
 
 use crate::config;
-use crate::keychain::{self, SecretKind, SecretStore};
+use crate::keychain;
 use crate::provision::{self, ArtifactSource, Tier2Host};
 
-/// Set up nucleus environment (Lima VM, artifacts, secrets)
+mod apple_host;
+
+/// Set up the selected nucleus host
 #[derive(Args, Debug)]
 pub struct SetupArgs {
+    /// Configure an Apple Container host from JSON instead of provisioning Lima
+    #[arg(long, conflicts_with_all = ["force", "skip_vm", "vm_name", "vm_cpus", "vm_memory_gib", "vm_disk_gib", "rotate_secrets", "skip_artifacts", "install_deps", "artifacts", "replace_binaries"])]
+    pub apple_host_config: Option<PathBuf>,
     /// Force re-setup even if already configured
     #[arg(long)]
     pub force: bool,
@@ -39,8 +42,8 @@ pub struct SetupArgs {
     #[arg(long, default_value = "50")]
     pub vm_disk_gib: u32,
 
-    /// Rotate existing secrets
-    #[arg(long)]
+    /// Retired (#3436): setup stores no secrets to rotate. Refused by name.
+    #[arg(long, hide = true)]
     pub rotate_secrets: bool,
 
     /// Skip artifact download (for offline setup)
@@ -69,6 +72,25 @@ pub struct SetupArgs {
     /// ignores it.
     #[arg(long, value_enum, default_value = "auto")]
     pub artifacts: ArtifactSourceArg,
+
+    /// Replace an installed `nucleus` or `nucleus-node` that differs from the
+    /// one setup would install.
+    ///
+    /// Without it, setup installs a binary only where there is none, skips one
+    /// that is byte-identical, and refuses — naming both — where they differ,
+    /// so a locally built binary is never silently swapped for another (#2396).
+    #[arg(long)]
+    pub replace_binaries: bool,
+}
+
+impl SetupArgs {
+    fn replace_binaries(&self) -> provision::ReplaceBinaries {
+        if self.replace_binaries {
+            provision::ReplaceBinaries::Replace
+        } else {
+            provision::ReplaceBinaries::Refuse
+        }
+    }
 }
 
 /// CLI spelling of [`provision::ArtifactSource`].
@@ -175,13 +197,36 @@ impl MacOSVersion {
 }
 
 /// Execute the setup command
-pub async fn execute(args: SetupArgs) -> Result<()> {
+pub async fn execute(args: SetupArgs, config_path: &str) -> Result<()> {
+    refuse_retired_flags(&args)?;
+    let configured = config::Config::load(config_path)?;
+    if let Some(path) = args
+        .apple_host_config
+        .as_ref()
+        .or(configured.node.apple_host_config.as_ref())
+    {
+        return apple_host::execute(&args, path, config_path).await;
+    }
     println!("Nucleus Setup");
     println!("=============\n");
 
     // Step 1: Detect platform
     let platform = detect_platform()?;
     print_platform_info(&platform);
+
+    // Before the VM, the secrets or any download: decide where the guest
+    // artifacts come from. A pinned release that is not published — which a
+    // CLI built from `main` meets between the pin's bump and its tag — or that
+    // cannot be looked up is refused here, by name, rather than surfacing as a
+    // download failure after the VM, Firecracker and the kernel.
+    let plan = match (args.skip_artifacts, tier2_host_for(&args, &platform)) {
+        (false, Some(_)) => Some(provision::plan_tier2_artifacts(
+            tier2_arch(&platform)?,
+            args.artifacts.into(),
+            provision::lookup_release,
+        )?),
+        (true, _) | (false, None) => None,
+    };
 
     match &platform {
         Platform::MacOS { chip, version } => {
@@ -209,9 +254,16 @@ pub async fn execute(args: SetupArgs) -> Result<()> {
         }
     }
 
-    // Step 3: Generate and store secrets
-    println!("\nSetting up secrets...");
-    setup_secrets(&args)?;
+    // Step 3: Remove secrets earlier releases stored. Setup creates none.
+    println!("\nRemoving retired secrets...");
+    remove_retired_secrets()?;
+
+    // An earlier setup wrote the node's retired API secret into node.env.
+    // Nothing reads it any more; take it out even when this run will not
+    // rewrite the file (`--skip-artifacts`), and say so (#3294).
+    if let Some(host) = tier2_host_for(&args, &platform) {
+        provision::scrub_retired_node_env(&host)?;
+    }
 
     // Step 4: Install everything the host needs to actually launch a pod.
     //
@@ -220,7 +272,7 @@ pub async fn execute(args: SetupArgs) -> Result<()> {
     // Firecracker and a kernel and no way to run nucleus.
     if !args.skip_artifacts {
         println!("\nInstalling Tier 2 components...");
-        provision_tier2_host(&args, &platform)?;
+        provision_tier2_host(&args, &platform, plan).await?;
     } else {
         println!("\nSkipping component install (--skip-artifacts) — Tier 2 will not work.");
     }
@@ -245,24 +297,32 @@ pub async fn execute(args: SetupArgs) -> Result<()> {
     // tool-proxy. That gap let setup report "Tier 2 works on this host" on a VM
     // with no nucleus-node and no nucleus rootfs — measured 2026-07-29.
     let host = tier2_host_for(&args, &platform);
+    let verification;
     if let (Some(host), false) = (host, args.skip_verify) {
-        if let Err(e) = crate::verify::verify_tier2(&host, &args.vm_name) {
-            print_setup_summary(&args, &platform, false);
+        if let Err(e) = crate::verify::verify_tier2(&host, &args.vm_name).await {
+            print_setup_summary(&args, &platform, Verification::Failed);
+            // Do NOT name a cause here. This runs for ANY verification failure,
+            // and asserting "the pod could not boot" was wrong on a run where the
+            // pod booted in 2.7 s and passed 16 checks before a later assertion
+            // refused (#2372). `{e}` already says what actually failed.
             bail!(
-                "setup finished, but a nucleus pod could not boot — Tier 2 is not usable yet.\n\
+                "setup finished, but Tier 2 verification did not pass.\n\
                  {e}\n\
                  Re-run the check on its own with: nucleus verify --tier2\n\
                  To skip it: nucleus setup --skip-verify"
             );
         }
+        verification = Verification::Passed;
     } else if !args.skip_verify {
         println!("\nNo Tier 2 host to verify against on this platform.");
+        verification = Verification::NotRun("no Tier 2 host on this platform");
     } else {
         println!("\nSkipping verification (--skip-verify) — Tier 2 is unverified.");
+        verification = Verification::NotRun("you passed --skip-verify");
     }
 
     // Step 7: Print summary
-    print_setup_summary(&args, &platform, true);
+    print_setup_summary(&args, &platform, verification);
 
     Ok(())
 }
@@ -488,7 +548,15 @@ async fn setup_lima_vm(args: &SetupArgs, chip: &AppleChip) -> Result<()> {
         .context("Failed to start Lima VM")?;
 
     if !status.success() {
-        bail!("Lima VM failed to start. Check: limactl list");
+        // `limactl start` fails the same way ("did not receive an event with the
+        // running status") whether the guest is still provisioning or stopped at
+        // a prompt forever. Say which.
+        let diagnosis = crate::lima_boot::diagnose(&args.vm_name);
+        bail!(
+            "Lima VM failed to start: {}\n{}",
+            diagnosis.summary(),
+            diagnosis.remedy(&args.vm_name)
+        );
     }
 
     println!("Lima VM '{}' is running", args.vm_name);
@@ -588,8 +656,10 @@ fn delete_lima_vm(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn setup_secrets(args: &SetupArgs) -> Result<()> {
-    // Say this BEFORE the first Keychain call. Reading an existing item from a
+/// Delete every secret an earlier `setup` stored that nothing reads any more.
+/// Setup creates none (#3294, #3436).
+fn remove_retired_secrets() -> Result<()> {
+    // Say this BEFORE the first Keychain call. Touching an existing item from a
     // binary the Keychain has not authorised opens a GUI dialog, and until it is
     // answered the process simply stops — no output, no timeout, no hint. Hit
     // while testing this very command: a rebuilt `nucleus` hung here for minutes
@@ -599,36 +669,26 @@ fn setup_secrets(args: &SetupArgs) -> Result<()> {
     #[cfg(target_os = "macos")]
     println!("   `nucleus` needs approving once. Setup waits here until you answer.)");
 
-    for kind in SecretKind::all() {
-        let exists = SecretStore::exists(*kind)?;
-
-        if exists && args.rotate_secrets {
-            keychain::rotate_secret(*kind)?;
-            println!("  Rotated: {}", kind.description());
-        } else if exists {
-            println!("  Exists: {}", kind.description());
-        } else {
-            let (_, _) = SecretStore::get_or_create(*kind)?;
-            keychain::MetadataStore::set(*kind, keychain::SecretMetadata::new())?;
-            println!("  Created: {}", kind.description());
-        }
+    let removed = keychain::remove_retired()?;
+    for account in &removed {
+        println!("  Removed retired secret: {account} (nothing reads it any more)");
     }
-
-    for (kind, days) in keychain::check_rotation_status()? {
-        if days <= 0 {
-            warn!(
-                "Secret '{}' is overdue for rotation! Run: nucleus setup --rotate-secrets",
-                kind.description()
-            );
-        } else {
-            info!(
-                "Secret '{}' will need rotation in {} days",
-                kind.description(),
-                days
-            );
-        }
+    if removed.is_empty() {
+        println!("  No retired secrets stored");
     }
+    Ok(())
+}
 
+/// `--rotate-secrets` rotated the HMAC secrets setup used to store. There are
+/// none any more, so the flag is refused by name rather than silently doing
+/// nothing (#3436).
+fn refuse_retired_flags(args: &SetupArgs) -> Result<()> {
+    if args.rotate_secrets {
+        bail!(
+            "--rotate-secrets is retired (#3436): setup stores no shared secrets to rotate. \
+             The node and CLI authenticate with mTLS identities; drop the flag."
+        );
+    }
     Ok(())
 }
 
@@ -664,8 +724,12 @@ fn tier2_arch(platform: &Platform) -> Result<&'static str> {
 /// `nucleus_spec::vmm_version`. Nothing is named by a literal in this file, and
 /// nothing is named by the Lima template — which is how the three provisioners
 /// came to disagree, one of them on a URL that 404s.
-fn provision_tier2_host(args: &SetupArgs, platform: &Platform) -> Result<()> {
-    let Some(host) = tier2_host_for(args, platform) else {
+async fn provision_tier2_host(
+    args: &SetupArgs,
+    platform: &Platform,
+    plan: Option<provision::Tier2Plan>,
+) -> Result<()> {
+    let (Some(host), Some(plan)) = (tier2_host_for(args, platform), plan) else {
         println!("  No Tier 2 host on this platform — nothing to install.");
         return Ok(());
     };
@@ -676,32 +740,43 @@ fn provision_tier2_host(args: &SetupArgs, platform: &Platform) -> Result<()> {
 
     provision::install_firecracker(&host, arch)?;
     provision::install_kernel(&host, arch, &cache_dir)?;
-    provision::install_tier2_artifacts(&host, arch, &cache_dir, args.artifacts.into())?;
+    provision::install_tier2_artifacts(&host, arch, &cache_dir, plan, args.replace_binaries())?;
 
-    // The secrets already exist — `setup_secrets` created them a step ago, and
-    // on an existing install they predate this run. They were simply never
-    // handed to the node, which is why its unit could not start it.
-    let auth = secret_hex(SecretKind::NodeAuthSecret)?;
-    let proxy = secret_hex(SecretKind::ProxyAuthSecret)?;
-    let approval = secret_hex(SecretKind::ApprovalSecret)?;
-    provision::install_node_service(&host, &provision::node_env_body(&auth, &proxy, &approval))?;
+    // The node is handed no shared secret. Its API is mTLS-only (Move B), so
+    // the CLI reaches it with the identity minted below (#3294), and its pods'
+    // proxies authenticate it by transport and verify approvals against its
+    // Ed25519 key, so the proxy secrets went with #2446 step 3.
+    // A fresh canary per setup. It is not a stored secret: it exists only so the
+    // guest leak sweep has something real to fail to find, and rotating it every
+    // run means a value that DID leak once cannot keep passing later (#2372).
+    let canary = hex::encode(rand::random::<[u8; 16]>());
+
+    // Seeds the node's CA (before install_node_service starts its unit, so
+    // the node's own first boot loads this root rather than creating its
+    // own) and mints this CLI's client identity from it — Move A step 5's
+    // --tls-cert/--tls-key/--trust-bundle material. "nucleus.local" matches
+    // nucleus-node's own --identity-trust-domain default; the two must
+    // agree; there is no --trust-domain flag on `setup` yet to diverge.
+    let mtls = provision::provision_mtls_identity(&host, "nucleus.local").await?;
+    println!("  mTLS identity provisioned:");
+    println!("    client cert:   {}", mtls.cli_cert.display());
+    println!("    client key:    {}", mtls.cli_key.display());
+    println!("    trust bundle:  {}", mtls.trust_bundle.display());
+    println!(
+        "    `nucleus node` finds these automatically — no flags needed. To point at a \
+         different identity: --tls-cert {} --tls-key {} --trust-bundle {}",
+        mtls.cli_cert.display(),
+        mtls.cli_key.display(),
+        mtls.trust_bundle.display()
+    );
+    println!(
+        "    (mTLS is mandatory on the node's HTTP API now — there is no plaintext/HMAC \
+         fallback to opt out of.)"
+    );
+
+    provision::install_node_service(&host, &provision::node_env_body(&canary))?;
 
     Ok(())
-}
-
-/// A stored secret in the encoding the rest of the CLI signs with.
-///
-/// `run.rs` and `node.rs` both use `hex::encode`; the node must be started with
-/// the same string or every signed request fails in a way that reads like clock
-/// skew rather than an encoding mismatch.
-fn secret_hex(kind: SecretKind) -> Result<String> {
-    let raw = SecretStore::get(kind)?.ok_or_else(|| {
-        anyhow!(
-            "secret '{}' is missing; re-run nucleus setup",
-            kind.description()
-        )
-    })?;
-    Ok(hex::encode(raw))
 }
 
 fn get_lima_config_path() -> Result<PathBuf> {
@@ -749,11 +824,13 @@ memory_gib = {memory}
 disk_gib = {disk}
 
 [node]
-# nucleus-node endpoint (forwarded from Lima VM)
-url = "http://127.0.0.1:8080"
-# gRPC endpoint for internal communication
-grpc_url = "http://127.0.0.1:9180"
-# Actor name for signed requests
+# nucleus-node endpoint (forwarded from Lima VM). mTLS-only since Move B —
+# there is no plaintext/HMAC fallback.
+url = "https://127.0.0.1:8080"
+# gRPC endpoint for internal communication (also mTLS-only since Move B)
+grpc_url = "https://127.0.0.1:9180"
+# Actor name recorded on requests (used only by the HMAC fallback path, for
+# a node not yet migrated past Move B)
 actor = "nucleus-cli"
 
 [firecracker]
@@ -802,57 +879,170 @@ timeout_seconds = 3600
 /// The old next-steps list told the user to cross-compile binaries and run
 /// `build-rootfs.sh` at a path printed as a literal `/host/.../`. Those steps are
 /// what `setup` now does; leaving them here would be instructions for the bug.
-fn print_setup_summary(args: &SetupArgs, platform: &Platform, succeeded: bool) {
-    println!();
-    if succeeded {
-        println!("Setup complete");
-        println!("==============");
+/// What setup is entitled to CLAIM at the end, which is not the same as whether it finished.
+///
+/// It used to be one `bool` meaning "setup finished", and the Tier 2 claim hung off it. That is
+/// how `nucleus setup --skip-verify` came to print "A real nucleus pod booted ... Tier 2 works
+/// here" three lines under "Skipping verification (--skip-verify) — Tier 2 is unverified"
+/// (#2714). Both lines were produced by the same run; one of them was false. Three paths reach a
+/// successful finish and only ONE of them proved anything, so the state has to distinguish them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verification {
+    /// A real pod booted, proved itself, and served and refused the operations it should.
+    Passed,
+    /// Nothing was verified. Carries why, because the reason is what the reader needs.
+    NotRun(&'static str),
+    /// Verification ran and refused.
+    Failed,
+}
+
+/// The end-of-setup summary as TEXT, so what it claims can be asserted in a test rather than
+/// read off a terminal.
+fn setup_summary(args: &SetupArgs, platform: &Platform, verification: Verification) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.push('\n');
+    if verification == Verification::Failed {
+        out.push_str("Setup did not finish\n====================\n");
     } else {
-        println!("Setup did not finish");
-        println!("====================");
+        out.push_str("Setup complete\n==============\n");
     }
-    println!();
+    out.push('\n');
 
     match platform {
         Platform::MacOS { chip, version } => {
             let arch = chip.linux_arch();
             if chip.supports_nested_virt() && version.supports_nested_virt() {
-                println!(
+                let _ = writeln!(
+                    out,
                     "Lima VM '{}' has nested virtualization ({arch}).",
                     args.vm_name
                 );
             } else {
                 // No "emulation mode" line. There is no emulation mode: without
                 // /dev/kvm, Firecracker does not start.
-                println!(
+                let _ = writeln!(
+                    out,
                     "Lima VM '{}' has NO nested virtualization, so no /dev/kvm and no Tier 2.",
                     args.vm_name
                 );
             }
         }
-        Platform::Linux => println!("This host has KVM."),
+        Platform::Linux => out.push_str("This host has KVM.\n"),
         _ => {}
     }
 
-    println!();
-    if succeeded {
-        println!("A real nucleus pod booted, proved its identity to its own tool-proxy,");
-        println!("served an allowed operation and refused a forbidden one. Tier 2 works here.");
-        println!();
-        println!("Next:");
-        println!("  nucleus verify --tier2    re-run that proof any time");
-        println!("  nucleus doctor            check the components are still installed");
-        println!("  nucleus start             run the node as a service");
-    } else {
-        println!("Next:");
-        println!("  nucleus doctor            which component is missing");
-        println!("  nucleus verify --tier2    re-run the boot check on its own");
+    out.push('\n');
+    match verification {
+        Verification::Passed => {
+            out.push_str(
+                "A real nucleus pod booted, proved its identity to its own tool-proxy,\n\
+                 served an allowed operation and refused a forbidden one. Tier 2 works here.\n\
+                 \n\
+                 Next:\n  \
+                 nucleus verify --tier2    re-run that proof any time\n  \
+                 nucleus doctor            check the components are still installed\n  \
+                 nucleus start             run the node as a service\n",
+            );
+        }
+        Verification::NotRun(why) => {
+            let _ = writeln!(out, "Tier 2 is UNVERIFIED on this host: {why}.");
+            out.push_str(
+                "Nothing booted a pod, so nothing here says whether Tier 2 works.\n\
+                 \n\
+                 Next:\n  \
+                 nucleus verify --tier2    prove it, or find out what is missing\n  \
+                 nucleus doctor            check the components are installed\n",
+            );
+        }
+        Verification::Failed => {
+            out.push_str(
+                "Next:\n  \
+                 nucleus doctor            which component is missing\n  \
+                 nucleus verify --tier2    re-run the boot check on its own\n",
+            );
+        }
     }
+    out
+}
+
+fn print_setup_summary(args: &SetupArgs, platform: &Platform, verification: Verification) {
+    print!("{}", setup_summary(args, platform, verification));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The summary only reads `vm_name`, and clap owns the rest; parsing an empty argv is the
+    /// honest way to get the defaults a real run would have.
+    fn summary_args() -> SetupArgs {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Only {
+            #[command(flatten)]
+            args: SetupArgs,
+        }
+        Only::parse_from(["setup"]).args
+    }
+
+    /// #3436: `--rotate-secrets` has nothing left to rotate, so it is refused by
+    /// name instead of being accepted and doing nothing; a run without it is not.
+    #[test]
+    fn rotate_secrets_is_refused_by_name() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Only {
+            #[command(flatten)]
+            args: SetupArgs,
+        }
+        let args = Only::parse_from(["setup", "--rotate-secrets"]).args;
+        let err = refuse_retired_flags(&args).unwrap_err().to_string();
+        assert!(err.contains("--rotate-secrets is retired"), "{err}");
+        refuse_retired_flags(&summary_args()).unwrap();
+    }
+
+    /// **The claim may only appear when something was actually verified.**
+    ///
+    /// `nucleus setup --skip-verify` printed "Skipping verification (--skip-verify) — Tier 2 is
+    /// unverified." and then, three lines later, "A real nucleus pod booted ... Tier 2 works
+    /// here." No pod booted. One `bool` carried both "setup finished" and "Tier 2 was proved",
+    /// and the second is not implied by the first — three paths reach a successful finish and
+    /// only one of them proves anything (#2714).
+    #[test]
+    fn setup_claims_tier2_works_only_when_tier2_was_verified() {
+        let args = summary_args();
+        let platform = Platform::Linux;
+        const CLAIM: &str = "A real nucleus pod booted";
+
+        let passed = setup_summary(&args, &platform, Verification::Passed);
+        assert!(
+            passed.contains(CLAIM),
+            "a verified run must still make the claim:\n{passed}"
+        );
+
+        for why in [
+            "you passed --skip-verify",
+            "no Tier 2 host on this platform",
+        ] {
+            let text = setup_summary(&args, &platform, Verification::NotRun(why));
+            assert!(
+                !text.contains(CLAIM),
+                "unverified setup claimed a pod booted:\n{text}"
+            );
+            assert!(
+                text.contains("UNVERIFIED") && text.contains(why),
+                "an unverified run must say so, and why:\n{text}"
+            );
+        }
+
+        let failed = setup_summary(&args, &platform, Verification::Failed);
+        assert!(
+            !failed.contains(CLAIM),
+            "a failed run claimed a pod booted:\n{failed}"
+        );
+        assert!(failed.contains("Setup did not finish"), "{failed}");
+    }
 
     /// The template must carry the VM's SHAPE and name no artifact versions.
     ///
@@ -912,6 +1102,42 @@ mod tests {
                 "{chip:?} template must disable BOTH system and user containerd; got:{block}"
             );
         }
+    }
+
+    /// A boot must neither stop to ask for a manual fsck nor ask invisibly.
+    ///
+    /// On 2026-09-16 both happened at once: the initramfs refused to repair an
+    /// ext4 left dirty by an unclean stop, and waited at a BusyBox shell on
+    /// `ttyAMA0`, a console VZ does not have. Lima said "running" for ten
+    /// minutes and the VM was unreachable. `fsck.repair=yes` removes the
+    /// question; `console=hvc0` (VZ's only console) makes any other one visible
+    /// to `nucleus doctor`. QEMU already serves the image's `ttyS0`.
+    #[test]
+    fn the_templates_boot_unattended_and_visibly() {
+        for (chip, template) in [
+            (AppleChip::M3, lima_template(&AppleChip::M3)),
+            (AppleChip::Intel, lima_template(&AppleChip::Intel)),
+        ] {
+            let line = template
+                .lines()
+                .find(|l| l.contains("GRUB_CMDLINE_LINUX_DEFAULT="))
+                .unwrap_or_else(|| panic!("{chip:?} template sets no kernel cmdline"));
+            assert!(
+                line.contains("fsck.repair=yes"),
+                "{chip:?} template must let the initramfs repair the root fs: {line}"
+            );
+            // Appended to the image's defaults, not replacing them.
+            assert!(line.contains("$GRUB_CMDLINE_LINUX_DEFAULT "), "{line}");
+            assert!(
+                template.contains("> /etc/default/grub.d/") && template.contains("update-grub"),
+                "{chip:?} template must write a grub.d drop-in AND regenerate grub.cfg"
+            );
+        }
+        let arm = lima_template(&AppleChip::M3);
+        assert!(
+            arm.contains("console=hvc0"),
+            "the VZ template must put the console where VZ can capture it"
+        );
     }
 
     /// Each template must still describe the right machine.
@@ -974,26 +1200,26 @@ mod apple_chip_tests {
     /// to Firecracker under Lima's `vz` backend.
     #[test]
     fn m5_and_newer_are_recognised_and_support_nested_virt() {
-        for (brand, gen) in [
+        for (brand, generation) in [
             ("apple m5 pro", 5),
             ("apple m5 max", 5),
             ("apple m6", 6),
             ("apple m12 ultra", 12),
         ] {
-            assert_eq!(apple_silicon_generation(brand), Some(gen), "{brand}");
+            assert_eq!(apple_silicon_generation(brand), Some(generation), "{brand}");
         }
         assert!(AppleChip::M5OrNewer.supports_nested_virt());
     }
 
     #[test]
     fn the_known_generations_still_parse() {
-        for (brand, gen) in [
+        for (brand, generation) in [
             ("apple m1", 1),
             ("apple m2 pro", 2),
             ("apple m3 max", 3),
             ("apple m4", 4),
         ] {
-            assert_eq!(apple_silicon_generation(brand), Some(gen), "{brand}");
+            assert_eq!(apple_silicon_generation(brand), Some(generation), "{brand}");
         }
     }
 

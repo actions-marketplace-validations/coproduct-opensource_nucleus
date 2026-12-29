@@ -1,5 +1,6 @@
 [package]
 name = "nucleus-tool-proxy"
+default-run = "nucleus-tool-proxy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,13 +27,19 @@ red-team = []
 # Remote append-only audit sink (S3-compatible: AWS S3, MinIO, R2, Tigris)
 remote-audit = ["dep:aws-sdk-s3", "dep:aws-config"]
 # OpenTelemetry permission telemetry — emits OTLP spans for every verdict
-otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+otel = ["dep:nucleus-otel-bootstrap", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 
 [dependencies]
+nucleus-request-proof = { path = "../nucleus-request-proof" }
+nucleus-jsonl = { path = "../nucleus-jsonl", version = "1.0.0", features = ["async"] }
+nucleus-otel-bootstrap = { path = "../nucleus-otel-bootstrap", optional = true }
 # Wire types only. The guest must NOT link nucleus-cred-broker: that crate holds
 # Credential/CredentialStore, and deny.toml refuses it outside the composition
 # root. Attempting it failed `deny (bans)`, which is why this crate exists.
-nucleus-cred-protocol = { path = "../nucleus-cred-protocol" }
+nucleus-cred-protocol = { path = "../nucleus-cred-protocol", features = ["io"] }
+# The decision channel's one wire declaration (#2702, P7), which the node links
+# too. The proxy asks the host as well as its own kernel, in shadow (P8).
+nucleus-decision-protocol = { path = "../nucleus-decision-protocol", features = ["kernel"] }
 axum = { workspace = true }
 # Panic net: CatchPanicLayer converts a stray panic (e.g. a poisoned lock's
 # `.expect()`) into a fail-closed HTTP 500 instead of dropping the connection.
@@ -40,8 +47,14 @@ tower-http = { version = "0.7", features = ["catch-panic"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
+nucleus-yaml = { path = "../nucleus-yaml" }
 thiserror = { workspace = true }
+# Truthful clearing of a contended authority slot, behind `--clearing`.
+nucleus-authority-exchange = { path = "../nucleus-authority-exchange", version = "1.0.0" }
+nucleus-econ-types = { path = "../nucleus-econ-types", version = "1.0.0" }
+# A cleared round is written down per participant, signed and hash-chained.
+nucleus-lineage = { path = "../nucleus-lineage", version = "1.0.0" }
+nucleus-recompute = { path = "../nucleus-recompute", version = "1.0.0" }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -52,12 +65,12 @@ hex = { workspace = true }
 # signature against configured PUBLIC keys (verify_strict only — see M-3).
 # Was dev-only; promoted when /v1/approve gained the signature tier.
 ed25519-dalek = { workspace = true }
-# The workload-spawn hardening hook (setgroups/setgid/prctl/setrlimit in a
-# pre_exec closure). Same version the `nucleus` crate uses for `hardening.rs`.
+# `O_NOFOLLOW` for the exit report. (The workload-spawn hardening hook that
+# used to need it now lives in `nucleus::ChildConfinement`.)
 libc = "0.2"
-dirs = "6.0"
+dirs = "7.0"
 whoami = "2"
-reqwest = { workspace = true, features = ["rustls-no-provider", "json", "query"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "json", "query", "stream"] }
 url = "2.5"
 uuid = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
@@ -77,6 +90,8 @@ portcullis = { path = "../portcullis", features = ["serde", "spec", "crypto", "d
 nucleus-ifc-kernel = { path = "../nucleus-ifc-kernel", version = "1.0.0" }
 nucleus-permission-market = { path = "../nucleus-permission-market" }
 nucleus-provenance-memory = { path = "../nucleus-provenance-memory" }
+# Owner decisions: the one verifier that mints a SignedDecision (owner_decision.rs).
+nucleus-signed-decision = { path = "../nucleus-signed-decision" }
 # Sealed effect home (B5): the agent NET-EGRESS effect (`NetEffect::fetch`, the
 # real reqwest HTTP send) lives here behind the `_proof`-gated, PolicyEnforced
 # API. `net` pulls the reqwest HTTP stack into the sealed home; the tool-proxy
@@ -95,14 +110,15 @@ pem = "4"
 
 # File search tools
 glob = "0.3"
-walkdir = "2"
+walkdir = "3"
 regex = { workspace = true }
 x509-parser = { workspace = true }
 
 # MCP server mode (optional)
-rmcp = { version = "1.7", features = ["server", "macros", "transport-io"], optional = true }
+rmcp = { version = "3.10", features = ["server", "macros", "transport-io"], optional = true }
 schemars = { version = "1", optional = true }
 tokio-rustls = { workspace = true }
+nucleus-tls-provider = { path = "../nucleus-tls-provider" }
 rustls = { workspace = true }
 
 # OpenTelemetry permission telemetry (optional)
@@ -114,16 +130,25 @@ tracing-opentelemetry = { workspace = true, optional = true }
 # Remote audit sink (optional, S3-compatible)
 aws-sdk-s3 = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
+nix = { version = "0.32", default-features = false, features = ["fs", "process", "user"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-vsock = "0.7"
 
 [dev-dependencies]
+# The in-process replay ledger, so the request-proof adapters stay tested.
+nucleus-request-proof = { path = "../nucleus-request-proof", features = ["volatile-test-ledger"] }
 # Credential minting for the DLC admission provisioning tests (same rev as
 # portcullis's dlc-d pin).
 dlc-crypto = { git = "https://github.com/coproduct-opensource/delegation_calc.git", rev = "34358234cb46279c4ce8a8729736a4135174f65a" }
 dlc-d = { git = "https://github.com/coproduct-opensource/delegation_calc.git", rev = "34358234cb46279c4ce8a8729736a4135174f65a" }
 tempfile = { workspace = true }
+# A self-signed leaf carrying the launch-attestation OID: the forgery the
+# sandbox proof must refuse. Same version nucleus-identity signs with.
+rcgen = "0.14"
+# Draining a `Response` body to assert what a denial actually puts on the wire.
+http-body-util = "0.1"
 # In-process router driving for the H-3 panic-net regression test
 # (ServiceExt::oneshot). Dev-only; production graph unchanged.
 tower = { version = "0.5", features = ["util"] }
@@ -134,6 +159,14 @@ wiremock = "0.6"
 # corpus; already transitive via `portcullis`. Dev-only — production graph
 # unchanged. Used by tests/attack_corpus.rs.
 portcullis-core = { path = "../portcullis-core", features = ["test-helpers"] }
+# VerifiedAttestation::for_test (#2450 sealing) — synthetic attestations for
+# unit-testing verify_attested_receipt's cross-check logic in src/attestation.rs.
+# Resolver v2 keeps this test-only feature out of the published binary's
+# dependency graph; the real `[dependencies]` entry above stays unchanged.
+nucleus-identity = { path = "../nucleus-identity", features = ["tpm-devid", "test-helpers"] }
+# PublishedJournal::fail_next_write_for_test, for the store's uncertain-write
+# latch test. Dev-only; the published binary's graph is unchanged.
+nucleus-provenance-memory = { path = "../nucleus-provenance-memory", features = ["test-helpers"] }
 
 [lints]
 workspace = true

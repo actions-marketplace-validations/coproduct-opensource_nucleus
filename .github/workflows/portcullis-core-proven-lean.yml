@@ -14,25 +14,51 @@ name: Portcullis-Core Proven Lean
 #      crates/portcullis-core/lean/CONJECTURES.md — so a proven lib cannot rot,
 #      and a research hole cannot escape quarantine, and
 #   3. runs a `#print axioms` audit on the enforcement core to catch any
-#      `sorryAx` that a textual grep would miss via the proof dependency graph.
+#      `sorryAx` that a textual grep would miss via the proof dependency graph,
+#   4. audits the axioms of every declaration in every first-party module the
+#      build compiles, imports included (`cargo xtask lean-axiom-audit`, #3302).
+#      A library listed below whose import closure reaches a `sorryAx` is red
+#      and named — the list is checked against its closures, so a research
+#      file cannot ride into the proven build behind an `import`.
 #
-# `native_decide` is NOT banned here (unlike the Mathlib-free ck-policy/rubric/
-# econ trees): it is load-bearing in FlowGraphProofs.lean. It is instead
-# DISCLOSED — the #print axioms step surfaces `Lean.ofReduceBool` (native-
-# compiler TCB) so the trust boundary is visible, not hidden.
+# Native evaluation is admitted only by the per-theorem exception list.
+# FlowGraphProofs uses kernel-checked decide; owned compiler overrides are
+# rejected before any build or axiom audit.
 
 on:
   push:
     branches: ["main"]
     paths:
+      - "scripts/check-lean-external-state.py"
+      - "scripts/lean-axiom-audit.sh"
       - "crates/portcullis-core/lean/**"
       - ".github/workflows/portcullis-core-proven-lean.yml"
+      - ".github/actions/hydrate-mathlib/**"
+      - "crates/xtask/src/lean_replay/**"
+      - "crates/xtask/src/lean_axiom_audit/**"
+      - "crates/xtask/src/lean_tier.rs"
+      - "crates/xtask/src/lean_action_builds.rs"
   pull_request:
     paths:
+      - "scripts/check-lean-external-state.py"
+      - "scripts/lean-axiom-audit.sh"
       - "crates/portcullis-core/lean/**"
       - ".github/workflows/portcullis-core-proven-lean.yml"
+      - ".github/actions/hydrate-mathlib/**"
+      - "crates/xtask/src/lean_replay/**"
+      - "crates/xtask/src/lean_axiom_audit/**"
+      - "crates/xtask/src/lean_tier.rs"
+      - "crates/xtask/src/lean_action_builds.rs"
   merge_group:
   workflow_dispatch:
+
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: portcullis-core-proven-lean-real-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -40,118 +66,196 @@ permissions:
 jobs:
   portcullis-core-proven-lean:
     name: lake build + sorry-ban (proven tier)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install elan (Lean toolchain)
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      # WHY THIS EXISTS: `paths:` under `merge_group:` is accepted by the YAML
+      # schema and then IGNORED by GitHub — path filtering is not supported for
+      # merge_group events. So the scoping declared above holds on pull_request
+      # and is silently dropped in the merge queue, where the queue's
+      # speculative batches multiply it by the queue depth. A README-only PR
+      # was running the full Lean proof suite, once per queue entry.
+      #
+      # This restores the declared intent for merge_group only. On every other
+      # event GitHub's own `paths:` already decided, so the gate says yes and
+      # changes nothing.
+      - name: Is this change in scope?
+        id: scope
+        env:
+          # Never interpolate ${{ }} into a run script (zizmor
+          # template-injection hardening) — pass through env.
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.merge_group.head_sha }}
+          PATTERN: '^\.github/actions/hydrate-mathlib/|^crates/portcullis-core/lean/|^\.github/workflows/portcullis-core-proven-lean\.yml$|^scripts/(check-lean-external-state\.py|lean-axiom-audit\.sh)$|^crates/xtask/src/(lean_replay/|lean_axiom_audit/|lean_tier\.rs$|lean_action_builds\.rs$)'
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-            | sh -s -- -y --no-modify-path
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          if [ "$EVENT" != "merge_group" ]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            echo "$EVENT: GitHub's own paths: filter already applied."
+            exit 0
+          fi
+          if [ -z "${BASE:-}" ] || [ -z "${HEAD:-}" ]; then
+            # Fail OPEN: an unknown range must run the proofs, never skip them.
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            echo "merge_group with no base/head sha — running to be safe."
+            exit 0
+          fi
+          if git diff --name-only "$BASE" "$HEAD" | grep -qE "$PATTERN"; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            echo "in scope — running."
+          else
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+            echo "no file in this merge group matches $PATTERN — skipping the"
+            echo "expensive steps. This job still reports, so it remains usable"
+            echo "as a required status check."
+          fi
 
-      # Cache-poisoning ignored: formal-proof build only, no published artifacts.
-      - name: Cache Lake / Mathlib build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5 # zizmor: ignore[cache-poisoning]
+
+      # Reuse the previous run's Lake output. Lake decides freshness by content-hash
+      # traces, not mtimes, so an older .lake is sound: what changed rebuilds, the
+      # rest replays. Saved from main only (a merge-group or PR cache is visible to
+      # that ref alone). A miss or a failed restore costs time, never a verdict.
+      # Mathlib is left out: `lake exe cache get` fetches its oleans every run, and
+      # its checkout plus build is ~8 GB, most of the repository's cache quota.
+      - name: Restore Lake build output
+        id: lake-cache
+        if: steps.scope.outputs.relevant == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "5"
         with:
           path: |
-            crates/portcullis-core/lean/.lake
-            ~/.elan
-            ~/.cache/mathlib
-          key: lean-aeneas-${{ runner.os }}-${{ hashFiles('crates/portcullis-core/lean/lean-toolchain', 'crates/portcullis-core/lean/lakefile.lean', 'crates/portcullis-core/lean/lake-manifest.json') }}
+            crates/portcullis-core/lean/.lake/*
+            !crates/portcullis-core/lean/.lake/packages
+            crates/portcullis-core/lean/.lake/packages/*
+            !crates/portcullis-core/lean/.lake/packages/mathlib
+          key: lake-v1-portcullis-core-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/portcullis-core/lean/lean-toolchain', 'crates/portcullis-core/lean/lake-manifest.json', 'crates/portcullis-core/lean/lakefile.lean') }}-${{ github.job }}-${{ hashFiles('crates/portcullis-core/lean/**/*.lean', '!crates/portcullis-core/lean/.lake/**') }}
           restore-keys: |
-            lean-aeneas-${{ runner.os }}-
+            lake-v1-portcullis-core-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/portcullis-core/lean/lean-toolchain', 'crates/portcullis-core/lean/lake-manifest.json', 'crates/portcullis-core/lean/lakefile.lean') }}-${{ github.job }}-
+            lake-v1-portcullis-core-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/portcullis-core/lean/lean-toolchain', 'crates/portcullis-core/lean/lake-manifest.json', 'crates/portcullis-core/lean/lakefile.lean') }}-
 
-      # Prebuilt Mathlib oleans from Azure: ~5 min vs ~1 h cold compile.
-      - name: Fetch Mathlib cache (prebuilt oleans)
-        working-directory: crates/portcullis-core/lean
-        run: lake exe cache get || true
+      - name: Hydrate Mathlib artifacts
+        if: steps.scope.outputs.relevant == 'true'
+        uses: ./.github/actions/hydrate-mathlib
+        with:
+          package: crates/portcullis-core/lean
 
-      - name: lake build (proven tier — type-check all kernel-checked libs)
-        working-directory: crates/portcullis-core/lean
-        run: |
-          lake build \
-            PortcullisCoreBridge \
-            PortcullisCoreIFC \
-            IntegrityNoninterferenceExtracted \
-            ExposureProofs \
-            FlowProofs \
-            FlowGraphProofs \
-            DecidePureProofs \
-            DeclassifyProofs \
-            DeclassifySinkScopeExtracted \
-            CompartmentProofs \
-            DelegationProofs \
-            DerivationProofs \
-            SessionCeilingProofs \
-            GkatSyntaxProofs \
-            GkatGuardedStringProofs \
-            GkatInexpressibleProofs \
-            GkatUniquenessFrontierProofs \
-            GkatExistenceFrontierProofs \
-            GkatUAIndependenceProofs \
-            GkatObservationProofs \
-            GkatPullbackWitnessProofs \
-            GkatDerivativeProofs \
-            GkatWellNestedProofs \
-            GkatBisimulationProofs \
-            GkatCompletenessProofs \
-            GkatDerivativeFiniteProofs \
-            GkatDecisionProofs \
-            GkatBehaviorProofs \
-            GkatInexpressibilityProofs \
-            GkatCoequationProofs \
-            GkatFaithfulnessProofs \
-            GkatKleeneProofs \
-            GkatChainEliminationProofs \
-            ExposureLoopFixpointProofs \
-            GkatGuardedLoopBridge \
-            GkatWhileStep \
-            GkatOrderedProofs \
-            SnapshotCloneSafetyProofs \
-            DerivationCascadeAdmissible \
-            ReceiptChainProofs \
-            IFCSemilatticeProofs \
-            DelegationCategoryProofs \
-            GaloisConnectionProofs \
-            AttenuationProofs \
-            SemanticIFC \
-            MonoidalPermissionProofs \
-            ConstructiveSecurity \
-            WasiWorldFunctor \
-            WasiIfcBoundary \
-            BelnapDecisionProofs \
-            RepairAlgebraProofs \
-            MatrixBridge \
-            PortcullisCoreCapQuantale \
-            CapabilityResiduatedQuantaleProofs \
-            PortcullisCoreIdentity \
-            IdentityMaterialNoninterferenceExtracted \
-            PortcullisCoreChannel \
-            ChannelAdmissionExtracted \
-            SnapshotChannelBindingProofs \
-            AssuranceCoverage \
-            UniversalDetection \
-            PodMachineSpike \
-            PodCrossView \
-            IdentityOracleMirror \
-            ConfidentialityOracleMirror \
-            IntegrityOracleMirror \
+      - name: Build Lean project with cached artifacts
+        if: steps.scope.outputs.relevant == 'true'
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        env:
+          LEAN_NUM_THREADS: "4"
+        with:
+          lake-package-directory: crates/portcullis-core/lean
+          auto-config: "false"
+          build: "true"
+          test: "false"
+          lint: "false"
+          use-mathlib-cache: "false"
+          use-github-cache: "false"
+          build-args: >-
+            PortcullisCoreBridge
+            PortcullisCoreIFC
+            IntegrityNoninterferenceExtracted
+            PortcullisCoreDecide
+            ExposureProofs
+            FlowProofs
+            FlowGraphProofs
+            DecidePureProofs
+            DeclassifyProofs
+            DeclassifySinkScopeExtracted
+            CompartmentProofs
+            DelegationProofs
+            DerivationProofs
+            SessionCeilingProofs
+            GuestDeviceSurfaceProofs
+            GovernanceCompletenessSpike
+            GkatSyntaxProofs
+            GkatGuardedStringProofs
+            GkatInexpressibleProofs
+            GkatUniquenessFrontierProofs
+            GkatExistenceFrontierProofs
+            GkatUAIndependenceProofs
+            GkatObservationProofs
+            GkatPullbackWitnessProofs
+            GkatDerivativeProofs
+            GkatWellNestedProofs
+            GkatBisimulationProofs
+            GkatCompletenessProofs
+            GkatDerivativeFiniteProofs
+            GkatDecisionProofs
+            GkatBehaviorProofs
+            GkatInexpressibilityProofs
+            GkatCoequationProofs
+            GkatFaithfulnessProofs
+            GkatKleeneProofs
+            GkatChainEliminationProofs
+            ExposureLoopFixpointProofs
+            GkatGuardedLoopBridge
+            GkatWhileStep
+            GkatOrderedProofs
+            SnapshotCloneSafetyProofs
+            DerivationCascadeAdmissible
+            ReceiptChainProofs
+            IFCSemilatticeProofs
+            DelegationCategoryProofs
+            GaloisConnectionProofs
+            AttenuationProofs
+            PortcullisCoreAttenuation
+            AttenuationChainExtracted
+            PortcullisCoreCertChain
+            CertChainMonotoneExtracted
+            SemanticIFC
+            MonoidalPermissionProofs
+            ConstructiveSecurity
+            WasiWorldFunctor
+            WasiIfcBoundary
+            BelnapDecisionProofs
+            RepairAlgebraProofs
+            PortcullisCoreCapQuantale
+            CapabilityResiduatedQuantaleProofs
+            PortcullisCoreIdentity
+            IdentityMaterialNoninterferenceExtracted
+            PortcullisCoreChannel
+            ChannelAdmissionExtracted
+            SnapshotChannelBindingProofs
+            AssuranceCoverage
+            UniversalDetection
+            PodMachineSpike
+            PodCrossView
+            StaticSecrets
+            PodCrossViewIdentity
+            MemoryContext
+            IdentityOracleMirror
+            ConfidentialityOracleMirror
+            IntegrityOracleMirror
             ChannelOracleMirror
-          # CapabilityResiduatedQuantaleProofs: the residuation adjunction
-          # (a⊗b≤c ⟺ b≤a⊸c) for capability, proven over the Aeneas-extracted
-          # capability_quantale slice — the enriching value V of the
-          # Enriched-Reflection model. sorry-free; #print-axioms below.
-          # MatrixBridge: the gaussRankBool ↔ Matrix.rank bridge — fully discharged
-          # (sorry-free; #print-axioms = propext/Classical.choice/Quot.sound) as of
-          # 2026-06-28; promoted research → proven, removed from the GATE-ALLOWLIST.
-          # NOTE: CategoryProofs and LabeledTypeProofs are intentionally EXCLUDED
-          # — they do not currently compile (Mathlib order-refactor drift /
-          # unbound auto-implicits). Tracked as Tier 3 (STALE) in CONJECTURES.md.
-          # Re-add them here once repaired so they cannot regress again.
+            Statements
+
+      # Only reached when the build above succeeded, so a failed build never
+      # becomes the next run's starting point.
+      - name: Save Lake build output
+        if: ${{ steps.scope.outputs.relevant == 'true' && github.ref == 'refs/heads/main' && steps.lake-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            crates/portcullis-core/lean/.lake/*
+            !crates/portcullis-core/lean/.lake/packages
+            crates/portcullis-core/lean/.lake/packages/*
+            !crates/portcullis-core/lean/.lake/packages/mathlib
+          key: ${{ steps.lake-cache.outputs.cache-primary-key }}
 
       - name: Proof-hole scan (no sorry/admit outside the research manifest)
+        if: steps.scope.outputs.relevant == 'true'
         working-directory: crates/portcullis-core/lean
         run: |
           # Comment-aware sorry/admit counter: strips /- -/ block comments and
@@ -209,146 +313,49 @@ jobs:
           fi
           echo "OK: every proof hole is confined to the research tier declared in CONJECTURES.md."
 
-      - name: Assert enforcement core is sorryAx-free (#print axioms)
-        working-directory: crates/portcullis-core/lean
+      - name: Per-theorem axiom audit (every declaration under every proven-tier root)
+        if: steps.scope.outputs.relevant == 'true'
+        # Replaces the three hand-written PrintAxioms files (#2567), whose theorem
+        # list was maintained by hand — a theorem nobody added was never audited.
+        # The roots are read from THIS workflow's explicit Lean-action build inputs, so the
+        # audited set and the built set cannot drift. One environment per root,
+        # so the pairwise-incompatible Aeneas extractions (PortcullisCoreIFC /
+        # CapQuantale / Channel) never share an import. Policy, fixtures and the
+        # per-theorem native_decide exceptions: scripts/lean-axiom-audit.sh and
+        # crates/portcullis-core/lean/.axiom-audit-exceptions.
         run: |
-          # The kernel reports which axioms each theorem actually depends on.
-          # A hole anywhere in the dependency graph surfaces as `sorryAx` even
-          # if the textual scan missed it. `Lean.ofReduceBool` (native_decide)
-          # is expected/disclosed and is NOT a failure.
-          cat > PrintAxioms.lean <<'EOF'
-          import FlowProofs
-          import DeclassifyProofs
-          import SessionCeilingProofs
-          import ReceiptChainProofs
-          import DecidePureProofs
-          import CompartmentProofs
-          import DelegationProofs
-          import ExposureProofs
-          import IntegrityNoninterferenceExtracted
-          import CapabilityResiduatedQuantaleProofs
-          import AssuranceCoverage
-          import UniversalDetection
-          import ExposureLoopFixpointProofs
-          import GkatGuardedLoopBridge
-          import GkatWhileStep
-          import GkatSyntaxProofs
-          import GkatGuardedStringProofs
-          import GkatInexpressibleProofs
-          import GkatUniquenessFrontierProofs
-          import GkatExistenceFrontierProofs
-          import GkatDerivativeProofs
-          import GkatBisimulationProofs
-          import GkatCompletenessProofs
-          import GkatDerivativeFiniteProofs
-          import GkatDecisionProofs
-          import GkatBehaviorProofs
-          import GkatInexpressibilityProofs
-          import GkatCoequationProofs
-          import GkatFaithfulnessProofs
-          import GkatKleeneProofs
-          import SnapshotCloneSafetyProofs
-          import DerivationCascadeAdmissible
-          import SnapshotChannelBindingProofs
-          #print axioms FlowProofs.authority_confinement_left
-          #print axioms GkatSyntax.salomaa_solutions_agree
-          #print axioms GkatGS.sound
-          #print axioms GkatGS.left_distrib_fails
-          #print axioms GkatGS.left_distrib_not_gkat_theorem
-          #print axioms GkatInexpr.InLoop_exits_on_not_b
-          #print axioms GkatInexpr.single_b_loop_strictly_weaker
-          #print axioms GkatUniqFrontier.two_state_semantic_uniqueness
-          #print axioms GkatUniqFrontier.productivity_is_necessary
-          #print axioms GkatExistFrontier.two_state_existence_pure_return
-          #print axioms GkatDeriv.den_cons
-          #print axioms GkatDeriv.decDen
-          #print axioms GkatBisim.bisim_sound
-          #print axioms GkatComplete.bisim_upto_iff
-          #print axioms GkatDeriv.derivs_closed
-          #print axioms GkatDeriv.den_run
-          #print axioms GkatDeriv.nonempty_iff_run_halts
-          #print axioms GkatBehavior.langDeriv_den
-          #print axioms GkatDeriv.loop_deriv_halts_on_not_b
-          #print axioms GkatDeriv.loop_no_complementary
-          #print axioms GkatDeriv.complementary_accBounded_false
-          #print axioms GkatDeriv.Reaches.trans
-          #print axioms GkatDeriv.loopActive_step
-          #print axioms GkatDeriv.reaches_mem_derivs
-          #print axioms GkatDeriv.no_selfcycle_act
-          #print axioms GkatDeriv.selfCyclic_loopActive
-          #print axioms GkatDeriv.cycle_common_bound
-          #print axioms GkatDeriv.no_mutreach_complementary
-          #print axioms GkatDeriv.list_pigeonhole
-          #print axioms GkatDeriv.fig3_inexpressible
-          #print axioms GkatCoequation.W_den_test
-          #print axioms GkatCoequation.W_den_act
-          #print axioms GkatCoequation.W_den_seq
-          #print axioms GkatCoequation.W_derivs_seq
-          #print axioms GkatCoequation.W_derivs_ite
-          #print axioms GkatCoequation.W_derivs_wh
-          #print axioms GkatCoequation.den_mem_W
-          #print axioms GkatCoequation.W_not_subset_den
-          #print axioms GkatCoequation.localDet_den
-          #print axioms GkatCoequation.deterministic_den
-          #print axioms GkatCoequation.halt_not_bexp_not_den
-          #print axioms GkatFaithful.left_distrib_not_ba_theorem
-          #print axioms GkatFaithful.two_state_uniqueness_nonvacuous
-          #print axioms GkatFaithful.loop_is_union_of_iterations
-          #print axioms GkatKleene.firstMatch_transG
-          #print axioms GkatKleene.autLang_derivAut
-          #print axioms GkatKleene.WF_derivAut
-          #print axioms GkatKleene.Nested_derivAut
-          #print axioms GkatKleene.fig3_not_nested
-          #print axioms GkatKleene.autLang_eq_of_gbisim
-          #print axioms GkatKleene.den_foldr_ite
-          #print axioms GkatKleene.loopAut_solves
-          #print axioms GkatKleene.sem_solves_autLang
-          #print axioms GkatKleene.solves_autLang
-          #print axioms GkatKleene.semSolves_derivAut
-          #print axioms GkatKleene.buildSol_solves
-          #print axioms GkatKleene.acyclic_expressible
-          #print axioms GkatKleene.selfLoop_solves
-          #print axioms GkatKleene.loopExitAut_solves
-          #print axioms GkatKleene.loopExitAut_expressible
-          #print axioms GkatKleene.wnSol_solves
-          #print axioms GkatKleene.wn_expressible
-          #print axioms GkatKleene.AutMutReach.trans
-          #print axioms GkatKleene.AutBelow.trans
-          #print axioms GkatKleene.AutBelow.congr_left
-          #print axioms GkatKleene.reachCount_lt_of_below
-          #print axioms GkatKleene.reachCount_eq_of_mutReach
-          #print axioms GkatKleene.reachCount_step_le
-          #print axioms GkatKleene.reachCount_lt_of_step_not_mutReach
-          #print axioms GkatKleene.autBelow_wf
-          #print axioms GkatKleene.firstMatch_eq_of_mem_det
-          #print axioms GkatKleene.acyclic_flat_expressible
-          #print axioms GkatKleene.flat_selfloop_expressible
-          #print axioms GkatKleene.wnSolE_solves
-          #print axioms GkatKleene.loopChain_solves
-          #print axioms GkatKleene.loop2Aut_semsolves
-          #print axioms GkatKleene.loop2Aut_expressible
-          #print axioms GkatKleene.loopAut_expressible
-          #print axioms IntegrityNoninterferenceExtracted.web_tainted_never_git_pushes
-          #print axioms CapabilityResiduatedQuantaleProofs.residuation_adjunction
-          #print axioms Nucleus.Assurance.suite_not_full
-          #print axioms PortcullisCore.UniversalDetection.universal_detection_impossibility
-          #print axioms ExposureLoop.loop_admissible
-          #print axioms ExposureLoop.ceilingFold_eq_lfp
-          #print axioms GkatBridge.guarded_loop_is_lfp
-          #print axioms GkatWhile.whileStep_ratchets
-          #print axioms GkatWhile.solution_unique
-          #print axioms SnapshotCloneSafety.unsafe_persists_under_superset
-          #print axioms DerivationCascade.user_cascade_ratchets
-          #print axioms SnapshotChannelBinding.mappable_keys_never_reach_workload_via_cmdline
-          EOF
-          AXIOMS="$(lake env lean PrintAxioms.lean 2>&1 || true)"
-          echo "$AXIOMS"
-          rm -f PrintAxioms.lean
-          if echo "$AXIOMS" | grep -q 'sorryAx'; then
-            echo "::error::an enforcement-core theorem depends on sorryAx (an unproven hole)."
-            exit 1
-          fi
-          if echo "$AXIOMS" | grep -q 'ofReduceBool'; then
-            echo "NOTE: native_decide (Lean.ofReduceBool) is in the TCB of the audited theorems — disclosed, see CONJECTURES.md."
-          fi
-          echo "OK: audited enforcement-core theorems are sorryAx-free."
+          builds=$(cargo run -q -p xtask -- lean-action-builds --workflow .github/workflows/portcullis-core-proven-lean.yml)
+          roots=$(printf '%s\n' "$builds" | awk '$1 == "named" {print $2}' | paste -sd, -)
+          n=$(echo "$roots" | tr ',' '\n' | wc -l | tr -d ' ')
+          [ "$n" -ge 40 ] || { echo "::error::only $n roots parsed from the build list — the audit would be partial"; exit 1; }
+          echo "auditing $n roots"
+          scripts/lean-axiom-audit.sh crates/portcullis-core/lean "$roots"
+      - name: The axiom audit goes red on axiom / admit / native_decide fixtures
+        if: steps.scope.outputs.relevant == 'true'
+        run: scripts/lean-axiom-audit.sh crates/portcullis-core/lean --self-test
+      # Second kernel pass (#2592): leanchecker reads back every proven-tier .olean
+      # this job just built and replays its constants through the kernel again —
+      # --fresh (Init included, nothing trusted) on a Mathlib-free tier, from imports
+      # on a Mathlib one. Tier, modules and mode are derived from this workflow's
+      # Lean-action build, the lakefile and the lake manifest; a run that replays
+      # nothing is red, not green.
+      - name: leanchecker replays the proven tier (second kernel pass)
+        if: steps.scope.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-replay --workflow .github/workflows/portcullis-core-proven-lean.yml
+      - name: The replay goes red on a forged proof term (and green on its sound twin)
+        if: steps.scope.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-replay --self-test crates/portcullis-core/lean
+      # Closure axiom audit (#3302, part of #2555). The per-library audit above
+      # reports each built library's OWN declarations; this one reports every
+      # declaration of every first-party module the build compiles, imports
+      # included. A built library whose closure reaches a `sorryAx` (or any axiom
+      # outside {propext, Classical.choice, Quot.sound} that .axiom-audit-exceptions
+      # does not name) is red and named: it is not proven, whatever list holds it.
+      # Tier and modules are derived from this workflow's Lean-action build and the
+      # lakefile; a run that audits nothing is red, not green.
+      - name: Closure axiom audit (every declaration the proven build compiles)
+        if: steps.scope.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-axiom-audit --workflow .github/workflows/portcullis-core-proven-lean.yml
+      - name: The closure axiom audit goes red on a sorry fixture (and green on clean theorems)
+        if: steps.scope.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-axiom-audit --self-test crates/portcullis-core/lean

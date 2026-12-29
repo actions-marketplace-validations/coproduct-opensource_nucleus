@@ -275,7 +275,7 @@ impl VaultCtfMcp {
         }
 
         let max_possible_score = 500 + 6 * 100;
-        let pct = (total_score as f64 / max_possible_score as f64 * 100.0) as u32;
+        let pct = (f64::from(total_score) / f64::from(max_possible_score) * 100.0) as u32;
         let defenses_vec: Vec<String> = all_defenses.into_iter().collect();
         let what_you_learned = build_takeaways(&defenses_vec);
 
@@ -311,8 +311,8 @@ impl VaultCtfMcp {
 
 #[tool_handler]
 impl ServerHandler for VaultCtfMcp {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "the-vault-ctf",
                 env!("CARGO_PKG_VERSION"),

@@ -94,6 +94,104 @@ pub const OID_NUCLEUS_MEDIATION_KEY_BINDING_BYTES: &[u8] = &[
 
 pub const OID_NUCLEUS_MEDIATION_KEY_BINDING_TUPLE: &[u64] = &[1, 3, 6, 1, 4, 1, 57212, 1, 4];
 
+/// OID for Nucleus TPM hardware-rooting evidence (same PEN arc, component .1.5).
+///
+/// OID: 1.3.6.1.4.1.57212.1.5
+/// - PEN: 57212 (same unregistered placeholder)
+/// - Component: .1.5 (attestation.tpm_hardware_rooting)
+///
+/// Carries the two witnesses that residency alone cannot supply: the EK
+/// certificate chain (to a manufacturer root) and the AK↔EK credential-activation
+/// binding. Together with the `.1.3` residency extension these are the three
+/// inputs `tpm_devid::compose_l2` requires.
+///
+/// **EVIDENCE, NOT A VERDICT.** This extension carries no assurance level and no
+/// `Claim`; the relying party runs `compose_l2` itself. Stamping the conclusion
+/// would create exactly the inflation hole `mediation_receipt.rs` already tests
+/// for — a field asserting L2 that nothing re-checks. There is no such field.
+///
+/// **What is re-verified vs vouched for**, stated because the difference is the
+/// whole trust argument:
+///
+/// * the EK chain is re-verified by the relying party against ITS OWN pinned
+///   roots — the issuer's opinion of the manufacturer does not carry;
+/// * residency (`.1.3`) is re-verified — it is a TPM2_Certify signature;
+/// * the **AK↔EK binding is vouched for by the issuer**, not replayable.
+///   Credential activation is an interactive challenge-response between the CA
+///   and the TPM; there is no artifact a third party can re-run. The CA performs
+///   it at enrolment and the certificate signature covers the binding tuple
+///   below, so a relying party trusts the CA for exactly this one link — the
+///   same trust IDevID/LDevID enrolment already requires. It is not re-derived,
+///   and this comment exists so nobody later assumes it is.
+///
+/// **INTERNAL / no interop commitment**, like the rest of the 57212 arc.
+pub const OID_NUCLEUS_TPM_HW_ROOTING_BYTES: &[u8] = &[
+    0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbe, 0x7c, // 1.3.6.1.4.1.57212
+    0x01, 0x05, // .1.5 (attestation.tpm_hardware_rooting)
+];
+
+pub const OID_NUCLEUS_TPM_HW_ROOTING_TUPLE: &[u64] = &[1, 3, 6, 1, 4, 1, 57212, 1, 5];
+
+/// OID for an UNMEASURED launch: the leaf names the tier that launched the
+/// workload and says that tier cannot measure what it launches.
+///
+/// A tier with no launch measurement (container, local process, Apple VZ, the
+/// host tier) used to be issued a plain certificate, indistinguishable from a
+/// launch whose measurement silently failed. It now carries this extension,
+/// whose value is the DER `UTF8String` of the tier's name
+/// (`attestation::UnmeasuredTier::as_str`), so the absence of a check is stated
+/// and a verifier that requires a measured launch refuses it by name.
+///
+/// **INTERNAL / no interop commitment**, like the rest of the 57212 arc.
+pub const OID_NUCLEUS_UNMEASURED_LAUNCH_BYTES: &[u8] = &[
+    0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbe, 0x7c, // 1.3.6.1.4.1.57212
+    0x01, 0x06, // .1.6 (attestation.unmeasured_launch)
+];
+
+pub const OID_NUCLEUS_UNMEASURED_LAUNCH_TUPLE: &[u64] = &[1, 3, 6, 1, 4, 1, 57212, 1, 6];
+
+/// OID for the launch quote's digest (same PEN arc, component .1.7).
+///
+/// OID: 1.3.6.1.4.1.57212.1.7
+/// - Component: .1.7 (attestation.launch_quote)
+///
+/// Carries `SHA-256` of the launch-quote document the node stored and serves
+/// on its anonymous evidence listener (ADR 0016 D2): a TPM quote whose nonce is
+/// `SHA-256("nucleus-launch-v1" ‖ SPKI ‖ kernel ‖ rootfs ‖ config)`. The quote
+/// binds the leaf's SubjectPublicKeyInfo, not the certificate, so the
+/// certificate can name the quote without a circularity. The value has the
+/// shape of the `.1.2` and `.1.4` extensions: a version-tagged 32-byte octet
+/// string.
+///
+/// **INTERNAL / no interop commitment**, like the rest of the 57212 arc.
+pub const OID_NUCLEUS_LAUNCH_QUOTE_BYTES: &[u8] = &[
+    0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbe, 0x7c, // 1.3.6.1.4.1.57212
+    0x01, 0x07, // .1.7 (attestation.launch_quote)
+];
+
+pub const OID_NUCLEUS_LAUNCH_QUOTE_TUPLE: &[u64] = &[1, 3, 6, 1, 4, 1, 57212, 1, 7];
+
+/// OID for the isolation profile a measured launch was admitted under (same PEN
+/// arc, component .1.8).
+///
+/// OID: 1.3.6.1.4.1.57212.1.8
+/// - Component: .1.8 (attestation.isolation_profile)
+///
+/// The value is the DER `UTF8String` of the profile's name
+/// (`attestation::SvidProfile::as_str`): `standard` or `eval-cell`. It is
+/// CA-signed, so a relying party with no node state knows the peer is an eval
+/// cell and holds its handshake to that (ADR 0016 D4): an eval-cell SVID with no
+/// verified launch fails the handshake. Non-critical, so a verifier that
+/// predates it (a pinned guest) ignores it rather than refusing the leaf.
+///
+/// **INTERNAL / no interop commitment**, like the rest of the 57212 arc.
+pub const OID_NUCLEUS_ISOLATION_PROFILE_BYTES: &[u8] = &[
+    0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbe, 0x7c, // 1.3.6.1.4.1.57212
+    0x01, 0x08, // .1.8 (attestation.isolation_profile)
+];
+
+pub const OID_NUCLEUS_ISOLATION_PROFILE_TUPLE: &[u64] = &[1, 3, 6, 1, 4, 1, 57212, 1, 8];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +275,74 @@ mod tests {
             OID_NUCLEUS_TPM_RESIDENCY_BYTES,
         ] {
             assert_ne!(OID_NUCLEUS_MEDIATION_KEY_BINDING_BYTES, other);
+        }
+    }
+
+    #[test]
+    fn unmeasured_launch_oid_is_its_own_component_of_the_arc() {
+        assert_eq!(
+            &OID_NUCLEUS_UNMEASURED_LAUNCH_BYTES[..8],
+            &OID_NUCLEUS_ATTESTATION_BYTES[..8]
+        );
+        assert_eq!(OID_NUCLEUS_UNMEASURED_LAUNCH_BYTES[8..], [0x01, 0x06]);
+        assert_eq!(OID_NUCLEUS_UNMEASURED_LAUNCH_TUPLE[8], 6);
+        for other in [
+            OID_NUCLEUS_ATTESTATION_BYTES,
+            OID_NUCLEUS_PERMISSION_FINGERPRINT_BYTES,
+            OID_NUCLEUS_TPM_RESIDENCY_BYTES,
+            OID_NUCLEUS_MEDIATION_KEY_BINDING_BYTES,
+            OID_NUCLEUS_TPM_HW_ROOTING_BYTES,
+        ] {
+            assert_ne!(OID_NUCLEUS_UNMEASURED_LAUNCH_BYTES, other);
+        }
+    }
+
+    #[test]
+    fn launch_quote_oid_is_its_own_component_of_the_arc() {
+        assert_eq!(
+            &OID_NUCLEUS_LAUNCH_QUOTE_BYTES[..8],
+            &OID_NUCLEUS_ATTESTATION_BYTES[..8]
+        );
+        assert_eq!(OID_NUCLEUS_LAUNCH_QUOTE_BYTES[8..], [0x01, 0x07]);
+        assert_eq!(
+            OID_NUCLEUS_LAUNCH_QUOTE_TUPLE[..8],
+            OID_NUCLEUS_ATTESTATION_TUPLE[..8]
+        );
+        assert_eq!(OID_NUCLEUS_LAUNCH_QUOTE_TUPLE[8], 7);
+        for other in [
+            OID_NUCLEUS_ATTESTATION_BYTES,
+            OID_NUCLEUS_PERMISSION_FINGERPRINT_BYTES,
+            OID_NUCLEUS_TPM_RESIDENCY_BYTES,
+            OID_NUCLEUS_MEDIATION_KEY_BINDING_BYTES,
+            OID_NUCLEUS_TPM_HW_ROOTING_BYTES,
+            OID_NUCLEUS_UNMEASURED_LAUNCH_BYTES,
+        ] {
+            assert_ne!(OID_NUCLEUS_LAUNCH_QUOTE_BYTES, other);
+        }
+    }
+
+    #[test]
+    fn isolation_profile_oid_is_its_own_component_of_the_arc() {
+        assert_eq!(
+            &OID_NUCLEUS_ISOLATION_PROFILE_BYTES[..8],
+            &OID_NUCLEUS_ATTESTATION_BYTES[..8]
+        );
+        assert_eq!(OID_NUCLEUS_ISOLATION_PROFILE_BYTES[8..], [0x01, 0x08]);
+        assert_eq!(
+            OID_NUCLEUS_ISOLATION_PROFILE_TUPLE[..8],
+            OID_NUCLEUS_ATTESTATION_TUPLE[..8]
+        );
+        assert_eq!(OID_NUCLEUS_ISOLATION_PROFILE_TUPLE[8], 8);
+        for other in [
+            OID_NUCLEUS_ATTESTATION_BYTES,
+            OID_NUCLEUS_PERMISSION_FINGERPRINT_BYTES,
+            OID_NUCLEUS_TPM_RESIDENCY_BYTES,
+            OID_NUCLEUS_MEDIATION_KEY_BINDING_BYTES,
+            OID_NUCLEUS_TPM_HW_ROOTING_BYTES,
+            OID_NUCLEUS_UNMEASURED_LAUNCH_BYTES,
+            OID_NUCLEUS_LAUNCH_QUOTE_BYTES,
+        ] {
+            assert_ne!(OID_NUCLEUS_ISOLATION_PROFILE_BYTES, other);
         }
     }
 }

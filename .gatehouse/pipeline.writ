@@ -1,0 +1,484 @@
+-- nucleus's gatehouse pipeline: the six gates, what each one needs, and the machine that runs
+-- them. `cargo run -p gate -- plan check` elaborates this and the writ kernel checks the
+-- admissibility certificate at the bottom; the gate definitions in `.gatehouse/gates/*.json`
+-- carry the same commands, scopes and capabilities, plus the fields a writ Gate has no room for
+-- (cwd, resources, falsifier, the whole Env).
+--
+-- EDITING THIS FILE DOES NOT CHANGE WHAT THE LANE RUNS. Three separate steps stand between a
+-- commit here and a gate behaving differently, and 2026-09-22 spent hours discovering each:
+--
+--   1. The controller serves a plan UPLOADED to it (`PUT /v1/<tenant>/plan`), not read from the
+--      tree under test. Landing a change here leaves the lane on the old plan.
+--   2. A gate job binds its recipe at ENQUEUE. An upload does not retrofit queued work —
+--      measured: a job claimed twenty minutes after an upload still ran the old definition.
+--      Re-request the branch (a new commit) so its jobs are created under the new plan.
+--   3. The receipt binding verifies the `plan` field, so every receipt produced under the
+--      previous plan hash comes back `refuted` and the roll-up can use none of it. Batch plan
+--      changes; each upload discards all gate work in flight.
+--
+--   4. A REFUTED receipt does not re-enqueue its gate. Measured: five gates stuck on
+--      `refuted: Binding { field: "plan" }` for thirty minutes, and `POST .../dispatch`
+--      answered `gates_enqueued: 1` — only the gate with no scope hash. A job already exists
+--      for that (gate, tree), so nothing creates a replacement, and the old binding is
+--      permanent. Only a NEW TREE makes fresh (gate, tree) pairs. Together with (3) this is
+--      the trap: changing the plan mid-flight does not merely discard work, it leaves the
+--      affected gates unable to recover without a new commit.
+--
+--   5. A NEW COMMIT IS NOT A NEW TREE. (4)'s escape is a new tree, and the roll-up keys on the
+--      TREE — so `git commit --allow-empty` does nothing: it makes a new SHA over an identical
+--      tree, the same (gate, tree) pairs resolve, and the same refuted jobs come back. Measured
+--      the hard way, twice on one branch, before checking `git rev-parse <sha>^{tree}` and
+--      finding all three commits shared one tree. A re-request needs a real content change.
+--
+--      The corollary is a race worth avoiding: push, THEN upload, and a job enqueued in the
+--      seconds between them binds the old plan and cannot recover without another tree change.
+--      `ci-spec` on this branch was caught exactly that way.
+--
+-- The cost of not knowing this: a REQUIRED gate (`test-audit`) sat unexecuted indefinitely
+-- because the served plan carried six gates while this file declared seven, and nothing compares
+-- the two. `GET /v1/<tenant>/plan` is how you find out; there is no gate for it.
+--
+-- Tuples follow gatehouse's prelude/ci.writ:
+--   Cap    = (net, exec, wallMs, cpuMs, memMb, fsRead, fsWrite, secrets)
+--            net tag 3 0 = None, exec tag 3 1 = Scoped
+--   Gate   = (name, hash, scope, env, cap, cmd, timeoutMs, outputs, image, tools, diskMb, memMb,
+--             platform, reads, seeds, measuredMs, replaces, steps, pins, exclude)   hash is filled by the elaborator
+--   Pin    = (platform, image)
+--   Policy = (ceiling, required, queueBudgetMs, maxGates, inFlight, catalogKeep, minFreeMb,
+--             retired, implTools, undecidedLimitMs)
+--
+-- WHERE THE NUMBERS COME FROM. Every one is measured on the builder that runs these gates
+-- (`gatehouse-nucleus-acceptance`, 2026-09-17) or read out of a file that is itself pinned. They
+-- are not estimates, and a wrong one is a refusal at plan check rather than a surprise in a
+-- microVM:
+--   text-gates      timeout 1800000, measured 713000. MEASURED AS ELEVEN PODS, which is what it
+--                   now is. The old pair (120000 against 26000) was measured when this gate was
+--                   ONE pod running eleven greps, and the conversion to steps left the numbers
+--                   behind: every step pays a microVM boot, so eleven checks worth 8.2 s of
+--                   `grep` cost 713 s of pods. The gate never produced a verdict after the
+--                   conversion and could not have — `timeout_s = 120` against a 713 s run — and
+--                   nothing noticed because the other five gates were failing for other reasons
+--                   at the same time. Measured over 87 step timings on the builder: 86.8 s mean
+--                   per step, of which 26.3 s is the check and the rest is the pod.
+--
+--                   THE RATIO IS THE FINDING, not the number. 87x overhead says the per-step pod
+--                   is the wrong granularity for a gate whose checks are cheap; `test-core` at
+--                   two steps of real work is the shape steps are for. Collapsing these eleven
+--                   into one step that runs a repository script would cost ~87 s instead of 713,
+--                   at the price of naming which check failed. That is a design call and this is
+--                   not it: this only makes the declaration true of the machine.
+--   platform        linux/arm64 since 2026-10-14: the lane is one aarch64 bare-metal host
+--                   (KVM without nested virtualization), and the x86_64 VMs are stopped. Before
+--                   that, linux/amd64 from 2026-09-30, when the lane was x86_64 VMs and the
+--                   arm64 Mac lane was stopped. Four of these gates were moved from
+--                   linux/amd64 to linux/arm64 BY HAND in #2952, and lean-build was left behind
+--                   at linux/amd64 because it does not run in the lane. Nothing compared either
+--                   value to the builder, which is what `platformMatches_b` is for: the field was
+--                   correct in four places by review and wrong in the fifth by the same process.
+--                   It is ONE `let` now, read by every gate, so the move back is one edit too.
+--                   `platform` is inside every gate's env digest and so inside its `gate_def`:
+--                   moving it re-identifies every gate, and no arm64 receipt answers for an
+--                   x86_64 gate (gatehouse#208 refuses the job and the seal on the wrong machine).
+--                   The measurements below (measuredMs, memMb, diskMb) are STILL the arm64 lane's;
+--                   the first contended x86_64 runs are the measurement that replaces them.
+--   queueBudgetMs   21600000 = the 360-minute check timeout in `ci/merge-queue.toml`, which is
+--                   the live ruleset value that `cargo xtask ci-spec live-parity` holds it to.
+--   inFlight        3: `max_entries_to_build = 2` (since 2026-10-08; it was 1, and this was 2)
+--                   plus the pull-request head under test. With the eleven gates' timeouts
+--                   summing to 14260000 ms, `builderBudget_b` needs 42780000 <= 21600000 *
+--                   builders, so a lane attesting 2 builders still fits, with 420000 ms to spare
+--                   (it was 14680000 at inFlight 2). Nothing decides this against a live lane
+--                   today: `gate plan runnable` is the only caller of `builderBudget_b`.
+--   builders        2. One Mac VM, but TWO gate-worker services on it, each running one gate
+--                   at a time -- observed repeatedly on 2026-09-22 with two gates in flight
+--                   together, and `gatehouse_live_workers` reporting 2. It was declared 1, which
+--                   understated the machine and left no room for a correct test-audit. They share
+--                   one launch lock, so 2 is the count of workers and not a claim of perfect
+--                   parallelism.
+--   lanes           2: a node build and a plan gate share the host, queued on one launch lock.
+--   hostDiskMb      197316, hostMemMb 23981: `df -m /` and `/proc/meminfo` on the builder. The
+--                   disk was 78284 until 2026-09-17, when four pull requests dispatched at once
+--                   and the two lanes drove free space between 165 MiB and 3.3 GiB while each
+--                   preparation wanted ten. The Mac hosting it had 266 GiB free and the instance
+--                   disk is sparse, so the builder was small for no reason: `limactl edit --disk
+--                   200` and the guest grew its own partition on the next boot. 134 GiB free.
+--   builderMemMb    8192: the worker's `build_memory_mib`, which the executor CLAMPS a gate's
+--                   request into rather than refusing it. lean-build declared 16384 — twice what
+--                   any lane can give — and would have run in half what it asked for without
+--                   saying so. Measured instead: it builds in 8192 in 2m25s, so 8192 is what it
+--                   declares.
+--   catalogKeep 3, preparedMb 4096, minFreeMb 10240: the worker's retention policy, and the
+--                   measured size of one prepared input (4058 MiB).
+--   diskMb          what the gate holds on the builder: its selection, its scratch and its share
+--                   of the image. The largest scratch measured for a gate was clippy's, 2.0 GiB.
+--
+-- The same for `sdks/verifier-js`: wasm-pack writes `pkg/` and `target/` under it, and a scope of
+-- `sdks/verifier-js/**` swallowed both. Three gates build that SDK, so three of them were writing
+-- into the content their receipts bind.
+--
+-- lean-build's scope lists its SOURCES, not `crates/portcullis-core/lean/**`. Lake writes its
+-- build output to `.lake` underneath that directory, so `**` put the output inside the content
+-- the receipt binds: the gate wrote into what it had just verified. `writesOutsideScope_b`
+-- refuses it, and refused this plan until the scope said what the gate actually reads.
+--
+-- ON ARM64 NO SEED IS PINNED YET (2026-10-14). The seeds below are x86_64, and a seed carries
+-- the machine it was minted on, so the aarch64 lane cannot place them: the five compiling gates
+-- run cold until aarch64 seeds are minted on that lane and pinned here. A seed changes how long
+-- a gate takes and not what it concludes (below), so this costs time, not verdicts. The record
+-- of the x86_64 pins follows, for the move back.
+--
+-- THE THREE COMPILING GATES ARE RESTORED FROM A PINNED SEED, and on x86_64 there are two.
+-- The test gates (`test-node`, `test-libs`) name `main-b7bd92e99-x86_64-t@sha256:faf861de…` (the
+-- `nextest --no-run` target directory, plus the verifier SDK's own units and wasm-opt memo under
+-- `target/verifier-js-sdk`, at main b7bd92e99); the clippy gates and `ci-spec` name
+-- `main-b7bd92e99-x86_64-l@sha256:d8e5430a…` (both clippy passes, the ci-spec steps' xtask, and the
+-- same SDK units). Minted 2026-10-08 in the canonical gate-tools image (1a433222…) on two
+-- independent spot builders; the two mints' compiled code is identical member for member, and
+-- their image digests differ only by metadata ordering (gatehouse
+-- docs/seed-remint-b7bd92e99-2026-10-08.md). Published to the shared seed store and pulled by every
+-- lane from there. They replaced the 160a26deb pair (`8a60b29b…`, `734239e3…`), stale after
+-- dependency changes on main: test-libs and clippy-libs recompiled 112-113 registry crates against
+-- it, test-node and clippy-node 45-46. Before that e8cb8d499 (`fb0c1c30…`, `ca42d851…`), which
+-- every test run outgrew by 103 registry crates (446 s against ~140 s); before that 3c2fa1ba3
+-- (`6ae7c446…`, `4d0515d2…`),
+-- which predate step 0's units living in the target dir, and before them 79d4c1a90
+-- (`b0151779…`, `3014ca35…`). One union seed served all three on
+-- arm64 (`main-ebebf53cd-u@sha256:e8191022…`, which gatehouse#208 now refuses: a seed carries the
+-- machine it was minted on and that one names none). On x86_64 the seeds stay split by what each
+-- gate compiles even though gatehouse#214 sizes an image to its contents: every placement clones
+-- and hashes the whole seed, and clippy and ci-spec would otherwise pay for 7 GiB of test units
+-- they never read. Each
+-- is a scratch holding the cargo target directory those compile steps produce, stamped at 2010
+-- and carrying a manifest of
+-- the sources it was built from (`.gatehouse/seed-sources.sha256`). A gate dates each of its
+-- own sources by CONTENT against that manifest, so an unchanged workspace crate is served from
+-- the seed and only what the diff touches recompiles (it replaced `warm@sha256:f84b9b68…`,
+-- which predates the manifest and rebuilt every workspace crate at every tree). Compilation was measured at 88% of gate time and these
+-- three are ~1300 s of the lane's ~1450 s of work, so a cold `cargo` was the lane's whole cost.
+-- The seed changes how long a gate takes and not what it concludes, which is why `GateSemantics`
+-- excludes it: `gate expect` gives test-core the same `gate_def` aae31189f8… with the seed and
+-- without, so refreshing a stale cache does not invalidate a receipt on any open pull request.
+-- What keeps that honest is `ci.seedPinned_b` — the policy lists the seeds an operator reviewed,
+-- a gate may name only those, and the digest is checked against the bytes before a VM boots
+-- (since gatehouse #81 that list is the lane's attested `ci.Deployment.seeds`, not the policy's:
+-- the x86_64 lane's must hold both seeds above, and its store must hold their bytes). The
+-- digest also lands in the pod's `data_digest`, which IS inside the identity the execution signs,
+-- so a verdict names the cache it was produced against even though the gate's identity does not
+-- move. `fmt` and `text-gates` name no seed because they do not compile; `lean-build` still needs
+-- its own (a Mathlib olean cache, pinned by digest) before it can run with no network.
+--
+-- READS IS DECLARED EMPTY, AND THAT IS NOT THE SAME AS NOTHING. `reads` is empty
+-- because the scan that resolves `include_str!`/`include_bytes!` to repository paths is not
+-- written yet, so `scopeClosed_b` holds vacuously here — the clause is in place and its operand
+-- is not, exactly as `tools` was for one release. nucleus has 108 such sites; three of them cost
+-- a full gate run each to find this week.
+import "sha256:f03c21d92c3f6fca5c06b30509030bdca2ed4d0fde1ce90132c9c5df0d8d1adf" as ci
+
+-- The rust:1.96.1-slim-bookworm image index digest (rust-toolchain.toml pins 1.96.1). The gate
+-- tools layer the builder runs is built FROM this base and pinned separately, by image id, in the
+-- operator's gate-tools manifest.
+let env : Digest = #d"e18a79fc84dfcfc3ab5ba72290398a644c135c97eaa881447fddc354ee4701a3"
+let image : Bytes = #b"docker.io/library/rust@sha256:e18a79fc84dfcfc3ab5ba72290398a644c135c97eaa881447fddc354ee4701a3"
+let platform : Bytes = #b"linux/arm64"
+
+-- THE IMAGE EACH LANE RUNS THE GATES IN, one per platform (gatehouse#201, `ci.Pin`). `image` above is
+-- the rust BASE the gate-tools layer is built FROM; these are the layers themselves, one per
+-- architecture, each built from gatehouse's docker/Dockerfile.nucleus-gate-tools and pinned by
+-- the digest the lane's docker reports for it. An image is built for one platform, so the arm64
+-- lane and the x86_64 lane cannot share one: `ci.toolsPinned_b` holds each lane to ITS pin, and
+-- `ci.pinsCoherent_b` keeps the gate's own `platform` among its pins. The pins do NOT widen where a
+-- gate runs: `ci.platformMatches_b` is an equality with `platform` (gatehouse#206 as merged), so
+-- these gates run on the x86_64 lane alone, in `toolsAmd64`. `toolsArm64` stays pinned and
+-- reviewed so the move back is the one edit to `platform` above.
+let toolsArm64 : Bytes = #b"gatehouse/nucleus-gate-tools@sha256:7b426459fd8e584eb372143baab851b1859117806129a3d4666f056978033be4"
+let toolsAmd64 : Bytes = #b"gatehouse/nucleus-gate-tools@sha256:16adf89bcb4aedc98b4e8a9a46569fa6d9b5b2626cd5cd1ab7f602ec551402a8"
+
+-- The ceiling dominates every gate capability pointwise. It carries `**`, because `test` reads
+-- the whole tree — it runs the workspace's tests, and a test that opens a fixture two directories
+-- up is not a scope violation, it is a test — AND the union of every other gate's patterns,
+-- because `globSubsumes` has no top: it derives `crates/writ/** ⊑ crates/**` and it does NOT
+-- derive `crates/** ⊑ **`. The rule is sound and deliberately incomplete, so a ceiling of `[**]`
+-- alone dominates test-core and nothing else. Measured, not assumed: `bounded_b` refused this
+-- plan until the union was listed.
+--
+-- READS for test-libs (2026-10-05), for the same no-top reason: its scope is an explicit list --
+-- the workspace inputs, the shard runner, and what its tests were MEASURED to read outside their
+-- crates (strace, gatehouse docs/sublinear-testing.md §2) -- and `**` dominates none of it. `.env`,
+-- `.ssh`, `lib.rs` and `main.rs` are probes of absent paths the tests make; reading an absent path
+-- is still a read the hash must bind.
+--
+-- WRITES under `crates/**` (2026-10-05, for test-libs): its pod writes an empty stub where each
+-- test-node crate's sources would be, so cargo can load the workspace -- ~47 paths, one per target,
+-- that move whenever a test file is added. The gate declares them as the EXCLUDES holding them
+-- (the generator's comment says why), and the ceiling names the region rather than either,
+-- because the ceiling is policy and must not change with the layout. It widens nothing a gate can
+-- reach in practice: `writesOutsideScope_b` refuses any write inside the gate's OWN scope, so a
+-- gate may write under `crates/**` only where its selection carved that region out -- it can
+-- overwrite nothing it verifies. Every gate before test-libs had `crates/**` (or `**`) in scope,
+-- so for them this admits no write at all.
+let ceiling : ci.Cap = (tag 3 0, tag 3 1, 3600000, 3600000, 16384, [#b"**", #b".sandbox-unpinned-ceiling", #b"PolicyManifest.toml", #b"docs/**", #b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/config.toml", #b"clippy.toml", #b"crates/**", #b"tests/**", #b"benchmarks/**", #b"scripts/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**", #b"examples/independent-conformance/**", #b"examples/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**", #b".github/workflows/**", #b"ci/**", #b"scripts/check-ci-spec.sh", #b"docs/**", #b"docs/assurance/**", #b"kani-divergence.toml", #b"sandbox-trusted-base.txt", #b"crates/portcullis-core/lean/**", #b".gatehouse/**", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"profiles/**", #b"sdks/verifier-js/**", #b".env", #b".ssh", #b"lib.rs", #b"main.rs"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**", #b"crates/portcullis-core/lean/.lake/**", #b"crates/**"] : Bytes, [] : Bytes)
+
+-- One capability per gate, because hermeticity is `capFsRead ⊆ scope` and the scopes differ.
+--
+-- ci-spec reads `scripts/**` and `docs/assurance/**` because it runs three commands, not one: its
+-- own check, the assurance ledger's script and `xtask assurance-required`. Extending the command
+-- without extending the scope is what `scopeClosed_b` is for, and it is the clause whose operand
+-- is not written yet -- so the gate found it the slow way, with
+-- `scripts/check-ci-assurance-ledger.sh: not found` inside a microVM.
+let fcap : ci.Cap = (tag 3 0, tag 3 1, 600000, 600000, 4096, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b"crates/**", #b"tests/**", #b"benchmarks/**", #b"scripts/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, [] : Bytes)
+let ccap : ci.Cap = (tag 3 0, tag 3 1, 3000000, 3000000, 8192, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/config.toml", #b"clippy.toml", #b"crates/**", #b"tests/**", #b"benchmarks/**", #b"scripts/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**", #b"examples/independent-conformance/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, [] : Bytes)
+let acap : ci.Cap = (tag 3 0, tag 3 1, 3600000, 3600000, 8192, [#b"**", #b"scripts/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, [] : Bytes)
+let lcap : ci.Cap = (tag 3 0, tag 3 1, 3600000, 3600000, 16384, [#b"crates/portcullis-core/lean/*.lean", #b"crates/portcullis-core/lean/lean-toolchain", #b"crates/portcullis-core/lean/lake-manifest.json", #b"crates/portcullis-core/lean/generated/**", #b"crates/portcullis-core/lean/generated-attenuation/**", #b"crates/portcullis-core/lean/generated-cap-quantale/**", #b"crates/portcullis-core/lean/generated-certchain/**", #b"crates/portcullis-core/lean/generated-channel/**", #b"crates/portcullis-core/lean/generated-credential/**", #b"crates/portcullis-core/lean/generated-decide/**", #b"crates/portcullis-core/lean/generated-declass/**", #b"crates/portcullis-core/lean/generated-egress/**", #b"crates/portcullis-core/lean/generated-identity/**", #b"crates/portcullis-core/lean/generated-ifc/**", #b"crates/portcullis-core/lean/generated-mediation/**"] : Bytes, [#b"crates/portcullis-core/lean/.lake/**"] : Bytes, [] : Bytes)
+let scap : ci.Cap = (tag 3 0, tag 3 1, 1200000, 1200000, 4096, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".github/workflows/**", #b"ci/**", #b"crates/**", #b"scripts/**", #b"docs/assurance/**", #b".gatehouse/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, [] : Bytes)
+
+-- The eleven text gates read the tree and write nothing: `fsWrite` is empty because the checks
+-- are greps, and a gate that declares a write it does not make is a claim nobody checks.
+--
+-- The wall clock moved 120000 -> 1800000 with the gate's timeout, because `timeoutCoherent_b`
+-- holds a gate's timeout under its own capability: a gate permitted less time than it declares
+-- is a plan that contradicts itself, and the clause refused this until the two agreed. The
+-- CEILING did not move — it was already 3600000 — so this capability is still dominated and
+-- `bounded_b` holds unchanged. The permission grew because the work did, and that is the whole
+-- of it: eleven pods where there was one.
+let gcap : ci.Cap = (tag 3 0, tag 3 1, 1800000, 1800000, 2048, [#b".github/workflows/**", #b".sandbox-unpinned-ceiling", #b"crates/**", #b"docs/**", #b"kani-divergence.toml", #b"sandbox-trusted-base.txt", #b"scripts/**", #b"tests/**"] : Bytes, [] : Bytes, [] : Bytes)
+
+-- TEXT-GATES, SPLIT BY WHAT EACH CHECK READS (2026-10-06; docs/findings/text-gates-split.md).
+-- One gate declared `git_history` for all eleven checks, so its scope was asserted and no verdict
+-- was ever reused across trees (gatehouse docs/reuse-misses-2026-10-06.md: 27% of gate time). Only
+-- `check-kani-divergence.sh` reads ANOTHER commit (it fetches the base ref), so only it keeps
+-- `git_history`. Five checks need a repository but read only this tree (`git ls-files`,
+-- `git grep`, `rev-parse --show-toplevel` with no fallback): `git_checkout`, which costs no reuse.
+-- The rest need no git. Each group's scope is exactly what its scripts read (the scripts, their
+-- allowlists and the directories they search); text-north-star keeps the old scope whole, because
+-- the ledger's evidence paths come from docs/north-star.md and can name anything the old gate saw.
+-- measuredMs is the old 874 s split by check count -- an ESTIMATE until the first runs measure it.
+--
+-- THE ESCAPE CANARY (#3106) is text-north-star's FIRST step: `cargo run -p nucleus-escape-canary`
+-- builds offline and locked (two jobs, no debug info, no incremental) and attempts 19 things the
+-- pod must refuse; exit 0 only on complete refusal evidence. It was declared as the first step of
+-- the single text-gates gate; text-north-star is that gate's heir (it kept the old scope whole),
+-- so the canary moved with the scope, plus the four build inputs (Cargo.toml, Cargo.lock,
+-- rust-toolchain.toml, .cargo/**), `target/**` as its only write, and cargo/rustc as tools. Its
+-- network refusal needs a guest with NO interface but loopback, which gatehouse#260 provides
+-- (an empty network policy still gave every gate guest an eth0). Measured 2026-10-08 on an
+-- isolated x86_64 lane (gatehouse 7ac8bd697, cold, no seed, 2 vCPU / 2048 MiB / 4096 MiB
+-- scratch): the canary step 32.3 s from launch to verified artifact (23.2 s in the pod, build
+-- included), the ledger step 13.1 s, the whole attempt 56 s. measuredMs adds the canary's 32.3 s
+-- to the ledger's estimate (79454 + 32298); the 360 s timeout is unchanged at 3.2x of that.
+let textHistoryCap : ci.Cap = (tag 3 0, tag 3 1, 360000, 360000, 2048, [#b"crates/**", #b"kani-divergence.toml", #b"scripts/check-kani-divergence.sh"] : Bytes, [] : Bytes, [] : Bytes)
+let textHistory : ci.Gate = (#b"text-history", #d"0000000000000000000000000000000000000000000000000000000000000006", [#b"crates/**", #b"kani-divergence.toml", #b"scripts/check-kani-divergence.sh"] : Bytes, env, textHistoryCap, [] : Bytes, 360000, [] : Bytes, image, [#b"sh@0.5.12", #b"git@2.39.5", #b"rg@13.0.0", #b"awk@mawk-1.3.4", #b"python3@3.11.2"] : Bytes, 4096, 2048, platform, [] : Bytes, [] : Bytes, 79454, [#b"cfg(kani) divergences are inventoried and ratcheted"] : Bytes, [(#b"scripts/check-kani-divergence.sh", [] : Bytes, [#b"crates/**", #b"kani-divergence.toml", #b"scripts/check-kani-divergence.sh"] : Bytes, [] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+let textSweepCap : ci.Cap = (tag 3 0, tag 3 1, 1620000, 1620000, 2048, [#b".sandbox-unpinned-ceiling", #b"crates/**", #b"sandbox-trusted-base.txt", #b"tests/**", #b"scripts/check-verify-strict.sh", #b"scripts/verify-strict-allowlist.txt", #b"scripts/check-sandbox-trusted-base.sh", #b"scripts/check-failclosed-verifiers.sh", #b"scripts/check-extracted-callsites.sh", #b"scripts/extracted-callsites-manifest.txt", #b"scripts/check-declassify-governor-keys-sealed.sh"] : Bytes, [] : Bytes, [] : Bytes)
+let textSweep : ci.Gate = (#b"text-sweep", #d"000000000000000000000000000000000000000000000000000000000000000a", [#b".sandbox-unpinned-ceiling", #b"crates/**", #b"sandbox-trusted-base.txt", #b"tests/**", #b"scripts/check-verify-strict.sh", #b"scripts/verify-strict-allowlist.txt", #b"scripts/check-sandbox-trusted-base.sh", #b"scripts/check-failclosed-verifiers.sh", #b"scripts/check-extracted-callsites.sh", #b"scripts/extracted-callsites-manifest.txt", #b"scripts/check-declassify-governor-keys-sealed.sh"] : Bytes, env, textSweepCap, [] : Bytes, 1620000, [] : Bytes, image, [#b"sh@0.5.12", #b"git@2.39.5", #b"rg@13.0.0", #b"awk@mawk-1.3.4", #b"python3@3.11.2"] : Bytes, 4096, 2048, platform, [] : Bytes, [] : Bytes, 397272, [#b"Ed25519 verify_strict gate (M-3)", #b"Sandbox trusted-base gate", #b"Fail-closed verifier gate", #b"Extracted predicates have live call sites (C8)", #b"Governor trusted-key set is not workload-writable"] : Bytes, [(#b"scripts/check-verify-strict.sh", [] : Bytes, [#b".sandbox-unpinned-ceiling", #b"crates/**", #b"sandbox-trusted-base.txt", #b"tests/**", #b"scripts/check-verify-strict.sh", #b"scripts/verify-strict-allowlist.txt", #b"scripts/check-sandbox-trusted-base.sh", #b"scripts/check-failclosed-verifiers.sh", #b"scripts/check-extracted-callsites.sh", #b"scripts/extracted-callsites-manifest.txt", #b"scripts/check-declassify-governor-keys-sealed.sh"] : Bytes, [] : Bytes, 0, 0, #b""), (#b"scripts/check-sandbox-trusted-base.sh", [] : Bytes, [#b".sandbox-unpinned-ceiling", #b"crates/**", #b"sandbox-trusted-base.txt", #b"tests/**", #b"scripts/check-verify-strict.sh", #b"scripts/verify-strict-allowlist.txt", #b"scripts/check-sandbox-trusted-base.sh", #b"scripts/check-failclosed-verifiers.sh", #b"scripts/check-extracted-callsites.sh", #b"scripts/extracted-callsites-manifest.txt", #b"scripts/check-declassify-governor-keys-sealed.sh"] : Bytes, [] : Bytes, 0, 0, #b""), (#b"scripts/check-failclosed-verifiers.sh", [] : Bytes, [#b".sandbox-unpinned-ceiling", #b"crates/**", #b"sandbox-trusted-base.txt", #b"tests/**", #b"scripts/check-verify-strict.sh", #b"scripts/verify-strict-allowlist.txt", #b"scripts/check-sandbox-trusted-base.sh", #b"scripts/check-failclosed-verifiers.sh", #b"scripts/check-extracted-callsites.sh", #b"scripts/extracted-callsites-manifest.txt", #b"scripts/check-declassify-governor-keys-sealed.sh"] : Bytes, [] : Bytes, 0, 0, #b""), (#b"scripts/check-extracted-callsites.sh", [] : Bytes, [#b".sandbox-unpinned-ceiling", #b"crates/**", #b"sandbox-trusted-base.txt", #b"tests/**", #b"scripts/check-verify-strict.sh", #b"scripts/verify-strict-allowlist.txt", #b"scripts/check-sandbox-trusted-base.sh", #b"scripts/check-failclosed-verifiers.sh", #b"scripts/check-extracted-callsites.sh", #b"scripts/extracted-callsites-manifest.txt", #b"scripts/check-declassify-governor-keys-sealed.sh"] : Bytes, [] : Bytes, 0, 0, #b""), (#b"scripts/check-declassify-governor-keys-sealed.sh", [] : Bytes, [#b".sandbox-unpinned-ceiling", #b"crates/**", #b"sandbox-trusted-base.txt", #b"tests/**", #b"scripts/check-verify-strict.sh", #b"scripts/verify-strict-allowlist.txt", #b"scripts/check-sandbox-trusted-base.sh", #b"scripts/check-failclosed-verifiers.sh", #b"scripts/check-extracted-callsites.sh", #b"scripts/extracted-callsites-manifest.txt", #b"scripts/check-declassify-governor-keys-sealed.sh"] : Bytes, [] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+let textNarrowCap : ci.Cap = (tag 3 0, tag 3 1, 1320000, 1320000, 2048, [#b"crates/nucleus/src/**", #b"crates/nucleus-tool-proxy/src/**", #b"crates/nucleus-mcp/src/**", #b"crates/nucleus-mcp-guard/src/**", #b"crates/portcullis-effects/src/**", #b"crates/nucleus-task-compiler/**", #b"scripts/check-mediation.sh", #b"scripts/mediation-allowlist.txt", #b"scripts/mediation-net-allowlist.txt", #b"scripts/mediation-vsock-allowlist.txt", #b"scripts/check-task-compiler-offline.sh", #b"scripts/check-ingest-hashed.sh", #b"scripts/ingest-hashed-allowlist.txt", #b"scripts/check-sealed-home.sh", #b"scripts/sealed-home-allowlist.txt"] : Bytes, [] : Bytes, [] : Bytes)
+let textNarrow : ci.Gate = (#b"text-narrow", #d"0000000000000000000000000000000000000000000000000000000000000008", [#b"crates/nucleus/src/**", #b"crates/nucleus-tool-proxy/src/**", #b"crates/nucleus-mcp/src/**", #b"crates/nucleus-mcp-guard/src/**", #b"crates/portcullis-effects/src/**", #b"crates/nucleus-task-compiler/**", #b"scripts/check-mediation.sh", #b"scripts/mediation-allowlist.txt", #b"scripts/mediation-net-allowlist.txt", #b"scripts/mediation-vsock-allowlist.txt", #b"scripts/check-task-compiler-offline.sh", #b"scripts/check-ingest-hashed.sh", #b"scripts/ingest-hashed-allowlist.txt", #b"scripts/check-sealed-home.sh", #b"scripts/sealed-home-allowlist.txt"] : Bytes, env, textNarrowCap, [] : Bytes, 1320000, [] : Bytes, image, [#b"sh@0.5.12", #b"git@2.39.5", #b"rg@13.0.0", #b"awk@mawk-1.3.4", #b"python3@3.11.2"] : Bytes, 4096, 2048, platform, [] : Bytes, [] : Bytes, 317818, [#b"Mediation backstop gate (North Star)", #b"The task compiler is offline by construction", #b"No-unwitnessed-ingest gate (InputsAuthorized)", #b"Sealed-home integrity gate (North Star)"] : Bytes, [(#b"scripts/check-mediation.sh", [] : Bytes, [#b"crates/nucleus/src/**", #b"crates/nucleus-tool-proxy/src/**", #b"crates/nucleus-mcp/src/**", #b"crates/nucleus-mcp-guard/src/**", #b"crates/portcullis-effects/src/**", #b"crates/nucleus-task-compiler/**", #b"scripts/check-mediation.sh", #b"scripts/mediation-allowlist.txt", #b"scripts/mediation-net-allowlist.txt", #b"scripts/mediation-vsock-allowlist.txt", #b"scripts/check-task-compiler-offline.sh", #b"scripts/check-ingest-hashed.sh", #b"scripts/ingest-hashed-allowlist.txt", #b"scripts/check-sealed-home.sh", #b"scripts/sealed-home-allowlist.txt"] : Bytes, [] : Bytes, 0, 0, #b""), (#b"scripts/check-task-compiler-offline.sh", [] : Bytes, [#b"crates/nucleus/src/**", #b"crates/nucleus-tool-proxy/src/**", #b"crates/nucleus-mcp/src/**", #b"crates/nucleus-mcp-guard/src/**", #b"crates/portcullis-effects/src/**", #b"crates/nucleus-task-compiler/**", #b"scripts/check-mediation.sh", #b"scripts/mediation-allowlist.txt", #b"scripts/mediation-net-allowlist.txt", #b"scripts/mediation-vsock-allowlist.txt", #b"scripts/check-task-compiler-offline.sh", #b"scripts/check-ingest-hashed.sh", #b"scripts/ingest-hashed-allowlist.txt", #b"scripts/check-sealed-home.sh", #b"scripts/sealed-home-allowlist.txt"] : Bytes, [] : Bytes, 0, 0, #b""), (#b"scripts/check-ingest-hashed.sh", [] : Bytes, [#b"crates/nucleus/src/**", #b"crates/nucleus-tool-proxy/src/**", #b"crates/nucleus-mcp/src/**", #b"crates/nucleus-mcp-guard/src/**", #b"crates/portcullis-effects/src/**", #b"crates/nucleus-task-compiler/**", #b"scripts/check-mediation.sh", #b"scripts/mediation-allowlist.txt", #b"scripts/mediation-net-allowlist.txt", #b"scripts/mediation-vsock-allowlist.txt", #b"scripts/check-task-compiler-offline.sh", #b"scripts/check-ingest-hashed.sh", #b"scripts/ingest-hashed-allowlist.txt", #b"scripts/check-sealed-home.sh", #b"scripts/sealed-home-allowlist.txt"] : Bytes, [] : Bytes, 0, 0, #b""), (#b"scripts/check-sealed-home.sh", [] : Bytes, [#b"crates/nucleus/src/**", #b"crates/nucleus-tool-proxy/src/**", #b"crates/nucleus-mcp/src/**", #b"crates/nucleus-mcp-guard/src/**", #b"crates/portcullis-effects/src/**", #b"crates/nucleus-task-compiler/**", #b"scripts/check-mediation.sh", #b"scripts/mediation-allowlist.txt", #b"scripts/mediation-net-allowlist.txt", #b"scripts/mediation-vsock-allowlist.txt", #b"scripts/check-task-compiler-offline.sh", #b"scripts/check-ingest-hashed.sh", #b"scripts/ingest-hashed-allowlist.txt", #b"scripts/check-sealed-home.sh", #b"scripts/sealed-home-allowlist.txt"] : Bytes, [] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+let textNorthStarCap : ci.Cap = (tag 3 0, tag 3 1, 360000, 360000, 2048, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".github/workflows/**", #b".sandbox-unpinned-ceiling", #b"crates/**", #b"docs/**", #b"kani-divergence.toml", #b"sandbox-trusted-base.txt", #b"scripts/**", #b"tests/**"] : Bytes, [#b"target/**"] : Bytes, [] : Bytes)
+let textNorthStar : ci.Gate = (#b"text-north-star", #d"0000000000000000000000000000000000000000000000000000000000000009", [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".github/workflows/**", #b".sandbox-unpinned-ceiling", #b"crates/**", #b"docs/**", #b"kani-divergence.toml", #b"sandbox-trusted-base.txt", #b"scripts/**", #b"tests/**"] : Bytes, env, textNorthStarCap, [] : Bytes, 360000, [] : Bytes, image, [#b"sh@0.5.12", #b"git@2.39.5", #b"rg@13.0.0", #b"awk@mawk-1.3.4", #b"python3@3.11.2", #b"cargo@1.96.1", #b"rustc@1.96.1"] : Bytes, 4096, 2048, platform, [] : Bytes, [] : Bytes, 111752, [#b"Escape canary: the pod refused what it must (network, host FS, privilege, a second SVID key)", #b"The North Star status table cannot outrun its wiring"] : Bytes, [(#b"cargo", [#b"run", #b"--quiet", #b"--offline", #b"--locked", #b"--jobs", #b"2", #b"--config", #b"profile.dev.debug=0", #b"--config", #b"profile.dev.incremental=false", #b"-p", #b"nucleus-escape-canary", #b"--", #b"--in-disposable-guest"] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".github/workflows/**", #b".sandbox-unpinned-ceiling", #b"crates/**", #b"docs/**", #b"kani-divergence.toml", #b"sandbox-trusted-base.txt", #b"scripts/**", #b"tests/**"] : Bytes, [#b"target/**"] : Bytes, 0, 0, #b""), (#b"scripts/check-north-star-ledger.sh", [] : Bytes, [#b".github/workflows/**", #b".sandbox-unpinned-ceiling", #b"crates/**", #b"docs/**", #b"kani-divergence.toml", #b"sandbox-trusted-base.txt", #b"scripts/**", #b"tests/**"] : Bytes, [] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+
+let fmt : ci.Gate = (#b"fmt", #d"0000000000000000000000000000000000000000000000000000000000000001", [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b"crates/**", #b"tests/**", #b"benchmarks/**", #b"scripts/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**"] : Bytes, env, fcap, [] : Bytes, 450000, [] : Bytes, image, [#b"cargo@1.96.1", #b"rustfmt@1.9.0"] : Bytes, 4096, 4096, platform, [] : Bytes, [] : Bytes, 208000, [#b"Rustfmt"] : Bytes, [(#b"cargo", [#b"fmt", #b"--all", #b"--", #b"--check"] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b"crates/**", #b"tests/**", #b"benchmarks/**", #b"scripts/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+-- test-node and test-libs: the workspace suite as two SCOPE SHARDS, replacing `test` (2026-10-05).
+--
+-- `test` was one gate over `**`: every tree ran the whole suite, so no receipt ever crossed a tree
+-- and a change to one library paid for the node's tests and the reverse. The shards split the
+-- suite by WHAT A CHANGE CAN REACH rather than by a nextest filter (the old `test-core`/`test-audit`
+-- partition below, which paid a second compile and saved nothing):
+--
+--   * test-node: nucleus-node's cluster (the crates that change on most trees anyway, and the
+--     test binaries that read the whole repository). Scope `**`, so it runs on every tree.
+--   * test-libs: everything else. Scope `crates/**` MINUS the node cluster's crates, which the
+--     prelude can state only since gatehouse#261 appended `exclude` to `ci.Gate` (F-182) -- and
+--     the one form of that scope the kernel can DERIVE, so its receipt is reused on every tree
+--     whose change it cannot see. In its pod the node crates are empty stubs, written by
+--     tools/test-shard and declared as writes, each inside an exclude (`writesOutsideScope_b`).
+--
+-- Measured (gatehouse docs/sublinear-testing.md §4a; .gatehouse/test-shards.toml): two shards
+-- save 13-23 % of lane-seconds per PR and cut the head's wait from ~359 s to ~238 s; three to six
+-- cost more than two at every overhead measured. BOTH TERMS ARE GENERATED, by
+-- `cargo xtask test-shards` from .gatehouse/test-shards.toml, `cargo metadata`, the tracked files
+-- and .gatehouse/shards/base.json -- the same generation as .gatehouse/gates/test-{node,libs}.json,
+-- so the plan and the executor definitions agree by construction, and `--check` refuses either
+-- when it goes stale. Do not edit between the markers.
+--
+-- The record of the gate these replace, kept because the reasons still hold:
+--
+-- tests: the WHOLE workspace suite, built once. Until 2026-09-28 this was two gates, `test-core`
+-- and `test-audit`, partitioning the suite by a nextest filterset -- and paying for the
+-- partition with a SECOND COMPILE. `cargo nextest -E <filter>` builds the whole workspace; the
+-- filter only selects what RUNS. Measured from the builder's step logs: test-core 863 s compile
+-- and 134 s of tests, test-audit 963 s compile and 3.3 s of tests, ~1020 crates each, the same
+-- crates. Two gates, one build, done twice.
+--
+-- Two steps inside one gate cannot share that build either: a step forks the previous step's
+-- SCRATCH, but `/cache` -- where CARGO_TARGET_DIR points whenever a seed is named -- is placed
+-- afresh from the pinned seed at every step. So the only single-compile shape the executor has
+-- is one `nextest run` over the union, which is the unfiltered run.
+--
+-- WHAT THE SPLIT WAS FOR, AND WHY IT LOSES. The partition existed so `test-core` could declare
+-- a scope narrower than `**` and be REUSED across trees whose changes it cannot see (projected
+-- at 25% of trees once scope derivation works; it has derived 0 so far). test-audit's tests
+-- read `.github/**`, `Cargo.toml` and the ratchet files by design, so its scope is `**` and it
+-- is never reused. Per tree that is `audit + (1 - r) * core` against one `core`-sized run here:
+-- merging loses only if r exceeds ~0.88. Reuse remains possible for the gates that are narrow.
+--
+-- ISOLATION is test-core's, applied to the audit tests too: loopback up in a private network
+-- namespace (still no route out) and the workload seen as uid 1001. The audit tests asked for
+-- NEITHER, and gain only a loopback nobody routes through. `--no-tests=fail` makes an empty
+-- selection a failure rather than a green: one run over the whole suite must run something.
+--
+-- measuredMs is an ESTIMATE, and says so: test-core's worst observed (1656 s, 2026-09-21) plus
+-- the audit binaries' 3.3 s of tests -- their compile was already inside test-core's build. The
+-- first contended runs of this gate are the measurement; the timeout keeps the 2x floor over it.
+--   `measuredMs` per shard lives in .gatehouse/test-shards.toml; each is the shard's share of
+--   that worst run, and the first contended runs of these gates are the measurement.
+-- BEGIN generated by `cargo xtask test-shards` from .gatehouse/test-shards.toml and .gatehouse/shards/base.json -- do not edit
+let testNode : ci.Gate = (#b"test-node", #d"0000000000000000000000000000000000000000000000000000000000000003", [#b"**", #b"scripts/**"] : Bytes, env, (tag 3 0, tag 3 1, 3600000, 3600000, 8192, [#b"**", #b"scripts/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, [] : Bytes), [] : Bytes, 1800000, [] : Bytes, image, [#b"sh@0.5.12", #b"cargo@1.96.1", #b"rustc@1.96.1", #b"cargo-nextest@0.9.145", #b"wasm-pack@0.13.1", #b"wasm-bindgen@0.2.122", #b"unshare@2.38.1", #b"ip@6.1.0", #b"git@2.39.5"] : Bytes, 8192, 8192, platform, [] : Bytes, [] : Bytes, 360000, [] : Bytes, [(#b"cargo", [#b"run", #b"--offline", #b"--locked", #b"--quiet", #b"--manifest-path", #b"tools/test-shard/Cargo.toml", #b"--target-dir", #b"target/test-shard", #b"--", #b"--workspace-features", #b"--", #b"cargo", #b"nextest", #b"run", #b"--offline", #b"--locked", #b"--all-features", #b"--no-fail-fast", #b"--no-tests=fail", #b"-p", #b"nucleus", #b"-p", #b"nucleus-audit", #b"-p", #b"nucleus-cli", #b"-p", #b"nucleus-egress-http", #b"-p", #b"nucleus-guest-init", #b"-p", #b"nucleus-mcp", #b"-p", #b"nucleus-microvm-host", #b"-p", #b"nucleus-node", #b"-p", #b"nucleus-oidc-provider", #b"-p", #b"nucleus-perf", #b"-p", #b"nucleus-sdk", #b"-p", #b"nucleus-spec", #b"-p", #b"nucleus-tool-proxy", #b"-p", #b"portcullis-effects", #b"-p", #b"xtask", #b"-p", #b"nucleus-action-key", #b"-p", #b"nucleus-delivery-conformance", #b"-E", #b"not (package(nucleus-action-key) | package(nucleus-delivery-conformance)) | binary_id(nucleus-action-key::escapes_population) | binary_id(nucleus-delivery-conformance::claim_honesty)"] : Bytes, [#b"**", #b"scripts/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, 1, 1001, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+
+let testLibs : ci.Gate = (#b"test-libs", #d"0000000000000000000000000000000000000000000000000000000000000007", [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b".env", #b".ssh", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"lib.rs", #b"main.rs", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**"] : Bytes, env, (tag 3 0, tag 3 1, 3600000, 3600000, 8192, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b".env", #b".ssh", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"lib.rs", #b"main.rs", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**", #b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**"] : Bytes, [] : Bytes), [] : Bytes, 1800000, [] : Bytes, image, [#b"sh@0.5.12", #b"cargo@1.96.1", #b"rustc@1.96.1", #b"cargo-nextest@0.9.145", #b"wasm-pack@0.13.1", #b"wasm-bindgen@0.2.122", #b"unshare@2.38.1", #b"ip@6.1.0"] : Bytes, 8192, 8192, platform, [] : Bytes, [] : Bytes, 480000, [] : Bytes, [(#b"scripts/gatehouse-verifier-sdk.sh", [] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b".env", #b".ssh", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"lib.rs", #b"main.rs", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**", #b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**"] : Bytes, 0, 0, #b"/data/work/nucleus/nucleus"), (#b"cargo", [#b"run", #b"--offline", #b"--locked", #b"--quiet", #b"--manifest-path", #b"tools/test-shard/Cargo.toml", #b"--target-dir", #b"target/test-shard", #b"--", #b"--workspace-features", #b"--stub", #b"crates/nucleus:src/lib.rs", #b"--stub-main", #b"crates/nucleus-audit:src/main.rs", #b"--stub-main", #b"crates/nucleus-cli:src/main.rs", #b"--stub-main", #b"crates/nucleus-egress-http:src/main.rs", #b"--stub", #b"crates/nucleus-guest-init:src/lib.rs", #b"--stub-main", #b"crates/nucleus-guest-init:src/main.rs", #b"--stub-main", #b"crates/nucleus-mcp:src/main.rs", #b"--stub", #b"crates/nucleus-microvm-host:src/lib.rs", #b"--stub-main", #b"crates/nucleus-microvm-host:src/main.rs", #b"--stub-main", #b"crates/nucleus-node:src/main.rs", #b"--stub", #b"crates/nucleus-oidc-provider:src/lib.rs", #b"--stub-main", #b"crates/nucleus-oidc-provider:src/main.rs", #b"--stub-main", #b"crates/nucleus-perf:src/main.rs", #b"--stub", #b"crates/nucleus-sdk:src/lib.rs", #b"--stub", #b"crates/nucleus-spec:src/lib.rs", #b"--stub-main", #b"crates/nucleus-tool-proxy:src/main.rs", #b"--stub", #b"crates/portcullis-effects:src/lib.rs", #b"--stub-main", #b"crates/xtask:src/main.rs", #b"--", #b"cargo", #b"nextest", #b"run", #b"--offline", #b"--locked", #b"--all-features", #b"--no-fail-fast", #b"--no-tests=fail", #b"--workspace", #b"--exclude", #b"nucleus", #b"--exclude", #b"nucleus-audit", #b"--exclude", #b"nucleus-cli", #b"--exclude", #b"nucleus-egress-http", #b"--exclude", #b"nucleus-guest-init", #b"--exclude", #b"nucleus-mcp", #b"--exclude", #b"nucleus-microvm-host", #b"--exclude", #b"nucleus-node", #b"--exclude", #b"nucleus-oidc-provider", #b"--exclude", #b"nucleus-perf", #b"--exclude", #b"nucleus-sdk", #b"--exclude", #b"nucleus-spec", #b"--exclude", #b"nucleus-tool-proxy", #b"--exclude", #b"portcullis-effects", #b"--exclude", #b"xtask", #b"-E", #b"not (binary_id(nucleus-action-key::escapes_population) | binary_id(nucleus-delivery-conformance::claim_honesty))"] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b".env", #b".ssh", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"lib.rs", #b"main.rs", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**", #b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**"] : Bytes, 1, 1001, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [#b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/proptest-regressions/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-node/tests/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes)
+
+let clippyNode : ci.Gate = (#b"clippy-node", #d"0000000000000000000000000000000000000000000000000000000000000002", [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/config.toml", #b"clippy.toml", #b"crates/**", #b"tests/**", #b"benchmarks/**", #b"scripts/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**", #b"examples/independent-conformance/**", #b"examples/egress-git-remote/upstreams.toml", #b"tools/test-shard/**"] : Bytes, env, (tag 3 0, tag 3 1, 3000000, 3000000, 8192, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/config.toml", #b"clippy.toml", #b"crates/**", #b"tests/**", #b"benchmarks/**", #b"scripts/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**", #b"examples/independent-conformance/**", #b"examples/egress-git-remote/upstreams.toml", #b"tools/test-shard/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, [] : Bytes), [] : Bytes, 2600000, [] : Bytes, image, [#b"sh@0.5.12", #b"cargo@1.96.1", #b"rustc@1.96.1", #b"clippy-driver@0.1.96", #b"wasm-pack@0.13.1", #b"wasm-bindgen@0.2.122", #b"unshare@2.38.1"] : Bytes, 8192, 8192, platform, [] : Bytes, [] : Bytes, 1152000, [#b"Clippy"] : Bytes, [(#b"cargo", [#b"run", #b"--offline", #b"--locked", #b"--quiet", #b"--manifest-path", #b"tools/test-shard/Cargo.toml", #b"--target-dir", #b"target/test-shard", #b"--", #b"--workspace-features", #b"--", #b"cargo", #b"clippy", #b"--offline", #b"--all-targets", #b"--all-features", #b"--locked", #b"--no-deps", #b"-p", #b"nucleus", #b"-p", #b"nucleus-audit", #b"-p", #b"nucleus-cli", #b"-p", #b"nucleus-egress-http", #b"-p", #b"nucleus-guest-init", #b"-p", #b"nucleus-mcp", #b"-p", #b"nucleus-microvm-host", #b"-p", #b"nucleus-node", #b"-p", #b"nucleus-oidc-provider", #b"-p", #b"nucleus-perf", #b"-p", #b"nucleus-sdk", #b"-p", #b"nucleus-spec", #b"-p", #b"nucleus-tool-proxy", #b"-p", #b"portcullis-effects", #b"-p", #b"xtask", #b"--", #b"-D", #b"warnings"] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/config.toml", #b"clippy.toml", #b"crates/**", #b"tests/**", #b"benchmarks/**", #b"scripts/**", #b"sdks/verifier-js/Cargo.toml", #b"sdks/verifier-js/Cargo.lock", #b"sdks/verifier-js/package.json", #b"sdks/verifier-js/index.js", #b"sdks/verifier-js/index.d.ts", #b"sdks/verifier-js/src/**", #b"sdks/verifier-js/test/**", #b"sdks/verifier-js/tests/**", #b"sdks/verifier-js/demo-fixtures/**", #b"examples/independent-conformance/**", #b"examples/egress-git-remote/upstreams.toml", #b"tools/test-shard/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+
+let clippyLibs : ci.Gate = (#b"clippy-libs", #d"000000000000000000000000000000000000000000000000000000000000000b", [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**", #b"clippy.toml"] : Bytes, env, (tag 3 0, tag 3 1, 3000000, 3000000, 8192, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**", #b"clippy.toml"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**", #b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**"] : Bytes, [] : Bytes), [] : Bytes, 2600000, [] : Bytes, image, [#b"sh@0.5.12", #b"cargo@1.96.1", #b"rustc@1.96.1", #b"clippy-driver@0.1.96", #b"wasm-pack@0.13.1", #b"wasm-bindgen@0.2.122", #b"unshare@2.38.1"] : Bytes, 8192, 8192, platform, [] : Bytes, [] : Bytes, 1152000, [#b"Clippy"] : Bytes, [(#b"scripts/gatehouse-verifier-sdk.sh", [] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**", #b"clippy.toml"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**", #b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**"] : Bytes, 0, 0, #b"/data/work/nucleus/nucleus"), (#b"cargo", [#b"run", #b"--offline", #b"--locked", #b"--quiet", #b"--manifest-path", #b"tools/test-shard/Cargo.toml", #b"--target-dir", #b"target/test-shard", #b"--", #b"--workspace-features", #b"--stub", #b"crates/nucleus:src/lib.rs", #b"--stub-main", #b"crates/nucleus-audit:src/main.rs", #b"--stub-main", #b"crates/nucleus-cli:src/main.rs", #b"--stub-main", #b"crates/nucleus-egress-http:src/main.rs", #b"--stub", #b"crates/nucleus-guest-init:src/lib.rs", #b"--stub-main", #b"crates/nucleus-guest-init:src/main.rs", #b"--stub-main", #b"crates/nucleus-mcp:src/main.rs", #b"--stub", #b"crates/nucleus-microvm-host:src/lib.rs", #b"--stub-main", #b"crates/nucleus-microvm-host:src/main.rs", #b"--stub-main", #b"crates/nucleus-node:src/main.rs", #b"--stub", #b"crates/nucleus-oidc-provider:src/lib.rs", #b"--stub-main", #b"crates/nucleus-oidc-provider:src/main.rs", #b"--stub-main", #b"crates/nucleus-perf:src/main.rs", #b"--stub", #b"crates/nucleus-sdk:src/lib.rs", #b"--stub", #b"crates/nucleus-spec:src/lib.rs", #b"--stub-main", #b"crates/nucleus-tool-proxy:src/main.rs", #b"--stub", #b"crates/portcullis-effects:src/lib.rs", #b"--stub-main", #b"crates/xtask:src/main.rs", #b"--", #b"cargo", #b"clippy", #b"--offline", #b"--all-targets", #b"--all-features", #b"--locked", #b"--workspace", #b"--exclude", #b"nucleus", #b"--exclude", #b"nucleus-audit", #b"--exclude", #b"nucleus-cli", #b"--exclude", #b"nucleus-egress-http", #b"--exclude", #b"nucleus-guest-init", #b"--exclude", #b"nucleus-mcp", #b"--exclude", #b"nucleus-microvm-host", #b"--exclude", #b"nucleus-node", #b"--exclude", #b"nucleus-oidc-provider", #b"--exclude", #b"nucleus-perf", #b"--exclude", #b"nucleus-sdk", #b"--exclude", #b"nucleus-spec", #b"--exclude", #b"nucleus-tool-proxy", #b"--exclude", #b"portcullis-effects", #b"--exclude", #b"xtask", #b"--", #b"-D", #b"warnings"] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**", #b"clippy.toml"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**", #b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**"] : Bytes, 0, 0, #b""), (#b"cargo", [#b"run", #b"--offline", #b"--locked", #b"--quiet", #b"--manifest-path", #b"tools/test-shard/Cargo.toml", #b"--target-dir", #b"target/test-shard", #b"--", #b"--stub", #b"crates/nucleus:src/lib.rs", #b"--stub-main", #b"crates/nucleus-audit:src/main.rs", #b"--stub-main", #b"crates/nucleus-cli:src/main.rs", #b"--stub-main", #b"crates/nucleus-egress-http:src/main.rs", #b"--stub", #b"crates/nucleus-guest-init:src/lib.rs", #b"--stub-main", #b"crates/nucleus-guest-init:src/main.rs", #b"--stub-main", #b"crates/nucleus-mcp:src/main.rs", #b"--stub", #b"crates/nucleus-microvm-host:src/lib.rs", #b"--stub-main", #b"crates/nucleus-microvm-host:src/main.rs", #b"--stub-main", #b"crates/nucleus-node:src/main.rs", #b"--stub", #b"crates/nucleus-oidc-provider:src/lib.rs", #b"--stub-main", #b"crates/nucleus-oidc-provider:src/main.rs", #b"--stub-main", #b"crates/nucleus-perf:src/main.rs", #b"--stub", #b"crates/nucleus-sdk:src/lib.rs", #b"--stub", #b"crates/nucleus-spec:src/lib.rs", #b"--stub-main", #b"crates/nucleus-tool-proxy:src/main.rs", #b"--stub", #b"crates/portcullis-effects:src/lib.rs", #b"--stub-main", #b"crates/xtask:src/main.rs", #b"--", #b"cargo", #b"clippy", #b"--offline", #b"-p", #b"portcullis", #b"--all-targets", #b"--locked", #b"--", #b"-D", #b"warnings"] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".cargo/**", #b".config/**", #b"tools/test-shard/**", #b"crates/**", #b"PolicyManifest.toml", #b"docs/architecture/mediated-set.md", #b"examples/independent-conformance/vectors.json", #b"examples/policies/**", #b"profiles/**", #b"scripts/gatehouse-verifier-sdk.sh", #b"sdks/verifier-js/**", #b"clippy.toml"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**", #b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**"] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [#b"crates/nucleus-audit/*/*/**", #b"crates/nucleus-cli/*/*/**", #b"crates/nucleus-egress-http/*/*/**", #b"crates/nucleus-guest-init/*/*/**", #b"crates/nucleus-mcp/*/*/**", #b"crates/nucleus-microvm-host/*/*/**", #b"crates/nucleus-node/proptest-regressions/**", #b"crates/nucleus-node/src/**", #b"crates/nucleus-node/tests/**", #b"crates/nucleus-oidc-provider/*/*/**", #b"crates/nucleus-perf/*/*/**", #b"crates/nucleus-sdk/*/*/**", #b"crates/nucleus-spec/*/*/**", #b"crates/nucleus-tool-proxy/*/*/**", #b"crates/nucleus/*/*/**", #b"crates/portcullis-effects/*/*/**", #b"crates/xtask/*/*/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes)
+-- END generated by `cargo xtask test-shards`
+
+-- lean-build is DECLARED and not required. Its tools are not in the gate tools image yet, so the
+-- host check refuses to prepare it — which is the pair working: the plan says what the gate needs
+-- and the image is held to it, rather than the gate discovering `lake: not found` in a microVM.
+let leanBuild : ci.Gate = (#b"lean-build", #d"0000000000000000000000000000000000000000000000000000000000000004", [#b"crates/portcullis-core/lean/*.lean", #b"crates/portcullis-core/lean/lean-toolchain", #b"crates/portcullis-core/lean/lake-manifest.json", #b"crates/portcullis-core/lean/generated/**", #b"crates/portcullis-core/lean/generated-attenuation/**", #b"crates/portcullis-core/lean/generated-cap-quantale/**", #b"crates/portcullis-core/lean/generated-certchain/**", #b"crates/portcullis-core/lean/generated-channel/**", #b"crates/portcullis-core/lean/generated-credential/**", #b"crates/portcullis-core/lean/generated-decide/**", #b"crates/portcullis-core/lean/generated-declass/**", #b"crates/portcullis-core/lean/generated-egress/**", #b"crates/portcullis-core/lean/generated-identity/**", #b"crates/portcullis-core/lean/generated-ifc/**", #b"crates/portcullis-core/lean/generated-mediation/**"] : Bytes, env, lcap, [] : Bytes, 400000, [] : Bytes, image, [#b"lake@4.30.0", #b"lean@4.30.0"] : Bytes, 16384, 8192, platform, [] : Bytes, [] : Bytes, 145000, [] : Bytes, [(#b"lake", [#b"build", #b"PortcullisCoreBridge"] : Bytes, [#b"crates/portcullis-core/lean/*.lean", #b"crates/portcullis-core/lean/lean-toolchain", #b"crates/portcullis-core/lean/lake-manifest.json", #b"crates/portcullis-core/lean/generated/**", #b"crates/portcullis-core/lean/generated-attenuation/**", #b"crates/portcullis-core/lean/generated-cap-quantale/**", #b"crates/portcullis-core/lean/generated-certchain/**", #b"crates/portcullis-core/lean/generated-channel/**", #b"crates/portcullis-core/lean/generated-credential/**", #b"crates/portcullis-core/lean/generated-decide/**", #b"crates/portcullis-core/lean/generated-declass/**", #b"crates/portcullis-core/lean/generated-egress/**", #b"crates/portcullis-core/lean/generated-identity/**", #b"crates/portcullis-core/lean/generated-ifc/**", #b"crates/portcullis-core/lean/generated-mediation/**"] : Bytes, [#b"crates/portcullis-core/lean/.lake/**"] : Bytes, 0, 0, #b"")] : ci.Step, [] : ci.Pin, [] : Bytes)
+let ciSpec : ci.Gate = (#b"ci-spec", #d"0000000000000000000000000000000000000000000000000000000000000005", [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".github/workflows/**", #b"ci/**", #b"crates/**", #b"scripts/**", #b"docs/assurance/**", #b".gatehouse/**"] : Bytes, env, scap, [] : Bytes, 950000, [] : Bytes, image, [#b"sh@0.5.12", #b"cargo@1.96.1", #b"rustc@1.96.1", #b"git@2.39.5"] : Bytes, 4096, 4096, platform, [] : Bytes, [] : Bytes, 448000, [#b"CI configuration is sound (CI-1)", #b"The CI assurance ledger cannot outrun its wiring"] : Bytes, [(#b"scripts/check-ci-spec.sh", [] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".github/workflows/**", #b"ci/**", #b"crates/**", #b"scripts/**", #b"docs/assurance/**", #b".gatehouse/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, 0, 0, #b""), (#b"scripts/check-ci-assurance-ledger.sh", [] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".github/workflows/**", #b"ci/**", #b"crates/**", #b"scripts/**", #b"docs/assurance/**", #b".gatehouse/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, 0, 0, #b""), (#b"cargo", [#b"run", #b"-q", #b"--offline", #b"-p", #b"xtask", #b"--", #b"assurance-required"] : Bytes, [#b"Cargo.toml", #b"Cargo.lock", #b"rust-toolchain.toml", #b".github/workflows/**", #b"ci/**", #b"crates/**", #b"scripts/**", #b"docs/assurance/**", #b".gatehouse/**"] : Bytes, [#b"target/**", #b"sdks/verifier-js/pkg/**", #b"sdks/verifier-js/target/**"] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+
+-- concord (gatehouse crates/gatehouse-concord): ADR 0007 against this tree, both directions --
+-- every claimed mechanism observed, every observed one declared, the generated rule index the
+-- model's rendering. Advisory: not in the policy's required list. Scope `**`: the kernel decides
+-- what it needs from the full path listing, as it does over git (and the ceiling admits CLAUDE.md
+-- and tools/** only through `**`). measuredMs is the worst of three runs in the gate-tools layer 16adf89b (1701,
+-- 1391, 1378 ms, nucleus fca776529e, no network, read-only); the 15 s timeout is 8.8x of it.
+let concordCap : ci.Cap = (tag 3 0, tag 3 1, 15000, 15000, 2048, [#b"**"] : Bytes, [] : Bytes, [] : Bytes)
+let concord : ci.Gate = (#b"concord", #d"000000000000000000000000000000000000000000000000000000000000000c", [#b"**"] : Bytes, env, concordCap, [] : Bytes, 15000, [] : Bytes, image, [#b"concord@0.0.1"] : Bytes, 4096, 2048, platform, [] : Bytes, [] : Bytes, 1701, [#b"ADR 0007 agrees with what enforces it, both directions"] : Bytes, [(#b"concord", [#b"gaps", #b"--tree", #b"."] : Bytes, [#b"**"] : Bytes, [] : Bytes, 0, 0, #b"")] : ci.Step, [(#b"linux/arm64", toolsArm64), (#b"linux/amd64", toolsAmd64)] : ci.Pin, [] : Bytes)
+let pipeline : ci.Pipeline = ([fmt, clippyNode, clippyLibs, testNode, testLibs, leanBuild, ciSpec, textHistory, textSweep, textNarrow, textNorthStar, concord] : ci.Gate, [(1, 0), (2, 0), (3, 0), (4, 0)] : ci.Edge)
+
+-- `required` is the five gates `gatehouse/required` rolls up, which is what branch protection
+-- actually holds a merge to. lean-build is not among them until its toolchain is in the image and
+-- its Mathlib cache is a pinned seed.
+--
+-- Every timeout is at least twice the LONGEST run observed in the lane, which is what makes the
+-- capacity figure mean something. `timeoutMeasured_b` holds each to between two and ten times
+-- its declared measurement, and the declaration is meant to be the WORST run seen HERE -- "a
+-- worst that a later run beats is not a measurement, it is a hope", as the previous revision of
+-- this comment put it while being beaten by later runs on all five gates.
+--
+-- 2026-09-21: re-measured from the builder's own `gate_measured` events, 519 of them in
+-- /var/log/gatehouse/gates.log. Every figure below had been overtaken:
+--
+--            declared    observed worst    new timeout    timeout / worst
+--   fmt         123 s          207 s           450 s          2.16x
+--   ci-spec      92 s          448 s           950 s          2.12x
+--   clippy      584 s         1151 s          2600 s          2.26x  (timeout unchanged)
+--   test-core   907 s         1656 s          3400 s          2.05x
+--   text-gates  713 s          874 s          1800 s          2.06x  (timeout unchanged)
+--
+-- ci-spec is why this was not bookkeeping. Its timeout was 300 s against a 448 s worst, so the
+-- ratio was 0.67 -- the gate could not finish inside its own limit, and 27 of its 115 runs
+-- returned `gate_undecided`. Three consecutive undecideds exhaust the job, and a REQUIRED gate
+-- that is exhausted leaves the roll-up permanently undecided: `gatehouse/required` then sits
+-- in_progress until the controller's five-hour timeout ends it as `failure`. Every red required
+-- context on nucleus that day was that, not a disagreement -- a whole day of the merge queue,
+-- caused by a declared number that a real run had quietly outgrown. fmt (1.45x) and test-core
+-- (1.27x) were under the 2x floor for the same reason and would have followed.
+--
+-- A CHANGE HERE DOES NOT REACH WORK ALREADY QUEUED. The controller serves the lane a plan
+-- that is UPLOADED to it, not read from the tree under test, and a gate job binds its recipe
+-- at ENQUEUE. Measured 2026-09-21: a ci-spec attempt retried an hour after a corrected plan
+-- was uploaded still ran with --timeout-seconds 300, the old value. So a timeout fix takes
+-- effect for requests made after the upload and for no others, and a tree already in the
+-- queue keeps whatever limit it was enqueued with until it is re-requested. Worth knowing
+-- before concluding from a red gate that the declaration below is still wrong.
+--
+-- test-audit's measurement is PROVISIONAL and this is the correction of a wrong reading.
+--
+-- The gate is required and had never executed once, because the plan the controller served
+-- carried six gates rather than seven and nothing compares the two. Activating it on 2026-09-22
+-- produced a run of 288800 ms which I recorded as confirming the 300000 ms estimate. That was
+-- wrong: the run `decided`, and a decision can be FAILED. It was. 288800 ms is how long the gate
+-- takes to fail during the build, not how long it takes to pass -- `decided` is not `held`, and
+-- reading one as the other is the same error this file's own gates exist to prevent.
+--
+-- Why it failed: test-audit had NO STEPS. It ran `cargo nextest` as its cmd and so never ran
+-- `scripts/gatehouse-verifier-sdk.sh`, which builds the wasm-pack output that
+-- `nucleus-verifier-service/build.rs` requires; `cargo nextest -E <filter>` still BUILDS the
+-- whole workspace, the filter only selects what to RUN. It now has the same two steps and the
+-- same wasm tools test-core has.
+--
+-- 900000 ms WAS an ANCHOR: test-core does the same SDK build and full workspace build plus 7610
+-- tests and had measured 821-907 s, so test-audit's 365 tests were expected to land near it. The
+-- clause held on an estimate, which this file elsewhere calls a hope, correctly.
+--
+-- 1493565 ms REPLACES it, and the road to that number is the point of this comment.
+--
+-- FIRST ATTEMPT, and it was wrong. Four runs of the two-step gate between 13:29Z and 14:29Z on
+-- 2026-09-22 measured 701925, 707056, 725281 and 776241 ms, and 776241 was declared as "the
+-- worst run seen here" per the rule above. It was beaten inside two hours, by 1.9x: a fifth run
+-- at 16:14Z took 1493565 ms. So the sample of four was not a measurement either -- it was a
+-- quieter hope than the 900000 anchor it replaced, and WORSE than it, because the anchor was at
+-- least conservative. This file's own sentence -- "a worst that a later run beats is not a
+-- measurement, it is a hope" -- has now caught two consecutive declarations for this gate.
+--
+-- WHAT THE FIFTH RUN HAD THAT THE OTHER FOUR DID NOT: contention. The four quiet runs were taken
+-- with ONE live tree in the lane. The 1493565 ms run was taken minutes after fourteen closed
+-- pull requests were reopened, putting fifteen live trees on a lane whose policy is proved for
+-- two commits in flight. That is not a reason to discard it. A timeout exists for exactly the
+-- moment the builder is busy, so the contended number is the one that decides whether a
+-- REQUIRED gate exhausts -- and 55% of its then-limit is how close it came.
+--
+-- The estimate's original reasoning still holds and now reads differently: 776 s against
+-- test-core's 821-907 s looked like agreement, but those test-core figures were themselves
+-- quiet-lane numbers. Nearly all of this gate is compilation (the 88% figure recorded above),
+-- and compilation is exactly what contends.
+--
+-- THE TIMEOUT RISES TO 3600000, which is 2.41x, and that is the MOST the budget allows rather
+-- than a convention. 2x1493565 = 2987130, so the old 2700000 is now below the floor and had to
+-- move regardless. Measured against the kernel: 3600000 proves, 3800000 is REFUSED --
+-- `builderBudget_b` binds between them, so the six required gates declare 12800000 ms and there
+-- is roughly 200000 ms of slack left in the whole pipeline. Every other gate here sits near
+-- 2.1x; this one takes the extra 0.3x because its sample is five runs from one day with a 2.1x
+-- spread between smallest and largest, and because an exhausted required gate leaves
+-- `gatehouse/required` undecided until the controller's five-hour timeout -- the ci-spec outage
+-- recorded above. The asymmetry buys the margin; the budget caps it.
+--
+-- THE HONEST STATE: five observations is still not a sample, and the next re-measure should come
+-- from a window that contains both a quiet lane and a contended one rather than from whichever
+-- happened to be running. Until the lane has a priced, bounded notion of how many trees may be
+-- live at once, "measured on the builder" does not name a single operating regime, and no
+-- declaration here can be stable. That is a gap in the policy, not in the number.
+--
+-- lean-build's 145 s is still a CONTAINER measurement, because the lane cannot run it yet; it is
+-- declared and not required, and the figure is marked here rather than trusted. text-gates took
+-- FIVE seconds in a container and 874 in the microVM: the difference is the VM, not the greps,
+-- and it is why a measurement taken anywhere else is not the measurement this clause wants.
+--
+-- The six required gates now declare 12800000 ms against a 21600000 ms window. The "94% of what
+-- `builderBudget_b` allows" this paragraph used to claim was computed before `builders` went
+-- from 1 to 2 in the same change, which doubled the basis; rather than restate a percentage
+-- beside the clause that decides it -- one fact written twice, and the second copy drifted
+-- within one commit -- what is recorded here is the kernel's own answer, measured by bisection:
+-- test-audit at 3600000 PROVES and at 3800000 is REFUSED, so the pipeline has on the order of
+-- 200000 ms of slack in total. That is tight where it used to be roomy, and it is the honest
+-- cost of timeouts that fit the work: the room was never there, it was borrowed from
+-- measurements that no longer held. Two commits in flight is the number the builder is proved
+-- for; the day this was first measured had ELEVEN, and the day it was corrected had FIFTEEN,
+-- which no timeout can fix.
+-- THE POLICY NO LONGER DESCRIBES A MACHINE (gatehouse #81, adopted with #201). Ten of its twenty
+-- fields were claims about the builder -- builders 2, builderDiskMb 32768, the gate tools
+-- inventory, builderMemMb 8192, platform linux/arm64 (linux/amd64 since 2026-09-30), hostDiskMb 197316, hostMemMb 23981, lanes 2,
+-- preparedMb 4096, the pinned seed `main-ebebf53cd-u@sha256:e8191022…` and a huge-page pool of
+-- 8192 -- and every one of them was the operator's word. They leave the plan and become what
+-- EACH LANE attests in its own `ci.Deployment` (`gate plan runnable`), which is also the only way
+-- two lanes of different architectures can hold one plan: the arm64 lane and the x86_64 lane do
+-- not have one memory size, one disk or one image between them. The numbers above are kept
+-- because they are how the arm64 lane measured; they are no longer proved against from here.
+--
+-- `undecidedLimitMs` is 0, "no enforced limit declared", which is what the plan said before the
+-- field existed. The controller's five-hour undecided timeout is SHORTER than `queueBudgetMs`,
+-- so declaring it would make `deadlineFits_b` refuse this plan -- which is a real finding about
+-- the budget and not one this change should paper over by picking a number.
+let policy : ci.Policy = (ceiling, [#b"fmt", #b"clippy-node", #b"clippy-libs", #b"test-node", #b"test-libs", #b"ci-spec", #b"text-history", #b"text-sweep", #b"text-narrow", #b"text-north-star"] : Bytes, 21600000, 64, 3, 3, 10240, [#b"Rustfmt", #b"Clippy"] : Bytes, [#b"awk"] : Bytes, 0)
+
+let admissible : So (ci.admissible_b pipeline policy) = oh

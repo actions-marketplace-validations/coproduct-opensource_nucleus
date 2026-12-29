@@ -69,11 +69,20 @@
 //!    correct for a LIBRARY. This target is a BINARY whose handlers are private
 //!    (`async fn run_command`, never `pub`), so the filter hid all of them.
 //!
-//! **Bugs 1 and 2 are present in `nucleus-mediation-lint` today**, which is a
-//! CI gate. It skips closures and has no `ExprKind::Closure` handling at all, so
-//! it cannot see any `async fn` body: 153 of ~571 functions in `nucleus-node`
-//! and 21 of ~376 in `portcullis-effects` are invisible to it. Its green board
-//! is not evidence over that code. Fixing it is a separate change.
+//! **Bugs 1 and 2 WERE present in `nucleus-mediation-lint`, and are fixed.**
+//! When this comment was written that pass skipped closures entirely, so it
+//! could not see any `async fn` body — 153 of ~571 functions in `nucleus-node`
+//! and 21 of ~376 in `portcullis-effects` were invisible to a CI gate, and its
+//! green board was not evidence over that code. `aba8da1c1` ("mediation lint was
+//! blind to every async fn — 14 hidden unmediated paths", #2138) closed it:
+//! `strip_generics` at `nucleus-mediation-lint/src/lib.rs:181` normalises the
+//! path before matching, and `ExprKind::Closure` descent at `:340` walks into
+//! `tcx.hir_body`. Verified 2026-09-11.
+//!
+//! The paragraph is kept rather than deleted because the failure it describes is
+//! the reason this pass handles closures from its first line, and because a lint
+//! that says a live sibling gate is blind when it is not is the same defect in
+//! the other direction.
 //!
 //! # What is deliberately not flagged
 //!
@@ -91,7 +100,7 @@ extern crate rustc_span;
 
 use clippy_utils::diagnostics::span_lint_and_help;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
-use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
 use rustc_hir::intravisit::{FnKind, Visitor, walk_expr};
 use rustc_hir::{Expr, ExprKind, FnDecl};
 use rustc_lint::{LateContext, LateLintPass};
@@ -199,7 +208,112 @@ const INGEST_CONTAINS: &[&str] = &["Executor::run_args", "Sandbox::read_to_strin
 ///
 /// Matched on the tracker's method rather than on the proxy's local helper, so a
 /// new helper does not silently become an unrecognised boundary.
-const OBSERVE_MARKERS: &[&str] = &["ifc_api::FlowTracker::observe", "FlowTracker::observe"];
+/// Paths that count as discharging the observation obligation.
+///
+/// `FlowTracker` was the only spelling when this pass was written, and it is the
+/// wrong one for the crate the pass most needs to read: `nucleus-tool-proxy`
+/// observes through `FlowGraph::observe_with_content_hash` — a different type
+/// reached via `ingest::http_observe_*`. Every handler in that crate therefore
+/// read as unobserved, `read_file` and `run_command` included, both of which
+/// observe correctly. A needle set that does not name the API under test makes a
+/// miss indistinguishable from a real finding, which is the failure this pass
+/// exists to prevent, pointed at itself.
+///
+/// Measured 2026-09-11: adding the `FlowGraph` family took the finding count
+/// over `nucleus-tool-proxy` from 85 to 80.
+const OBSERVE_MARKERS: &[&str] = &[
+    "ifc_api::FlowTracker::observe",
+    "FlowTracker::observe",
+    "flow_graph::FlowGraph::observe",
+    "FlowGraph::observe",
+];
+
+/// The agent-facing entry points. A finding is ENFORCED only if the ingesting
+/// function is reachable from one of these.
+///
+/// Same move `cb4a_separation` makes with `PDP_ROOTS` / `CDP_ROOTS`, and for the
+/// same reason: the interesting property is not "does this crate do I/O" but
+/// "can the AGENT reach it". Scoping by crate could not express that, because
+/// `nucleus-tool-proxy` is both the agent's tool surface and the pod's own
+/// infrastructure — config loads, the node client, exit-report hashing, Article
+/// 12 shipping — and those share a crate with the handlers.
+///
+/// Measured 2026-09-11 before this split: 28 findings over the crate, of which
+/// exactly ONE was on an agent-reachable path that a reader would call a
+/// defect. The rest were boot and shutdown I/O that the IFC theorems do not
+/// quantify over. A number that counts both is not a number anyone can act on.
+///
+/// THE LIST IS THE ROUTE TABLE. Every HTTP entry is a handler named in
+/// `main.rs`'s `Router`, and every MCP entry is a `#[tool]` method — so "what
+/// the agent can reach" has a definition in the tree rather than in someone's
+/// memory. `health` is deliberately absent: it ingests nothing and returns no
+/// external bytes.
+///
+/// Getting this list WRONG is a silent failure in the safe direction for
+/// additions (a new handler not listed means its ingest reads as advisory —
+/// under-enforcement, visible in the advisory count) and in the dangerous
+/// direction for removals. Adding a handler to the router without adding it
+/// here is the failure mode to watch.
+const AGENT_ROOTS: &[&str] = &[
+    // HTTP — `main.rs`'s route table, in its order.
+    "::read_file",
+    "::write_file",
+    "::run_command",
+    "::web_fetch",
+    "::glob_search",
+    "::grep_search",
+    "::web_search",
+    "::memory_write",
+    "::memory_recall",
+    "::approve_operation",
+    "::escalate_permissions",
+    "::apply_declassification",
+    "::create_sub_pod",
+    "::list_sub_pods",
+    "::get_pod_status",
+    "::get_pod_logs",
+    "::cancel_sub_pod",
+    // MCP — the `#[tool]` methods on `NucleusMcpServer`.
+    "::read",
+    "::write",
+    "::run",
+    "::glob",
+    "::grep",
+];
+
+/// Does `path` name the root `root` (written as `::name`)?
+///
+/// A `::`-suffix match alone is WRONG here and the self-test caught it. The HTTP
+/// handlers are free functions at the CRATE ROOT of a binary, so `def_path_str`
+/// renders `run_command` with no module qualifier at all — and
+/// `"run_command".ends_with("::run_command")` is false. Every `main.rs` handler
+/// silently failed to seed the closure, so deleting `run_command`'s observe
+/// moved the enforced count not at all and the reds-on-revert probe failed.
+///
+/// The sibling `cb4a_separation` gets away with a bare suffix match because its
+/// roots happen to live in modules. Copying the shape without checking the
+/// shape of THIS crate's paths is what produced the bug.
+fn is_root(path: &str, root: &str) -> bool {
+    let bare = root.trim_start_matches(':');
+    path == bare || path.ends_with(root)
+}
+
+/// Crates whose unobserved-ingest finding is ENFORCED.
+///
+/// The same move `mediated` makes with `MEDIATED_CRATES`, and for the same
+/// reason. The pass runs once per workspace member in the dependency closure, so
+/// without a scope it reports the host runtime's own infrastructure I/O —
+/// `build_mtls_config`, `load_last_hash`, `require_node_identity`,
+/// `build_audit_log` — which is not agent-attributed ingest and was never what
+/// the IFC antecedent quantifies over. Measured 2026-09-11: 80 findings without
+/// a scope, of which the overwhelming majority are that.
+///
+/// `nucleus_tool_proxy` is the agent-facing ingest surface: the HTTP and MCP
+/// handlers that hand external bytes back to the model. It is the crate whose
+/// `/v1/run` gap this pass was written after.
+///
+/// Crate names are the **lib crate** spelling (hyphens become underscores).
+const OBSERVED_CRATES: &[&str] = &["nucleus_tool_proxy"];
 
 /// Strip generic argument lists from a `def_path_str` rendering.
 ///
@@ -400,6 +514,50 @@ impl<'tcx> LateLintPass<'tcx> for Observed {
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
         let facts = self.facts.borrow();
 
+        // Is the crate under compilation in the observed set? The pass runs once
+        // per workspace member in the dependency closure, so this is what keeps
+        // the ENFORCED finding on the agent-facing ingest surface rather than on
+        // the host runtime's own infra I/O. See [`OBSERVED_CRATES`]. The
+        // unresolved-call reports below are NOT scoped by it — they stay
+        // advisory for every crate, exactly as `mediated` leaves its closure
+        // reports advisory.
+        let crate_is_observed = {
+            let name = cx.tcx.crate_name(LOCAL_CRATE);
+            OBSERVED_CRATES.contains(&name.as_str())
+        };
+
+        // Forward closure of "the agent can reach this". Same fixpoint shape as
+        // `cb4a_separation`'s PDP/CDP reachability; the direction is the same
+        // and only the roots differ.
+        //
+        // Seeded from the route table (see [`AGENT_ROOTS`]). An empty seed means
+        // this crate has no agent surface, and then NOTHING is enforced — which
+        // is correct and is also why a wrong root list fails quietly.
+        let agent_reachable: FxHashSet<LocalDefId> = {
+            let mut set: FxHashSet<LocalDefId> = facts
+                .iter()
+                .filter(|(_, f)| AGENT_ROOTS.iter().any(|r| is_root(&f.path, r)))
+                .map(|(d, _)| *d)
+                .collect();
+            loop {
+                let frontier: Vec<LocalDefId> = set
+                    .iter()
+                    .filter_map(|d| facts.get(d))
+                    .flat_map(|f| f.callees.iter().copied())
+                    .collect();
+                let mut grew = false;
+                for callee in frontier {
+                    if set.insert(callee) {
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            set
+        };
+
         // Least fixpoint of "ingests external bytes without reaching an observe".
         //
         // Seed: functions ingesting directly that do not themselves observe.
@@ -471,7 +629,30 @@ impl<'tcx> LateLintPass<'tcx> for Observed {
             // Reporting at the ingesting function is also the better location for
             // this lint regardless — the observation belongs next to the ingest,
             // not at some exported ancestor.
-            if unobserved.contains(did) {
+            // ENFORCED only when the agent can reach it. An unobserved ingest
+            // on the boot or shutdown path is real, and it is reported below as
+            // ADVISORY — but it is not what the IFC antecedent quantifies over,
+            // and counting it is what kept this pass at 28 and unwireable at
+            // zero.
+            if crate_is_observed && unobserved.contains(did) && !agent_reachable.contains(did) {
+                let detail = match &f.direct_ingest {
+                    Some(hit) => format!("ingests external bytes: {hit}"),
+                    None => "ingests external bytes transitively through its callees".to_string(),
+                };
+                span_lint_and_help(
+                    cx,
+                    OBSERVED,
+                    f.span,
+                    format!(
+                        "`{}` {detail} without observing — advisory: not reachable from an \
+                         agent-facing handler",
+                        f.path
+                    ),
+                    None,
+                    "boot and shutdown I/O is outside what the IFC theorems quantify over, so \
+                     this does not gate. Observe it anyway if the bytes can reach the model.",
+                );
+            } else if crate_is_observed && unobserved.contains(did) {
                 let detail = match &f.direct_ingest {
                     Some(hit) => format!("ingests external bytes: {hit}"),
                     None => "ingests external bytes transitively through its callees".to_string(),

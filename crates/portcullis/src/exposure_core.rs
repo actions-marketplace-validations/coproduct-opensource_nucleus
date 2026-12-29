@@ -210,46 +210,118 @@ pub fn ifc_egress_verdict<F: EgressAggregates + ?Sized>(
     kind: NodeKind,
     graded: bool,
 ) -> EgressVerdict {
+    ifc_egress_disposition(flow, op, kind, graded).render(op)
+}
+
+/// Allocation-free decision; diagnostics are rendered only after selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EgressDisposition {
+    Pass,
+    Poisoned,
+    Tainted,
+    TaintedApproval,
+    Confidentiality,
+}
+
+impl EgressDisposition {
+    pub(crate) fn render(self, op: Operation) -> EgressVerdict {
+        match self {
+            Self::Pass => EgressVerdict::Pass,
+            Self::Poisoned => EgressVerdict::Deny(
+                "session poisoned: an information-flow observation was dropped; \
+                 failing closed to prevent untracked taint"
+                    .to_string(),
+            ),
+            Self::Confidentiality => EgressVerdict::Deny(format!(
+                "session confidentiality ceiling exceeds what {op:?} may emit; \
+                 outbound operation blocked to prevent secret exfiltration"
+            )),
+            Self::Tainted | Self::TaintedApproval => {
+                let detail = format!(
+                    "session carries adversarial integrity (untrusted/web content was \
+                     observed); outbound operation {op:?} blocked to prevent exfiltration \
+                     of, or action on, injected content"
+                );
+                if self == Self::Tainted {
+                    EgressVerdict::Deny(detail)
+                } else {
+                    EgressVerdict::RequireApproval(format!(
+                        "{detail}; sink is pod-local and reversible, so this is \
+                         deferred for human approval rather than refused"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn ifc_egress_disposition<F: EgressAggregates + ?Sized>(
+    flow: &F,
+    op: Operation,
+    kind: NodeKind,
+    graded: bool,
+) -> EgressDisposition {
     let is_outbound_action = kind == NodeKind::OutboundAction;
     let carries_data_out =
         is_outbound_action || crate::capability::default_sink_class(op).is_exfil_vector();
     if !carries_data_out {
-        return EgressVerdict::Pass;
+        return EgressDisposition::Pass;
     }
-
     if is_outbound_action && flow.effective_is_tainted(op) {
-        let detail = format!(
-            "session carries adversarial integrity (untrusted/web content was \
-             observed); outbound operation {op:?} blocked to prevent exfiltration \
-             of, or action on, injected content"
-        );
         if !graded {
-            return EgressVerdict::Deny(detail);
+            return EgressDisposition::Tainted;
         }
         match graded_taint_response(op) {
-            TaintResponse::Deny => return EgressVerdict::Deny(detail),
-            TaintResponse::RequireApproval => {
-                return EgressVerdict::RequireApproval(format!(
-                    "{detail}; sink is pod-local and reversible, so this is \
-                     deferred for human approval rather than refused"
-                ))
-            }
-            // Fall through to the confidentiality check — an Allow here means
-            // "integrity does not block this", never "nothing else might".
+            TaintResponse::Deny => return EgressDisposition::Tainted,
+            TaintResponse::RequireApproval => return EgressDisposition::TaintedApproval,
             TaintResponse::Allow => {}
         }
     }
-
-    if flow
-        .effective_exfiltration_check(op, sink_max_conf_for(op))
-        .is_denied()
-    {
-        return EgressVerdict::Deny(format!(
-            "session confidentiality ceiling exceeds what {op:?} may emit; \
-             outbound operation blocked to prevent secret exfiltration"
-        ));
+    if confidentiality_refuses(flow, op) {
+        return EgressDisposition::Confidentiality;
     }
-    EgressVerdict::Pass
+    EgressDisposition::Pass
+}
+
+/// The confidentiality half of the egress gate: the session holds more than
+/// `op`'s sink may emit. One expression, read by both dispositions below.
+fn confidentiality_refuses<F: EgressAggregates + ?Sized>(flow: &F, op: Operation) -> bool {
+    flow.effective_exfiltration_check(op, sink_max_conf_for(op))
+        .is_denied()
+}
+
+/// The egress gate for an effect an operator approves as one exact request
+/// (#3255), such as a push the host performs only after an approval bound to
+/// its digest.
+///
+/// The DETECTION is [`ifc_egress_disposition`]'s, ungraded. Only the response
+/// to an integrity taint differs: it becomes [`EgressDisposition::TaintedApproval`]
+/// — a hold for that one approval — instead of a refusal with no exit. This is
+/// recoverable information-flow control in the sense of APPA ("Recoverable
+/// Information-Flow Control for Real-World LLM Agents", arXiv 2607.24625): the
+/// flow rule is unchanged, and the human approval of the exact action is the
+/// declassification.
+///
+/// Confidentiality is never held: a session whose ceiling exceeds the sink is
+/// refused here as it is there, with or without an integrity taint, and so is
+/// a poisoned session (the caller checks poison first).
+pub(crate) fn action_bound_egress_disposition<F: EgressAggregates + ?Sized>(
+    flow: &F,
+    op: Operation,
+    kind: NodeKind,
+) -> EgressDisposition {
+    match ifc_egress_disposition(flow, op, kind, false) {
+        EgressDisposition::Tainted if confidentiality_refuses(flow, op) => {
+            EgressDisposition::Confidentiality
+        }
+        EgressDisposition::Tainted => EgressDisposition::TaintedApproval,
+        // Exhaustive (E-2): a new disposition is a build error here until
+        // someone decides whether an approval may hold it.
+        d @ (EgressDisposition::Pass
+        | EgressDisposition::Poisoned
+        | EgressDisposition::TaintedApproval
+        | EgressDisposition::Confidentiality) => d,
+    }
 }
 
 /// Clock-free IFC egress denial check for the live kernel gate (most-paranoid

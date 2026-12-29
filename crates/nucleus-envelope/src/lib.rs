@@ -32,18 +32,23 @@
 //!    edge's content hash. Splicing/reordering breaks the chain.
 //! 3. **Signed tree heads** (from `nucleus-lineage::SignedTreeHead`) — the
 //!    witness's Ed25519 signature over `(tree_size, timestamp_ms, root_hash)`
-//!    attests "at this moment, the log had N entries." STHs are wire-included
-//!    but their full-log Merkle binding is not enforced in v1 (see crate
-//!    docs §"Scope limits").
+//!    attests "at this moment, the log had N entries." The Merkle anchor's
+//!    STH binds the session edges by inclusion proof; `checkpoints` are
+//!    verified against the same witness key, against the anchor, and — when
+//!    the bundle carries the whole log — against roots recomputed from its
+//!    edges ([`CheckpointVerification`]).
+//! 4. **Payload binding** — the producer's signature over the canonical
+//!    payload hash, the chain head, the Merkle root and the envelope
+//!    metadata ([`binding`]).
 //!
-//! # Scope limits (v1)
+//! # Scope limits
 //!
-//! Per-STH **inclusion proofs** binding session edges to the signed root
-//! are NOT in v1. The envelope ships the STH as a contemporaneous time
-//! attestation; cryptographic linkage between session edges and the STH
-//! root requires audit-path generation from the Merkle tree (a v2 follow-up
-//! tracked against `MemoryBackedTree::prove_inclusion`). Today's edge-level
-//! and chain-level integrity remain fully enforced.
+//! Checkpoints of a log larger than the session cannot be recomputed from
+//! the bundle, which does not carry the other sessions' edges or a
+//! consistency proof: they are checked for signature, equivocation and
+//! agreement with the anchor only. A bundle without a payload binding has
+//! no producer signature over its payload or its metadata; require one with
+//! [`TrustAnchor::require_payload_binding`].
 //!
 //! # Example
 //!
@@ -64,34 +69,35 @@
 
 pub mod binding;
 pub mod bundle;
-#[cfg(feature = "c2pa")]
-pub mod c2pa_export;
 pub mod extract;
 pub mod interop;
 pub mod verify;
 
-#[cfg(feature = "c2pa")]
-pub use c2pa_export::{C2paExportError, NUCLEUS_C2PA_ASSERTION_LABEL};
+pub use interop::export::{Attestation, ExportFormat, UnknownExportFormat};
 pub use interop::in_toto::{
-    DsseEnvelope, DsseSignature, InTotoError, ResourceDescriptor, Statement,
-    DSSE_INTOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_TYPE, NUCLEUS_PREDICATE_TYPE, NUCLEUS_SUBJECT_NAME,
+    AgentProvenance, AiGeneration, ContentOrigin, DSSE_INTOTO_PAYLOAD_TYPE, DsseEnvelope,
+    DsseSignature, IN_TOTO_STATEMENT_TYPE, InTotoError, NUCLEUS_PREDICATE_TYPE,
+    NUCLEUS_SUBJECT_NAME, ResourceDescriptor, Statement,
 };
 pub use interop::sigstore::{
-    PublicKeyIdentifier, SigstoreBundle, TimestampVerificationData, VerificationMaterial,
-    SIGSTORE_BUNDLE_V03_MEDIA_TYPE,
+    PublicKeyIdentifier, SIGSTORE_BUNDLE_V03_MEDIA_TYPE, SigstoreBundle, TimestampVerificationData,
+    VerificationMaterial,
 };
 pub use interop::slsa::{
-    BuildDefinition, Builder as SlsaBuilder, Metadata as SlsaMetadata, Provenance, RunDetails,
-    NUCLEUS_BUILD_TYPE, SLSA_PROVENANCE_V1_PREDICATE_TYPE,
+    BuildDefinition, Builder as SlsaBuilder, Metadata as SlsaMetadata, NUCLEUS_BUILD_TYPE,
+    Provenance, RunDetails, SLSA_PROVENANCE_V1_PREDICATE_TYPE,
 };
 
 pub use binding::{
-    payload_hash, signed_bytes as binding_signed_bytes, BindingError, PayloadBinding,
-    NUCLEUS_BUNDLE_PAYLOAD_TYPE,
+    BindingError, NUCLEUS_BUNDLE_PAYLOAD_TYPE, PayloadBinding, payload_hash,
+    signed_bytes as binding_signed_bytes,
 };
 pub use bundle::{
-    canonical_bundle_hash, Bundle, BundleBuilder, BundleError, EdgeInclusionProof, Envelope,
-    EnvelopeAttestation, EnvelopeMeta, MerkleAnchor,
+    Bundle, BundleBuilder, BundleError, ENVELOPE_SCHEMA_VERSION, EdgeInclusionProof, Envelope,
+    EnvelopeAttestation, EnvelopeMeta, MIN_SUPPORTED_ENVELOPE_SCHEMA_VERSION, MerkleAnchor,
+    canonical_bundle_hash,
 };
-pub use extract::{extract_session_subgraph, SessionSubgraph};
-pub use verify::{verify_bundle, TrustAnchor, VerificationReport, VerifyBundleError};
+pub use extract::{SessionSubgraph, extract_session_subgraph};
+pub use verify::{
+    CheckpointVerification, TrustAnchor, VerificationReport, VerifyBundleError, verify_bundle,
+};

@@ -2,13 +2,13 @@
 //! because they exercise [`crate::sign::sign_card`]; verification itself
 //! is always available.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 
 use crate::card::{
-    AgentCapabilities, AgentCard, AgentInterface, NucleusClaims, A2A_PROTOCOL_VERSION,
+    A2A_PROTOCOL_VERSION, AgentCapabilities, AgentCard, AgentInterface, NucleusClaims,
 };
 use crate::jcs::canonicalize;
 use crate::jwk::JsonWebKey;
@@ -84,7 +84,7 @@ fn sign_then_verify_happy_path() {
     let (der, pub_jwk) = p256_keypair();
     let signed = sign_card(sample_card(), &der, "card-key-1").unwrap();
     let verified = verify_card(&signed, &pub_jwk).expect("freshly-signed card must verify");
-    assert_eq!(verified.claims.did, "did:web:coder.prod.example.com");
+    assert_eq!(verified.claims().did, "did:web:coder.prod.example.com");
     assert_eq!(verified.advertised_jwks().keys.len(), 1);
 }
 
@@ -243,7 +243,7 @@ fn sign_and_verify_with_runtime_guarantees_roundtrip() {
     let signed = sign_card(card, &der, "card-key-1").unwrap();
     let verified = verify_card(&signed, &pub_jwk).expect("card with profile must verify");
     let prof = verified
-        .claims
+        .claims()
         .runtime_guarantees
         .as_ref()
         .expect("profile present");

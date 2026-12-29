@@ -5,17 +5,17 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::{
-    extract::{Path, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        IntoResponse,
-    },
     Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        IntoResponse,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
 use chrono::Utc;
 use futures_util::Stream;
-use nucleus_control_plane::{execute_job, JobId, JobOutcome, JobSpec, JobState};
+use nucleus_control_plane::{JobId, JobOutcome, JobSpec, JobState, execute_job};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -52,10 +52,15 @@ pub async fn healthz() -> &'static str {
 /// status URL rather than assuming immediate completion.
 pub async fn submit_job(
     State(state): State<AppState>,
-    _: crate::auth::RequireSpiffeAuth,
+    crate::auth::RequireSpiffeAuth(principal): crate::auth::RequireSpiffeAuth,
     headers: HeaderMap,
     Json(spec): Json<JobSpec>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // #2433: the owner of record for this job's whole lifecycle — the
+    // already-verified SPIFFE subject `RequireSpiffeAuth` extracted above.
+    // Carried forward unchanged through every subsequent state transition
+    // in `spawn_job`/`run_job_blocking`; never re-derived.
+    let owner = principal.sub().to_string();
     // Look up the driver up front so we fail fast on unknown drivers
     // rather than after queueing the job.
     if state.runners.get(&spec.agent_driver.name).is_none() {
@@ -96,6 +101,11 @@ pub async fn submit_job(
             let spec_bytes = serde_json::to_vec(&spec)
                 .map_err(|e| ApiError::Internal(format!("idempotency hash: {e}")))?;
             let mut h = Sha256::new();
+            // Scoped to the caller: idempotency keys were global, so a
+            // principal guessing another's key + body was handed that
+            // principal's job id back (#2441).
+            h.update(principal.sub().as_bytes());
+            h.update(b"\0");
             h.update(k.as_bytes());
             h.update(b"\0");
             h.update(&spec_bytes);
@@ -105,7 +115,10 @@ pub async fn submit_job(
     };
 
     let now = Utc::now();
-    let queued = JobState::Queued { submitted_at: now };
+    let queued = JobState::Queued {
+        submitted_at: now,
+        owner: owner.clone(),
+    };
 
     let (job_id, freshly_inserted) = match idem_key {
         Some(key) => state
@@ -168,7 +181,7 @@ pub async fn submit_job(
         },
     );
 
-    spawn_job(state.clone(), job_id.clone(), spec, permit);
+    spawn_job(state.clone(), job_id.clone(), spec, permit, owner);
 
     let response = JobSubmissionResponse {
         job_id: job_id.clone(),
@@ -189,6 +202,7 @@ fn spawn_job(
     job_id: JobId,
     spec: JobSpec,
     permit: tokio::sync::OwnedSemaphorePermit,
+    owner: String,
 ) {
     tokio::spawn(async move {
         // **MED-6**: hold the job-slot permit for the lifetime of
@@ -204,7 +218,8 @@ fn spawn_job(
             let state = state.clone();
             let job_id = job_id.clone();
             let spec = spec.clone();
-            move || run_job_blocking(&state, &job_id, &spec)
+            let owner = owner.clone();
+            move || run_job_blocking(&state, &job_id, &spec, &owner)
         })
         .await;
 
@@ -213,16 +228,19 @@ fn spawn_job(
                 started_at: outcome.started_at,
                 completed_at: Utc::now(),
                 outcome: Box::new(outcome.outcome),
+                owner: owner.clone(),
             },
             Ok(Err(e)) => JobState::Failed {
                 started_at: None,
                 failed_at: Utc::now(),
                 reason: e.to_string(),
+                owner: owner.clone(),
             },
             Err(join_err) => JobState::Failed {
                 started_at: None,
                 failed_at: Utc::now(),
                 reason: format!("runner task panicked or was cancelled: {join_err}"),
+                owner: owner.clone(),
             },
         };
 
@@ -241,6 +259,7 @@ fn spawn_job(
                     started_at: None,
                     failed_at: Utc::now(),
                     reason: format!("registry update failed: {e}"),
+                    owner,
                 };
                 // Best-effort retry — same registry, but now writing a
                 // Failed state. If that also fails, the SSE Closing
@@ -277,6 +296,7 @@ fn run_job_blocking(
     state: &AppState,
     job_id: &JobId,
     spec: &JobSpec,
+    owner: &str,
 ) -> Result<RunOutcome, String> {
     let started_at = Utc::now();
     let session_root = state.new_session_pod();
@@ -285,6 +305,7 @@ fn run_job_blocking(
     let running = JobState::Running {
         started_at,
         session_root: session_root.to_string(),
+        owner: owner.to_string(),
     };
     state
         .jobs
@@ -333,14 +354,35 @@ fn run_job_blocking(
     })
 }
 
+/// Ownership check for every job-scoped route (#2441): the verified caller
+/// must be the job's owner of record. A job that is not the caller's is
+/// reported as NOT FOUND, not forbidden — a 403 would confirm the id exists
+/// and let a caller enumerate other tenants' jobs by id.
+fn require_owner(
+    principal: &crate::auth::AuthenticatedPrincipal,
+    job: &JobState,
+) -> Result<(), ApiError> {
+    if principal.owns(job.owner()) {
+        Ok(())
+    } else {
+        tracing::warn!(
+            caller = %principal.sub(),
+            owner = %job.owner(),
+            "job-scoped request from a non-owner refused as not-found"
+        );
+        Err(ApiError::NotFound)
+    }
+}
+
 /// `GET /v1/jobs/{id}` — current state snapshot.
 pub async fn get_job(
     State(state): State<AppState>,
-    _: crate::auth::RequireSpiffeAuth,
+    crate::auth::RequireSpiffeAuth(principal): crate::auth::RequireSpiffeAuth,
     Path(job_id): Path<String>,
 ) -> Result<Json<JobState>, ApiError> {
     let id = JobId::from_raw(job_id);
     let state = state.jobs.get(&id).map_err(|_| ApiError::NotFound)?;
+    require_owner(&principal, &state)?;
     Ok(Json(state))
 }
 
@@ -365,11 +407,12 @@ pub async fn get_job(
 /// but doesn't unwind the cancel decision).
 pub async fn cancel_job(
     State(state): State<AppState>,
-    _: crate::auth::RequireSpiffeAuth,
+    crate::auth::RequireSpiffeAuth(principal): crate::auth::RequireSpiffeAuth,
     Path(job_id): Path<String>,
 ) -> Result<Json<JobState>, ApiError> {
     let id = JobId::from_raw(job_id);
     let current = state.jobs.get(&id).map_err(|_| ApiError::NotFound)?;
+    require_owner(&principal, &current)?;
     let next = match &current {
         JobState::Queued { .. } | JobState::Running { .. } => {
             let new_state = JobState::Failed {
@@ -379,11 +422,29 @@ pub async fn cancel_job(
                 },
                 failed_at: chrono::Utc::now(),
                 reason: "cancelled by client request".to_string(),
+                owner: current.owner().to_string(),
             };
-            state
+            // Compare-and-update under the registry lock: the cancel lands
+            // only if the job is STILL cancellable and still this owner's.
+            // A job that completed between our read and this write keeps
+            // its completion — the blind `update` used to overwrite it.
+            let owner = current.owner().to_string();
+            let landed = state
                 .jobs
-                .update(&id, new_state.clone())
+                .update_if(
+                    &id,
+                    &|cur: &JobState| {
+                        cur.owner() == owner
+                            && matches!(cur, JobState::Queued { .. } | JobState::Running { .. })
+                    },
+                    new_state.clone(),
+                )
                 .map_err(|_| ApiError::NotFound)?;
+            if !landed {
+                let now_state = state.jobs.get(&id).map_err(|_| ApiError::NotFound)?;
+                require_owner(&principal, &now_state)?;
+                return Ok(Json(now_state));
+            }
             state.events.publish(
                 &id,
                 crate::events::JobEvent::StateChanged {
@@ -419,12 +480,18 @@ pub async fn cancel_job(
 /// resumption is a v2 surface that needs a persistent event log.
 pub async fn stream_job_events(
     State(state): State<AppState>,
-    _: crate::auth::RequireSpiffeAuth,
+    crate::auth::RequireSpiffeAuth(principal): crate::auth::RequireSpiffeAuth,
     Path(job_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let id = JobId::from_raw(job_id);
     let current = state.jobs.get(&id).map_err(|_| ApiError::NotFound)?;
-    let stream = build_event_stream(state, id, current);
+    require_owner(&principal, &current)?;
+    // Attach before taking the catch-up snapshot. Completion can publish and
+    // retire the channel at any time, including before the first body poll.
+    let receiver = state.events.subscribe(&id);
+    let current = state.jobs.get(&id).map_err(|_| ApiError::NotFound)?;
+    require_owner(&principal, &current)?;
+    let stream = build_event_stream(state, id, current, receiver);
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -436,6 +503,7 @@ fn build_event_stream(
     state: AppState,
     job_id: JobId,
     current: JobState,
+    receiver: Option<tokio::sync::broadcast::Receiver<JobEvent>>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         // 1) Emit the current state as the first event (catch-up).
@@ -448,10 +516,8 @@ fn build_event_stream(
             return;
         }
 
-        // 2) Subscribe to live events. If the broker has no channel
-        //    (job completed between the registry read and subscribe),
-        //    bail with a closing event.
-        let mut rx = match state.events.subscribe(&job_id) {
+        // An active job without a broker channel can still be polled.
+        let mut rx = match receiver {
             Some(rx) => rx,
             None => {
                 yield Ok(event_for(&JobEvent::Closing { reason: "no_active_stream" }));
@@ -504,15 +570,130 @@ fn event_for(evt: &JobEvent) -> Event {
 /// 409 with the current state otherwise, 404 if unknown.
 pub async fn get_bundle(
     State(state): State<AppState>,
-    _: crate::auth::RequireSpiffeAuth,
+    crate::auth::RequireSpiffeAuth(principal): crate::auth::RequireSpiffeAuth,
     Path(job_id): Path<String>,
 ) -> Result<Json<nucleus_envelope::Bundle>, ApiError> {
     let id = JobId::from_raw(job_id);
     let job_state = state.jobs.get(&id).map_err(|_| ApiError::NotFound)?;
+    require_owner(&principal, &job_state)?;
     match job_state {
         JobState::Completed { outcome, .. } => Ok(Json(outcome.bundle)),
         JobState::Queued { .. } => Err(ApiError::Conflict { state: "queued" }),
         JobState::Running { .. } => Err(ApiError::Conflict { state: "running" }),
         JobState::Failed { .. } => Err(ApiError::Conflict { state: "failed" }),
     }
+}
+
+/// Query string of `GET /v1/jobs/{id}/attestation`. `format` is required:
+/// there is no default format to fall back to.
+#[derive(Debug, Deserialize)]
+pub struct AttestationQuery {
+    pub format: nucleus_envelope::ExportFormat,
+}
+
+/// `GET /v1/jobs/{id}/attestation?format=in-toto|slsa|sigstore|sigstore-slsa`
+/// — the job's bundle as a standard attestation, signed by this server's
+/// lineage key (the key whose JWKS verifies the bundle). That signer is the
+/// build platform, which is what SLSA's L2 "signed by the build platform"
+/// requires; an attestation from `nucleus envelope-export` is signed by
+/// whoever runs it.
+///
+/// Same ownership rule and same 409-until-completed as the bundle route. The
+/// ownership check runs before the query is read, so a non-owner gets 404
+/// for every format string, valid or not.
+pub async fn get_attestation(
+    State(state): State<AppState>,
+    crate::auth::RequireSpiffeAuth(principal): crate::auth::RequireSpiffeAuth,
+    Path(job_id): Path<String>,
+    query: Result<axum::extract::Query<AttestationQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<nucleus_envelope::Attestation>, ApiError> {
+    let id = JobId::from_raw(job_id);
+    let job_state = state.jobs.get(&id).map_err(|_| ApiError::NotFound)?;
+    require_owner(&principal, &job_state)?;
+    let axum::extract::Query(AttestationQuery { format }) =
+        query.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let bundle = match job_state {
+        JobState::Completed { outcome, .. } => outcome.bundle,
+        JobState::Queued { .. } => return Err(ApiError::Conflict { state: "queued" }),
+        JobState::Running { .. } => return Err(ApiError::Conflict { state: "running" }),
+        JobState::Failed { .. } => return Err(ApiError::Conflict { state: "failed" }),
+    };
+    let signer: &dyn nucleus_lineage::EdgeSigner = state.issuer.as_ref();
+    bundle
+        .export_attestation(format, signer)
+        .map(Json)
+        .map_err(|e| ApiError::Internal(format!("exporting {}: {e}", format.name())))
+}
+
+/// #3317. A caller's index is its only permitted owner index. Compare the
+/// real route guard against this table without using owns() or job.owner().
+#[test]
+fn every_job_state_hides_non_owners() {
+    use crate::auth::{UNAUTHENTICATED_SUB, job_principals};
+    let subjects = [
+        "spiffe://prod.example.com/ns/agents/sa/coder",
+        "spiffe://prod.example.com/ns/agents/sa/coder2",
+        "spiffe://prod.example.com/ns/agents/sa/reviewer",
+    ];
+    let callers = job_principals(&subjects);
+    let owners = [
+        subjects[0],
+        subjects[1],
+        subjects[2],
+        UNAUTHENTICATED_SUB,
+        "spiffe://other.example.com/ns/agents/sa/coder",
+        "spiffe://prod.example.com/ns/agents/sa/Coder",
+        "",
+    ];
+    let time = chrono::DateTime::UNIX_EPOCH;
+    let outcome = JobOutcome {
+        bundle: serde_json::from_reader(
+            std::fs::File::open("../../sdks/verifier-js/demo-fixtures/bundle.basic.json").unwrap(),
+        )
+        .unwrap(),
+        delivered: true,
+    };
+    let mut allowed = 0;
+    let mut hidden = 0;
+    for (i, owner) in owners.iter().enumerate() {
+        let owner = owner.to_string();
+        let states = [
+            JobState::Queued {
+                submitted_at: time,
+                owner: owner.clone(),
+            },
+            JobState::Running {
+                started_at: time,
+                session_root: subjects[0].into(),
+                owner: owner.clone(),
+            },
+            JobState::Completed {
+                started_at: time,
+                completed_at: time,
+                outcome: Box::new(outcome.clone()),
+                owner: owner.clone(),
+            },
+            JobState::Failed {
+                started_at: None,
+                failed_at: time,
+                reason: "fixture".into(),
+                owner,
+            },
+        ];
+        for job in states {
+            for (j, caller) in callers.iter().enumerate() {
+                let verdict = require_owner(caller, &job);
+                if i == j {
+                    verdict.expect("recorded owner");
+                    allowed += 1;
+                } else {
+                    let error = verdict.expect_err("foreign job");
+                    assert!(matches!(error, ApiError::NotFound));
+                    assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
+                    hidden += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((allowed, hidden), (16, 96));
 }

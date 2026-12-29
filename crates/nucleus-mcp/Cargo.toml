@@ -21,12 +21,13 @@ clap = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
-rustls = { workspace = true }
+nucleus-yaml = { path = "../nucleus-yaml" }
+nucleus-tls-provider = { path = "../nucleus-tls-provider" }
 ureq = { workspace = true }
 uuid = { workspace = true }
 
 nucleus-client = { path = "../nucleus-client" }
+shell-words = { workspace = true }
 nucleus-spec = { path = "../nucleus-spec" }
 portcullis = { path = "../portcullis", features = ["serde"] }
 portcullis-core = { path = "../portcullis-core" }

@@ -3,18 +3,18 @@
 use std::time::Duration;
 
 use axum::{
-    http::{header, Method, StatusCode},
-    routing::{get, post},
     Router,
+    http::{Method, StatusCode, header},
+    routing::{get, post},
 };
 use std::sync::Arc;
 
+use crate::db::Db;
 use metrics_exporter_prometheus::PrometheusHandle;
-use sqlx::SqlitePool;
 
 use crate::merkle::SharedMerkleLog;
 use tower::limit::ConcurrencyLimitLayer;
-use tower_governor::{governor::GovernorConfigBuilder, GovernorLayer};
+use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 use tower_http::{
     catch_panic::CatchPanicLayer,
     cors::{Any, CorsLayer},
@@ -52,11 +52,11 @@ const RATE_LIMIT_BURST_SIZE: u32 = 60;
 /// `/.well-known/jwks.json` publishes the matching public key.
 #[derive(Clone, Default)]
 pub struct AppState {
-    /// Optional persistence pool. When `None`, the service runs in
+    /// Optional persistence handle. When `None`, the service runs in
     /// the original stateless mode and bundle hash-lookup returns 404
     /// for every request ("persistence disabled"). When `Some`, the
-    /// pool is shared (cheap Arc-backed clone) across all handlers.
-    pub db: Option<SqlitePool>,
+    /// handle is shared (cheap Arc-backed clone) across all handlers.
+    pub db: Option<Db>,
     /// Optional Ed25519 signer for the verification log's STH.
     /// `None` means iter-1 behavior (unsigned `root_hash_hex` chain
     /// head); `Some` flips `signed: true` and adds a base64 signature
@@ -96,6 +96,17 @@ pub struct AppState {
     /// /v1/credit` has behavior). `redb::Database` is `Send + Sync` but not
     /// `Clone`, so it is shared behind `Arc`.
     pub credit_store: Option<Arc<nucleus_creditworthiness::store::CreditLedgerStore>>,
+    /// The canonical ledger root registered bonds are pinned to
+    /// (`--credit-ledger-root` / `NUCLEUS_CREDIT_LEDGER_ROOT`, 64-char hex).
+    ///
+    /// `None` makes `POST /v1/bond/{agent_id}` return 503, and with it every
+    /// endpoint that prices against a registered ceiling. That is deliberate:
+    /// a lock's non-portability is the check that collateral posted against a
+    /// fork is not collateral here, and an unconfigured root cannot perform it.
+    /// Defaulting to a zero root would make the check pass for everyone — a
+    /// default that grants (ADR 0007 **B-2**), on the value that decides how
+    /// much money is at stake.
+    pub credit_ledger_root: Option<nucleus_witness_olog::LedgerRoot>,
 }
 
 /// Max request body size in bytes. Provenance bundles are bounded by
@@ -174,10 +185,14 @@ pub fn build_app(state: AppState) -> Router {
         .route("/healthz", get(routes::healthz))
         .route("/v1/verify", post(routes::verify))
         .route("/v1/clearing/verify", post(routes::clearing_verify))
+        // The payout dual: a payee recomputes its own share rather than
+        // trusting the operator's ledger.
+        .route("/v1/payout/verify", post(routes::payout_verify))
         .route("/v1/credit", post(routes::credit))
         // Stateful credit ledger (503 unless --credit-db is set). `accrue`
         // appends an agent's recompute-verified events to its durable,
         // hash-chained ledger; the GET returns its persisted standing.
+        .route("/v1/bond/{agent_id}", post(routes::bond_register))
         .route("/v1/credit/{agent_id}/accrue", post(routes::credit_accrue))
         .route("/v1/credit/{agent_id}", get(routes::credit_standing))
         .route(
@@ -282,10 +297,10 @@ mod panic_net_tests {
     //! serving afterwards. This exercises the real `fail_closed_panic_response`
     //! handler behind the same OUTERMOST `CatchPanicLayer` wiring as `build_app`.
     use super::fail_closed_panic_response;
+    use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::routing::get;
-    use axum::Router;
     use tower::ServiceExt;
     use tower_http::catch_panic::CatchPanicLayer;
 

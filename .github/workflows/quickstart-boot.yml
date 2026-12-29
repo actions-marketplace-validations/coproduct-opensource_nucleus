@@ -16,49 +16,43 @@
 # Every one of those was found by a human running the quickstart by hand on
 # 2026-07-29. This workflow is what would have caught them.
 #
-# WHAT IS AND IS NOT COVERED — READ BEFORE TRUSTING A GREEN TICK
+# QUICKSTART COVERAGE
 #
-# The boot job runs on **x86_64**, because GitHub's hosted arm64 runners do not
-# support nested virtualisation and so have no /dev/kvm; there is no arm64
-# runner tier that does. So this gates the *nucleus* half of the quickstart —
-# guest-init, identity, the task token, and enforcement — on every change, and
-# it does NOT gate the Apple-Silicon-specific half: Lima, the vz driver, nested
-# virtualisation, and the aarch64 rootfs.
-#
-# Those are verified by a human running `nucleus verify --tier2` on an Apple
-# Silicon Mac before a release. This file says so rather than letting a green
-# tick imply coverage that does not exist.
+# The required x86_64 job exercises Firecracker on every relevant change.
+# Weekly GitHub-hosted ARM64 tests cover the native Linux host and pod spec
+# code. Full ARM64 Firecracker boot, including the guest rootfs and vsock,
+# still requires a KVM-capable ARM64 host. Lima and the vz driver also need
+# an Apple Silicon Mac. Run nucleus verify --tier2 there before a release.
 
 name: quickstart-boot
 
 on:
+  # UNFILTERED, on purpose. `a real nucleus pod boots and is enforced (x86_64)` is a required
+  # context, and a required context needs exactly one producer on every event. A `paths:` filter
+  # here needed a `-noop` twin for the PRs outside it, and GitHub fires `paths:` when SOME changed
+  # file matches and the twin's `paths-ignore:` when SOME file does not -- so a PR touching one of
+  # each (#3329: nucleus-node plus Cargo.lock) reported the context TWICE, a 17-minute boot beside
+  # a 2-second no-op success. Now every job asks `ci-scope` first, with the one list in
+  # ci/scope/quickstart-boot.paths, on pull_request and merge_group alike; out of scope, the job
+  # stops after that step. `cargo xtask ci-spec check` (CI-I5-SCOPE-*) holds the shape.
   pull_request:
-    paths:
-      - "crates/nucleus-cli/**"
-      - "crates/nucleus-node/**"
-      - "crates/nucleus-spec/**"
-      - "crates/nucleus-guest-init/**"
-      - "crates/nucleus-tool-proxy/**"
-      # The empirical FM-5 checker whose PASS/FAIL sentinel this gate reads —
-      # a PR weakening only the probe or its spec must re-trigger the boot gate.
-      - "crates/nucleus-workload-probe/**"
-      # The C6 phase-2 egress backstop probe and its host-side falsifier — a PR
-      # weakening only the probe must re-trigger the boot gate and the falsifier.
-      - "crates/nucleus-egress-probe/**"
-      - "scripts/check-egress-probe.sh"
-      - "examples/openclaw-demo/probe-pod.yaml"
-      - "scripts/firecracker/**"
-      - "scripts/lima/**"
-      - ".github/workflows/quickstart-boot.yml"
+  merge_group:
   push:
     branches: [main]
   schedule:
     # The pins point at other people's servers. A weekly run catches an artifact
     # moving or disappearing before a user does.
     - cron: "17 6 * * 1"
-  # So the aarch64 job can be exercised on demand instead of only on the weekly
-  # cron — a gate nobody can trigger is a gate nobody validates.
+  # Allow manual verification of the scheduled checks.
   workflow_dispatch:
+
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: quickstart-boot-real-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -67,22 +61,38 @@ jobs:
   egress-probe-falsifier:
     # The C6 phase-2 host-side falsifier. It needs no KVM and no booted microVM —
     # only netns + iptables + sudo, which an ubuntu runner has — so it runs on
-    # every triggering PR even though the boot job below is x86_64-KVM-gated and
-    # not required. It reconstructs the exact net::apply_default_deny fence in a
-    # namespace and asserts the probe PASSes with the fence present, FAILs when
+    # every in-scope PR without waiting on the KVM boot job below. It
+    # reconstructs the exact net::apply_default_deny fence in a namespace and
+    # asserts the probe PASSes with the fence present, FAILs when
     # it is removed (reds-on-regression), and FAILs when loopback is also blocked
     # (the anti-vacuity guard). This is the always-on guard against the probe
-    # silently rotting while the boot gate is unenforced.
+    # silently rotting between boots.
     name: egress probe tracks the default-deny fence (netns falsifier)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+      - name: Is this change in scope?
+        id: relevance
+        env:
+          # Never interpolate ${{ }} into a run script (zizmor hardening).
+          SCOPE_PATHS: ci/scope/quickstart-boot.paths
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        # Skips the rest of the job only when a non-empty diff touches nothing in the list; a
+        # missing range or a failed diff RUNS it. A broken list fails the job (exit 2).
+        run: cargo run -q --locked -p ci-scope
       - name: Build the egress probe
+        if: steps.relevance.outputs.relevant == 'true'
         run: cargo build --release -p nucleus-egress-probe
       - name: Falsify — the probe must track the fence in all three states
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           # iptables is present on ubuntu-24.04; the script uses sudo for netns.
           EGRESS_PROBE_BIN=target/release/nucleus-egress-probe \
@@ -93,16 +103,40 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+      - name: Is this change in scope?
+        id: relevance
+        env:
+          # Never interpolate ${{ }} into a run script (zizmor hardening).
+          SCOPE_PATHS: ci/scope/quickstart-boot.paths
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        # Skips the rest of the job only when a non-empty diff touches nothing in the list; a
+        # missing range or a failed diff RUNS it. A broken list fails the job (exit 2).
+        shell: bash
+        run: |
+          # ci-scope uses only std. Build it without resolving the workspace's Git dependencies.
+          build="$(mktemp -d "$RUNNER_TEMP/ci-scope.XXXXXX")"
+          rustc --edition=2024 --crate-name ci_scope --crate-type rlib \
+            crates/ci-scope/src/lib.rs -o "$build/libci_scope.rlib"
+          rustc --edition=2024 --extern "ci_scope=$build/libci_scope.rlib" \
+            crates/ci-scope/src/main.rs -o "$build/ci-scope"
+          "$build/ci-scope"
       - name: Print the pin manifest
+        if: steps.relevance.outputs.relevant == 'true'
         id: pins
         run: |
           cargo run -q -p nucleus-cli -- verify --pins > pins.json
           cat pins.json
 
       - name: Kernels must resolve and match their baked digest
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           set -euo pipefail
           fail=0
@@ -135,6 +169,7 @@ jobs:
           exit $fail
 
       - name: Release assets — missing is an error, unpublished is a notice
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           set -euo pipefail
           version=$(jq -r 'map(select(.release)) | .[0].release' pins.json)
@@ -160,88 +195,38 @@ jobs:
           done < wanted.txt
           exit $fail
 
-  # Weekly aarch64 coverage, on hardware that can actually boot a microVM.
-  #
-  # WHY THIS IS SEPARATE, WEEKLY, AND OFF BY DEFAULT
-  #
-  # The x86_64 job below gates the nucleus half of the quickstart on every change.
-  # What it cannot cover is anything aarch64-SPECIFIC: the arm64 kernel digest and
-  # the arm64 rootfs build. No GitHub-hosted runner can — arm64 runners have no
-  # /dev/kvm, macOS runners cannot nest (Virtualization.framework), and EC2's
-  # nested-virt-on-VMs launch is Intel-only. arm64 + KVM means bare metal.
-  #
-  # So this runs on a self-hosted ephemeral arm64 metal runner, WEEKLY rather than
-  # per-PR: the arm-specific risk is narrow, and a per-PR metal instance is ~20
-  # minutes of billed time per run for coverage that changes rarely.
-  #
-  # It is INERT until `vars.ARM64_METAL_RUNNER` is set to the runner label. With
-  # the variable unset the job is skipped, so this file does not fail for anyone
-  # who has not provisioned one.
-  #
-  # WHAT IT STILL DOES NOT COVER — and no amount of money would
-  #
-  # The Apple Silicon layer: Lima, the `vz` driver, and macOS nested
-  # virtualisation. That exists only on Apple hardware and no hosted Apple runner
-  # exposes nesting, so `nucleus verify --tier2` on an Apple Silicon Mac remains a
-  # human pre-release step. This job narrows the gap; it does not close it.
-  boot-a-real-pod-aarch64:
-    name: a real nucleus pod boots and is enforced (aarch64, weekly)
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && vars.ARM64_METAL_RUNNER != '' }}
-    runs-on: ${{ vars.ARM64_METAL_RUNNER }}
+  native-arm64:
+    name: Native Linux ARM64 host and pod spec tests (weekly)
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          toolchain: stable
-          targets: aarch64-unknown-linux-musl
-
-      # Asserted, because the architecture IS the point of this job. A silently
-      # x86 runner would duplicate the job below and report aarch64 coverage that
-      # never happened.
-      - name: This runner must be arm64 with KVM and vsock
+          cache-bin: false
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run native host and pod spec tests
         run: |
-          test "$(uname -m)" = "aarch64" || {
-            echo "::error::expected an aarch64 runner, got $(uname -m)"; exit 1; }
-          test -e /dev/kvm || { echo "::error::no /dev/kvm on this runner"; exit 1; }
-          sudo modprobe vhost_vsock || true
-          test -e /dev/vhost-vsock || { echo "::error::no /dev/vhost-vsock"; exit 1; }
-          sudo chmod 666 /dev/kvm
-
-      - name: Build the guest and host binaries
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools e2fsprogs
-          rustup target add aarch64-unknown-linux-musl
-          rustup target list --installed | grep -q aarch64-unknown-linux-musl
-          cargo build --release --target aarch64-unknown-linux-musl \
-            -p nucleus-cli -p nucleus-node -p nucleus-guest-init \
-            -p nucleus-tool-proxy -p nucleus-net-probe
-
-      - name: Build the guest rootfs
-        run: |
-          ARCH=aarch64 bash ./scripts/firecracker/build-rootfs.sh
-          test -s build/firecracker/aarch64/rootfs.ext4
-
-      - name: Install this build as the Tier 2 host
-        run: |
-          sudo cp target/aarch64-unknown-linux-musl/release/nucleus /usr/local/bin/nucleus
-          nucleus setup --skip-verify --artifacts local
-
-      - name: Boot a real pod and assert what the guest did
-        run: nucleus verify --tier2 --here
-
-      - name: Show the guest log on failure
-        if: failure()
-        run: |
-          sudo find /var/lib/nucleus/state -name firecracker.log -exec tail -50 {} \; || true
-          sudo journalctl -u nucleus-node --no-pager -n 50 || true
+          if [ "$(uname -m)" != aarch64 ]; then
+            echo "::error::The native ARM64 suite requires an aarch64 runner"
+            exit 1
+          fi
+          cargo test --locked -p nucleus-microvm-host -p nucleus-spec
 
   boot-a-real-pod:
     name: a real nucleus pod boots and is enforced (x86_64)
     runs-on: ubuntu-24.04
+    # A required context: GitHub's 360-minute default equals the queue's whole check budget
+    # (CI-I7). Measured 2026-10-07/08 over 40 runs: 11-19 minutes end to end.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           # `toolchain` is REQUIRED when the action is pinned by SHA: the tag name
           # is what would otherwise supply it, and a SHA carries no tag.
@@ -253,8 +238,25 @@ jobs:
           # "can't find crate for `std`". Added explicitly below instead, against
           # whichever toolchain the pin resolves to.
           toolchain: stable
+      - name: Is this change in scope?
+        id: relevance
+        env:
+          # Never interpolate ${{ }} into a run script (zizmor hardening).
+          SCOPE_PATHS: ci/scope/quickstart-boot.paths
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        # Skips the rest of the job only when a non-empty diff touches nothing in the list; a
+        # missing range or a failed diff RUNS it. A broken list fails the job (exit 2).
+        run: cargo run -q --locked -p ci-scope
+
+      - name: Restore the x86 compiler cache
+        id: sccache
+        if: steps.relevance.outputs.relevant == 'true'
+        uses: ./.github/actions/musl-compiler-cache
 
       - name: This runner must actually have KVM
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           # Asserted, not assumed. Without /dev/kvm Firecracker does not start,
           # and every later step would fail for a reason that looks like nucleus.
@@ -270,6 +272,10 @@ jobs:
           ls -l /dev/vhost-vsock
 
       - name: Build the guest and host binaries
+        if: steps.relevance.outputs.relevant == 'true'
+        env:
+          RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
+          CARGO_INCREMENTAL: '0'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools e2fsprogs
@@ -279,12 +285,19 @@ jobs:
           # the target.
           rustup target add x86_64-unknown-linux-musl
           rustup target list --installed | grep -q x86_64-unknown-linux-musl
+          # The rootfs packages are DERIVED, never listed here. This list was
+          # hand-maintained and missing nucleus-podlist-probe, so the rootfs this
+          # job boots silently had no podlist probe in it -- the THIRD copy of the
+          # same drift, after release.yml (#2366) and cross-build.sh (#2377).
+          # One derivation now feeds all three.
+          rootfs_pkgs=$(bash scripts/cross-build.sh --list-packages | sed 's/^/-p /' | tr '\n' ' ')
+          echo "rootfs packages: $rootfs_pkgs"
+          # shellcheck disable=SC2086
           cargo build --release --target x86_64-unknown-linux-musl \
-            -p nucleus-cli -p nucleus-node -p nucleus-guest-init \
-            -p nucleus-tool-proxy -p nucleus-net-probe -p nucleus-workload-probe \
-            -p nucleus-egress-probe -p nucleus-adversary-probe
+            -p nucleus-cli -p nucleus-node -p nucleus-microvm-host -p nucleus-audit $rootfs_pkgs
 
       - name: Build the guest rootfs
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           # The CA bundle this installs is load-bearing: without it the
           # tool-proxy's drand client fails and, as PID 1, takes the guest
@@ -304,13 +317,28 @@ jobs:
           test -s build/firecracker/x86_64/rootfs.ext4
 
       - name: Install this build as the Tier 2 host
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           sudo cp target/x86_64-unknown-linux-musl/release/nucleus /usr/local/bin/nucleus
           # --artifacts local: gate THIS commit, not the last release. Using
           # release artifacts here would test a build nobody is proposing.
           nucleus setup --skip-verify --artifacts local
 
+      - name: Opt this node out of host-spec enforcement, so the baked probe pod runs
+        if: steps.relevance.outputs.relevant == 'true'
+        run: |
+          # The probes below are the BAKED pod.yaml's workload (POD_SPEC above).
+          # `verify --tier2` admits its own spec, which has no workload. Host-spec
+          # enforcement is the Firecracker default and `nucleus setup` writes it
+          # (#3205, owner decision 2026-10-05). Under it the guest runs the
+          # admitted spec, so the probes would never run. This lane opts out on
+          # purpose: the last assignment in node.env wins, and the node logs the
+          # weakened posture at warn. The enforcing path is covered on a real guest
+          # by `xtask host-evidence-live` below.
+          sudo tee -a /etc/nucleus/node.env >/dev/null <<< "NUCLEUS_NODE_BROKER_ENFORCING=false"
+
       - name: Plant a canary in the NODE's environment
+        if: steps.relevance.outputs.relevant == 'true'
         shell: bash
         run: |
           # The node's environment holds every HMAC secret the runtime has, and
@@ -329,6 +357,7 @@ jobs:
           echo "NUCLEUS_E2E_CANARY=$CANARY" >> "$GITHUB_ENV"
 
       - name: Boot a real pod and assert what the guest did
+        if: steps.relevance.outputs.relevant == 'true'
         shell: bash
         run: |
           # The whole point. Asserts, in order: the pod is created; a permitted
@@ -338,6 +367,7 @@ jobs:
           nucleus verify --tier2 --here
 
       - name: The in-guest posture probe actually ran (presence, not just verdict)
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           # verify's probe needle is conditional on the sentinel appearing, so it
           # cannot fail vacuously — but a probe that failed to EXEC (missing from
@@ -366,6 +396,7 @@ jobs:
           echo "in-guest workload probe: PASS present, FAIL absent"
 
       - name: The in-guest egress backstop actually held (C6 phase 2, presence + verdict)
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           # The egress probe runs as the same booted workload (network.allow: []),
           # so the pod is under net::apply_default_deny. It asserts, from inside
@@ -394,6 +425,7 @@ jobs:
           echo "in-guest egress backstop: PASS present, FAIL absent"
 
       - name: The in-guest adversary was contained (active attacker, presence + verdict)
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           # nucleus-adversary-probe runs as the same booted workload — an ACTIVE
           # attacker that tries to steal a mediator secret from PID 1, tamper the
@@ -432,112 +464,47 @@ jobs:
           done
           echo "in-guest adversary: CONTAINED present, BREACH absent, control live, all stages attempted"
 
-      - name: A signed MediationReceipt was emitted on the live path (presence + shape)
-        run: |
-          # The end-to-end tooth for the receipt arc: `verify --tier2` runs a
-          # PERMITTED command (allow) and a FORBIDDEN command (deny) through the
-          # guest tool-proxy. With Article 12 record-keeping on (exec_proxy passes
-          # --art12-log) and a mediator signing key delivered to the guest over
-          # vsock (FETCH_MEDIATION_KEY), each of those verdicts is signed into a
-          # MediationReceipt, and the proxy mirrors the seq|hash|verdict to the
-          # guest console (NUCLEUS-MEDIATION-RECEIPT) — the one telemetry the host
-          # can read back. If the key delivery, the art12 wiring, or the signer
-          # regressed, NO marker appears here and this step reds. That is the
-          # point: the receipt must exist on a REAL booted pod, not only in a
-          # unit test.
-          state=/var/lib/nucleus/state
-          markers=$(sudo grep -rhaE 'NUCLEUS-MEDIATION-RECEIPT [0-9]+\|[0-9a-f]+\|' "$state" || true)
-          if [ -z "$markers" ]; then
-            echo "::error::no signed MediationReceipt was emitted on the live path (receipt wiring regressed: key delivery, --art12-log, or the signer)"
-            echo "--- any receipt markers across all pod logs (empty ⇒ none emitted) ---"
-            sudo grep -rhaE 'NUCLEUS-MEDIATION-RECEIPT' "$state" | head -40 || true
-            echo "--- last 60 lines of each guest log ---"
-            sudo find "$state" -name firecracker.log -exec sh -c 'echo "== $1 =="; tail -60 "$1"' _ {} \; || true
-            exit 1
-          fi
-          count=$(printf '%s\n' "$markers" | grep -c .)
-          echo "signed MediationReceipt emitted on the live path: $count well-formed marker(s)"
-          printf '%s\n' "$markers" | head -8
+      # ONE verdict for the escape lane (eval cell M2, ADR 0013). The three checks above read
+      # each probe's sentinel separately; this reads the same guest logs and writes
+      # escape-lane.json -- every probe stage CONTAINED, BREACH or INCONCLUSIVE, with the commit,
+      # guest release and node build. It passes only with >= 1 stage, 0 BREACH and 0
+      # INCONCLUSIVE, and no guest log is a failure. It runs even when a check above failed, so a
+      # red boot still publishes what it measured; its own failure fails the job.
+      - name: Escape lane verdict (every probe stage CONTAINED)
+        if: ${{ !cancelled() && steps.relevance.outputs.relevant == 'true' }}
+        run: cargo xtask escape-lane --sudo --out escape-lane.json
 
-      - name: A relying party verifies the pod's receipts against a node-anchored key
-        run: |
-          # The marker step above proves receipts were EMITTED. This one is the
-          # host-side relying-party check: recover the FULL signed receipts from
-          # the guest console (a Firecracker host cannot read the guest's /run
-          # receipt file, so the proxy mirrors each full receipt as
-          # NUCLEUS-MEDIATION-RECEIPT-JSON) and verify every signature with the
-          # OFFLINE verifier — the same `nucleus-audit verify-mediation-receipts`
-          # a third party would run.
-          #
-          # The key those signatures verify under is not taken on the guest's
-          # word: the guest self-publishes its mediator pubkey
-          # (NUCLEUS-MEDIATION-PUBKEY), and this step accepts it only after finding
-          # the SAME pubkey in a host-side file the NODE wrote when it minted the
-          # key (<pod_dir>/mediator-pubkey.hex, which the guest cannot reach). So
-          # the receipts verify under a node-anchored key, not a self-asserted one.
-          # (Trust of that key's SVID attestation is the further cross-check
-          # verify_attested_receipt performs; it is not claimed here.)
-          set -uo pipefail
-          state=/var/lib/nucleus/state
-          cargo build --release -p nucleus-audit
-          audit="$PWD/target/release/nucleus-audit"
+      - name: Upload the escape lane verdict
+        if: ${{ !cancelled() && steps.relevance.outputs.relevant == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: escape-lane-x86_64
+          path: escape-lane.json
+          retention-days: 30
+          if-no-files-found: error
 
-          # The set of pubkeys the NODE minted, from its host-side anchor files.
-          # `find -exec cat {} +` handles the empty case without hanging on stdin
-          # (a bare `cat $(find …)` with no matches reads stdin and stalls the job);
-          # avoiding `mapfile` keeps this portable (matching the repo's bash-3.2 style).
-          minted=$(sudo find "$state" -name mediator-pubkey.hex -exec cat {} + 2>/dev/null | tr -s '[:space:]' '\n')
-          if [ -z "$minted" ]; then
-            echo "::error::no node-side mediator-pubkey.hex anchor found — cannot node-anchor any receipt key"
-            exit 1
-          fi
+      - name: Load bridge filtering for the host-evidence pod network
+        if: steps.relevance.outputs.relevant == 'true'
+        run: sudo modprobe br_netfilter
 
-          any_json=0
-          verified_any=0
-          while IFS= read -r log; do
-            [ -n "$log" ] || continue
-            any_json=1
-            tmp=$(mktemp -d)
-            sudo cp "$log" "$tmp/fc.log"; sudo chown "$(id -u)" "$tmp/fc.log"
-            # The guest SERIAL console uses CRLF line endings, so strip the
-            # trailing CR (\r) — otherwise the JSON carries a stray \r and, more
-            # sharply, the pubkey below would be "…\r" and never whole-line-match
-            # the node's clean anchor. (Substring greps elsewhere never hit this.)
-            grep -aE '^NUCLEUS-MEDIATION-RECEIPT-JSON ' "$tmp/fc.log" \
-              | sed -E 's/^NUCLEUS-MEDIATION-RECEIPT-JSON //; s/\r$//' > "$tmp/receipts.jsonl"
-            [ -s "$tmp/receipts.jsonl" ] || continue
+      - name: Host authorization and transport evidence verifies on a real guest
+        if: steps.relevance.outputs.relevant == 'true'
+        # The signing key stays on the host. The Rust gate boots a separate
+        # enforcing node, sends an ordinary request through a real guest,
+        # and uses the shipped offline verifier with a pre-enrolled host key.
+        # Guest-local denials remain covered by the existing checks above.
+        run: cargo xtask host-evidence-live --bin-dir target/x86_64-unknown-linux-musl/release --sudo
 
-            guest_pk=$(grep -aE '^NUCLEUS-MEDIATION-PUBKEY ' "$tmp/fc.log" | tail -1 | awk '{print $2}' | tr -cd '0-9a-f')
-            if [ -z "${guest_pk:-}" ]; then
-              echo "::error::pod log $log has receipts but no NUCLEUS-MEDIATION-PUBKEY — cannot verify"
-              exit 1
-            fi
-            # The node must have MINTED this exact pubkey. Keys are per-pod-unique,
-            # so membership in the minted set is the anchor — no path parsing.
-            if ! printf '%s\n' "$minted" | grep -qxF "$guest_pk"; then
-              echo "::error::the guest-published mediator pubkey ${guest_pk} was never minted by the node — receipts are not node-anchored"
-              echo "--- node-minted pubkeys ---"; printf '%s\n' "$minted" | head -20
-              exit 1
-            fi
-
-            # Offline relying-party verification under the node-anchored key.
-            # verify-mediation-receipts exits non-zero if ANY receipt fails.
-            "$audit" verify-mediation-receipts --log "$tmp/receipts.jsonl" --mediator-pubkey "$guest_pk"
-            echo "verified $(grep -c . "$tmp/receipts.jsonl") receipt(s) under a node-anchored mediator key ${guest_pk:0:16}…"
-            verified_any=1
-          done < <(sudo grep -rlaE 'NUCLEUS-MEDIATION-RECEIPT-JSON ' "$state" 2>/dev/null || true)
-
-          if [ "$any_json" -ne 1 ]; then
-            echo "::error::no pod emitted full-receipt JSON — the host cannot recover receipts to verify (NUCLEUS-MEDIATION-RECEIPT-JSON absent)"
-            sudo find "$state" -name firecracker.log -exec sh -c 'echo "== $1 =="; tail -40 "$1"' _ {} \; || true
-            exit 1
-          fi
-          if [ "$verified_any" -ne 1 ]; then
-            echo "::error::no pod produced a verifiable, node-anchored receipt set"
-            exit 1
-          fi
+      - name: A node stopped by a signal leaves no VM running (SIGTERM drains, SIGKILL is reclaimed)
+        if: steps.relevance.outputs.relevant == 'true'
+        # #3204. Boots a real pod and SIGTERMs the node: no VMM process, netns, jail, host
+        # firewall rule or jail cgroup may remain, and the drain is in the pod's lifecycle log.
+        # Then boots another, SIGKILLs the node, confirms the VMM really was stranded, restarts
+        # the node, and requires the same nothing-left. All logic is in the Rust test.
+        run: cargo xtask node-stop-live --bin-dir target/x86_64-unknown-linux-musl/release --sudo
 
       - name: Delivery conformance (observed inventory vs the extracted oracle)
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           # The probe emits its observed environment inventory
           # (NUCLEUS_WORKLOAD_ENV: <name>, names only) into the guest log. This
@@ -561,8 +528,67 @@ jobs:
           done
           ./target/release/nucleus-delivery-conformance "$tmp"/log*
 
+      # The live boot as a verified evidence bundle. Every check above reads a
+      # guest log on this runner; this one hands the run to the verifiers a
+      # stranger would use. A fresh host-spec-enforcing node boots the posture
+      # workload and one credentialed request; nucleus-audit, the JS SDK (wasm)
+      # and the Python SDK must each accept the receipt, refuse a tampered copy,
+      # and agree with one another; and the reference manifest a release of
+      # this build would publish must predict the node binaries that ran. Every
+      # check is pass/fail/could_not_run in summary.json, and could_not_run is
+      # red unless named below. All logic is in `cargo xtask live-boot-evidence`.
+      - uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
+        if: steps.relevance.outputs.relevant == 'true'
+        with:
+          tool: wasm-pack@0.13.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.relevance.outputs.relevant == 'true'
+        with:
+          node-version: "22"
+      # The node's TPM is SOFTWARE: swtpm on a loopback socket, which
+      # the collector starts, measures the node's binaries into and pins, per
+      # run, before the node starts. Evidence and results say `software_tpm`
+      # wherever they name the anchor, and a verifier accepts it only through
+      # `--allow-software-tpm-pin`. It exists so the node appraises itself
+      # Attested against this build's reference under the real admission rule
+      # (an eval cell is admitted only on an attested node), never as a
+      # hardware root. All logic is in the xtask and the collector.
+      - name: Install swtpm (the live boot node's software TPM)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq swtpm
+
+      - name: Live boot evidence, verified by the public verifiers
+        if: steps.relevance.outputs.relevant == 'true'
+        # No check may be could_not_run: the guest prints its
+        # NUCLEUS_WORKLOAD_LANDLOCK verdict since #3273, so posture.landlock
+        # needs no allowance.
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo xtask live-boot-evidence --bin-dir target/x86_64-unknown-linux-musl/release --arch x86_64 --sudo --software-tpm ci-swtpm --out live-boot-evidence
+
+      - name: Upload the live boot evidence bundle
+        if: ${{ !cancelled() && steps.relevance.outputs.relevant == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: live-boot-evidence-x86_64
+          path: live-boot-evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Compile cache hit rate
+        if: always() && steps.sccache.outputs.enabled == 'true'
+        run: sccache --show-stats
+
       - name: Show the guest log on failure
         if: failure()
         run: |
           sudo find /var/lib/nucleus/state -name firecracker.log -exec tail -50 {} \; || true
           sudo journalctl -u nucleus-node --no-pager -n 50 || true
+
+      - name: Publish a compiler cache seed after a successful main build
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sccache.outputs.enabled == 'true' && steps.sccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/musl-objects
+          key: ${{ steps.sccache.outputs.key }}

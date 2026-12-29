@@ -13,6 +13,7 @@
 //! - [`certificate`] - X.509 certificate handling
 //! - [`manager`] - SecretManager for multi-identity cert caching and rotation
 //! - [`verifier`] - SPIFFE-aware mTLS verification
+//! - [`node_tls`] - The TLS client configuration every node-facing client uses
 //! - [`ca`] - CA client trait and implementations (self-signed, SPIRE)
 //! - [`workload_api`] - Workload API server for VMs
 //! - [`did`] - W3C DID Document types for did:web method
@@ -29,6 +30,8 @@ pub mod assurance;
 pub mod attestation;
 pub mod ca;
 pub mod certificate;
+#[cfg(feature = "experimental-composite-svid")]
+pub mod composite;
 pub mod cross_agent;
 pub mod csr;
 pub mod did;
@@ -39,9 +42,14 @@ pub mod did_resolver;
 pub mod dpop;
 pub mod identity;
 pub mod ifc_extension;
+pub mod launch_quote;
 pub mod manager;
+pub mod mtls;
+pub mod node_tls;
 pub mod oid;
+pub mod pod_files;
 pub mod session;
+pub mod spiffe_workload_api;
 pub mod tls;
 #[cfg(feature = "tpm-devid")]
 pub mod tpm_devid;
@@ -58,18 +66,24 @@ pub use assurance::{
     VerifiedAttestation,
 };
 pub use attestation::{
-    extract_launch_attestation, verify_attested_svid, AttestationRequirements, LaunchAttestation,
+    AttestationRequirements, LaunchAttestation, PeerLaunch, SvidProfile, UnmeasuredTier,
+    VerifiedLaunch, admit_peer_launch, extract_isolation_profile, extract_launch_attestation,
+    extract_unmeasured_launch, verify_attested_svid,
 };
+pub use ca::{CaClient, MeasuredClaims, SelfSignedCa};
 #[cfg(feature = "spire")]
-pub use ca::{auto_detect_ca, SpireCaClient, DEFAULT_SPIRE_SOCKET, SPIFFE_ENDPOINT_ENV};
-pub use ca::{CaClient, SelfSignedCa};
-pub use certificate::{TrustBundle, WorkloadCertificate};
-pub use cross_agent::{join_cross_agent, CrossAgentExchange, CrossAgentReceipt};
+pub use ca::{DEFAULT_SPIRE_SOCKET, SPIFFE_ENDPOINT_ENV, SpireCaClient, auto_detect_ca};
+pub use certificate::{
+    TrustBundle, WorkloadCertificate, spiffe_uri_from_csr_der, spiffe_uri_from_parsed_svid,
+    spiffe_uri_from_svid,
+};
+pub use cross_agent::{CrossAgentExchange, CrossAgentReceipt, join_cross_agent};
 pub use csr::{CertSign, CsrOptions};
-pub use did::{did_web_to_url, DidDocument, JsonWebKey, ServiceEndpoint, VerificationMethod};
+pub use did::{DidDocument, JsonWebKey, ServiceEndpoint, VerificationMethod, did_web_to_url};
 pub use did_binding::{BindingProof, BindingVerification, SpiffeDidBinding};
 pub use did_builder::{
-    build_binding, build_did_document, extract_svid_material, verify_binding, SvidMaterial,
+    SvidMaterial, build_binding, build_did_document, extract_svid_material, verify_binding,
+    verify_svid_chain,
 };
 pub use did_crypto::{
     cert_fingerprint, chain_from_base64url, chain_to_base64url, extract_ec_p256_jwk,
@@ -81,18 +95,22 @@ pub use did_resolver::{CachingDidResolver, DidResolver, InMemoryDidResolver};
 pub use dpop::{DpopClaims, DpopHeader, DpopProofBuilder, DpopVerifier};
 pub use identity::Identity;
 pub use ifc_extension::{
-    decode_ifc_extension, default_peer_label, encode_ifc_extension, extract_peer_ifc,
     ExtensionError, NUCLEUS_IFC_OID, OID_NUCLEUS_IFC_BYTES, OID_NUCLEUS_IFC_TUPLE,
+    decode_ifc_extension, default_peer_label, encode_ifc_extension, extract_peer_ifc,
 };
-pub use manager::SecretManager;
+pub use launch_quote::{
+    Appraised, LaunchQuotePolicy, LaunchQuoter, LaunchRoot, LaunchRooting,
+    extract_launch_quote_digest, launch_nonce,
+};
+pub use manager::{Launch, SecretManager};
 pub use session::{SessionId, SessionIdentity};
 pub use tls::{TlsClientConfig, TlsServerConfig};
 pub use verifier::{IdentityVerifier, TrustDomainVerifier};
 pub use wallet::{InMemoryWalletRegistry, WalletAddress, WalletMapping};
 pub use webfinger::{
-    parse_webfinger_resource, WebFingerLink, WebFingerResource, WebFingerResponse,
+    WebFingerLink, WebFingerResource, WebFingerResponse, parse_webfinger_resource,
 };
-pub use workload_api::{MtlsWorkloadApiClient, VmRegistry, WorkloadApiClient, WorkloadApiServer};
+pub use workload_api::VmRegistry;
 
 /// Errors that can occur in nucleus-identity operations.
 #[derive(Debug, thiserror::Error)]
@@ -144,3 +162,22 @@ pub enum Error {
 
 /// Result type for nucleus-identity operations.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Check the expected reason without formatting an accepted identity or
+/// copying a verifier diagnostic (which may contain evidence) into CI.
+#[cfg(test)]
+#[track_caller]
+fn assert_refused<T>(result: Result<T>, expected: &'static str) {
+    let Err(error) = result else {
+        panic!("unexpected acceptance, expected refusal for {expected}");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains(expected),
+        "missing refusal reason {expected}"
+    );
+    assert!(
+        !message.starts_with("spiffe://"),
+        "refusal returned an identity"
+    );
+}

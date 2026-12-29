@@ -19,10 +19,6 @@
 //! that *claims* `Filtered` while the platform silently allows the whole
 //! internet through NAT.
 //!
-//! Pairing the isolation gate with a verified authority ([`require_enforced`])
-//! yields the fabric's invariant: **no action without (a) a verified authority
-//! and (b) an enforceable isolation posture.**
-//!
 //! This module is pure and `ring`-free, so it compiles on WASM and into a zkVM
 //! guest alongside the rest of the portable decision layer.
 
@@ -30,6 +26,14 @@ use crate::isolation::{FileIsolation, IsolationLattice, NetworkIsolation, Proces
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+
+/// The floor of a backend that establishes nothing beyond the request: the
+/// lattice's bottom, so joining it changes nothing.
+const NO_FLOOR: IsolationLattice = IsolationLattice {
+    process: ProcessIsolation::Shared,
+    file: FileIsolation::Unrestricted,
+    network: NetworkIsolation::Host,
+};
 
 /// What a concrete isolation backend can enforce, per lattice dimension.
 ///
@@ -47,6 +51,20 @@ pub struct BackendCapability {
     pub file: &'static [FileIsolation],
     /// Network-isolation levels this backend can enforce as specified.
     pub network: &'static [NetworkIsolation],
+    /// The posture this backend delivers **whatever is requested** — its floor.
+    ///
+    /// The slices above say which levels a request may be *held to*; this says
+    /// what every pod on the backend gets regardless. They are different facts:
+    /// a Firecracker pod that requests `process=shared` is clamped to `shared`
+    /// (Firecracker can honour a request that weak), yet it still runs under its
+    /// own kernel. Reporting the clamp alone listed microVM pods as
+    /// `process=shared, file=unrestricted, network=host` (#3220).
+    ///
+    /// Joined into [`EnforcedIsolation::delivered`] by [`require_isolation`], the
+    /// one place that reads it. Declare only what the backend's launch path
+    /// establishes unconditionally — under-declaring costs an understated label,
+    /// over-declaring is a claim nothing backs.
+    pub delivers: IsolationLattice,
 }
 
 impl BackendCapability {
@@ -71,6 +89,22 @@ impl BackendCapability {
             NetworkIsolation::Filtered,
             NetworkIsolation::Airgapped,
         ],
+        // Every Firecracker pod gets all three, whatever it requests:
+        // - process `MicroVM`: the workload runs under the guest's own kernel.
+        // - file `ReadOnly`: the rootfs drive is always lowered `is_read_only`
+        //   (`nucleus_node::firecracker_config`, "The rootfs drive is ALWAYS
+        //   `is_read_only = true`"); only a scratch drive is writable, and no
+        //   host path reaches the guest.
+        // - network `Namespaced`: the guest has its own network stack, and a NIC
+        //   is attached only with a host `NetPlan`, which is allocated only
+        //   inside a per-pod netns (`NetnsPlan::decide`: a network policy without
+        //   a netns is refused). With no NetPlan there is no NIC at all, which is
+        //   stronger still; `Namespaced` is the level that holds in both cases.
+        delivers: IsolationLattice {
+            process: ProcessIsolation::MicroVM,
+            file: FileIsolation::ReadOnly,
+            network: NetworkIsolation::Namespaced,
+        },
     };
 
     /// Apple `Virtualization.framework` (host-side enforcement). The VM
@@ -99,7 +133,66 @@ impl BackendCapability {
             NetworkIsolation::Namespaced,
             NetworkIsolation::Airgapped,
         ],
+        // No floor claimed: the boot driver is not implemented
+        // (`nucleus_node::driver::spawn_vz_pod`), so there is no launch path to
+        // cite. Declare one when there is.
+        delivers: NO_FLOOR,
     };
+
+    /// OCI container runtime. Declared at the minimum the node's container path
+    /// can be shown to deliver — not at what a container could in principle do.
+    ///
+    /// Every level below is a citation, because over-declaring is the defect
+    /// this constant closes (SECURITY_TODO #17: `--driver container` was clamped
+    /// against [`BackendCapability::FIRECRACKER`] and labelled
+    /// `backend=firecracker`). Under-declaring costs a refusal that names the
+    /// dimension; over-declaring hands out a guarantee nothing delivers.
+    ///
+    /// - **process — `Namespaced`**: `spawn_container_pod`'s `HostConfig` sets
+    ///   no `pid_mode`, so the runtime default private PID/mount/IPC namespace
+    ///   applies. `MicroVM` is out of reach: there is no separate kernel.
+    /// - **file — `Unrestricted` only**: the `HostConfig` sets no
+    ///   `readonly_rootfs`, and `binds` mounts host directories `rw`. Nothing on
+    ///   this path attests a cap-std `Sandboxed` root or an immutable rootfs.
+    /// - **network — `Host` only**: `network_mode` comes from the
+    ///   caller-settable `nucleus.io/network` label, so the node cannot assert a
+    ///   namespace it does not control, and the driver refuses structured
+    ///   `network` policy outright — it cannot express an egress allowlist.
+    pub const CONTAINER: BackendCapability = BackendCapability {
+        name: "container",
+        process: &[ProcessIsolation::Shared, ProcessIsolation::Namespaced],
+        file: &[FileIsolation::Unrestricted],
+        network: &[NetworkIsolation::Host],
+        // No floor claimed beyond the clamped request.
+        delivers: NO_FLOOR,
+    };
+
+    /// Process-only execution: no VM, and no isolation the node establishes
+    /// itself. The floor is the whole capability, which is the point — every
+    /// stronger request is [`EnforcementError::Unenforceable`] and is refused
+    /// rather than granted in name.
+    ///
+    /// `--driver local` is already refused in production builds
+    /// (`nucleus_node::production_confinement`); this constant makes the posture
+    /// it can back explicit rather than inherited from Firecracker's.
+    pub const LOCAL: BackendCapability = BackendCapability {
+        name: "local",
+        process: &[ProcessIsolation::Shared],
+        file: &[FileIsolation::Unrestricted],
+        network: &[NetworkIsolation::Host],
+        // Process-only execution establishes nothing of its own.
+        delivers: NO_FLOOR,
+    };
+
+    /// Every backend this node can select, so a property that must hold "on
+    /// every backend" cannot silently omit one. A new backend is a compile error
+    /// here before it is a gap in the exhaustive tests below.
+    pub const ALL: &'static [&'static BackendCapability] = &[
+        &BackendCapability::FIRECRACKER,
+        &BackendCapability::APPLE_VZ,
+        &BackendCapability::CONTAINER,
+        &BackendCapability::LOCAL,
+    ];
 }
 
 /// The outcome of mapping a requested posture onto a backend: what was asked
@@ -118,7 +211,14 @@ pub struct EnforcedIsolation {
     /// What the decision asked for.
     pub requested: IsolationLattice,
     /// What the backend will actually enforce (≥ `requested`, never weaker).
+    /// The posture the pod's policy is held to: a strengthening here is
+    /// written back into the policy.
     pub enforced: IsolationLattice,
+    /// What the backend delivers: `enforced` joined with the backend's floor
+    /// ([`BackendCapability::delivers`]). Always ≥ `enforced`. This is the
+    /// posture to *report*; it does not tighten the policy, since a floor the
+    /// backend provides anyway needs no policy to demand it.
+    pub delivered: IsolationLattice,
     /// The backend that produced this enforcement.
     pub backend: &'static str,
 }
@@ -254,42 +354,17 @@ pub fn require_isolation(
     };
     // Invariant: clamping up can only strengthen, never weaken.
     debug_assert!(enforced.at_least(&requested));
+    let delivered = IsolationLattice {
+        process: process.max(backend.delivers.process),
+        file: file.max(backend.delivers.file),
+        network: network.max(backend.delivers.network),
+    };
+    debug_assert!(delivered.at_least(&enforced));
     Ok(EnforcedIsolation {
         requested,
         enforced,
+        delivered,
         backend: backend.name,
-    })
-}
-
-/// An authority that has cleared the enforcement gate: a verified authority
-/// `A` (a `DecisionToken`, a portcullis `VerifiedPermissions`, or a PCA
-/// `Certificate`'s verified outcome) **and** an enforceable isolation posture.
-///
-/// Constructing one is the fabric's act-gate: you cannot obtain `Authorized`
-/// without both halves, so an enforcement point that requires it cannot act on
-/// a decision whose isolation the platform can't back.
-#[derive(Debug, Clone, Copy)]
-pub struct Authorized<A> {
-    /// The verified authority (proof that the action is permitted).
-    pub authority: A,
-    /// The enforcement posture the backend will apply (≥ requested).
-    pub isolation: EnforcedIsolation,
-}
-
-/// The fabric act-gate: combine an already-**verified** authority with an
-/// enforceable isolation posture. Backend-agnostic — `authority` may be any
-/// verified-permission proof (portcullis `VerifiedPermissions`, a kernel
-/// `DecisionToken`, or a PCA certificate's `VerifiedAuthority`). Returns
-/// [`Authorized`] only when the backend can enforce a posture ≥ the request.
-pub fn require_enforced<A>(
-    authority: A,
-    requested: IsolationLattice,
-    backend: &BackendCapability,
-) -> Result<Authorized<A>, EnforcementError> {
-    let isolation = require_isolation(requested, backend)?;
-    Ok(Authorized {
-        authority,
-        isolation,
     })
 }
 
@@ -315,6 +390,34 @@ mod tests {
             );
             assert_eq!(e.enforced, requested);
         }
+    }
+
+    /// #3220: a Firecracker pod that requests nothing still runs in a microVM
+    /// with a read-only rootfs and its own network stack. The clamp leaves the
+    /// request alone (faithful, so the policy is not rewritten), and `delivered`
+    /// carries the floor the listing reports. Before `delivers`, the only
+    /// posture on record was the clamp: `process=shared, file=unrestricted,
+    /// network=host`.
+    #[test]
+    fn firecracker_delivers_its_floor_without_tightening_the_policy() {
+        let e = require_isolation(
+            IsolationLattice::localhost(),
+            &BackendCapability::FIRECRACKER,
+        )
+        .unwrap();
+        assert!(e.is_faithful(), "the floor must not rewrite the policy");
+        assert_eq!(
+            e.delivered,
+            IsolationLattice {
+                process: ProcessIsolation::MicroVM,
+                file: FileIsolation::ReadOnly,
+                network: NetworkIsolation::Namespaced,
+            }
+        );
+        // A request above the floor is delivered as requested.
+        let strong = IsolationLattice::microvm();
+        let e = require_isolation(strong, &BackendCapability::FIRECRACKER).unwrap();
+        assert_eq!(e.delivered, strong);
     }
 
     // ── Apple: the secure default's `Filtered` can't be enforced ──────────
@@ -365,22 +468,72 @@ mod tests {
                         file: f,
                         network: n,
                     };
-                    for backend in [
-                        &BackendCapability::FIRECRACKER,
-                        &BackendCapability::APPLE_VZ,
-                    ] {
-                        let e = require_isolation(requested, backend).unwrap();
-                        assert!(
-                            e.enforced.at_least(&requested),
-                            "enforced {} weaker than requested {} on {}",
-                            e.enforced,
-                            requested,
-                            backend.name
-                        );
+                    // Every backend, not a hand-listed pair: a backend added to
+                    // `ALL` is covered here the day it is declared.
+                    for backend in BackendCapability::ALL {
+                        // The property is "never a downgrade", NOT "always
+                        // succeeds". A backend that cannot reach the request
+                        // must refuse it; only a returned posture is claimed.
+                        match require_isolation(requested, backend) {
+                            Ok(e) => {
+                                assert!(
+                                    e.enforced.at_least(&requested),
+                                    "enforced {} weaker than requested {} on {}",
+                                    e.enforced,
+                                    requested,
+                                    backend.name
+                                );
+                                assert!(
+                                    e.delivered.at_least(&e.enforced)
+                                        && e.delivered.at_least(&backend.delivers),
+                                    "delivered {} is not enforced {} joined with {}'s floor",
+                                    e.delivered,
+                                    e.enforced,
+                                    backend.name
+                                );
+                            }
+                            Err(EnforcementError::Unenforceable { .. }) => {}
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// Non-vacuity for the two backends added in SECURITY_TODO #17.
+    ///
+    /// The generalized property above is satisfied trivially by a backend that
+    /// refuses everything, and by one that accepts everything. These assert the
+    /// two constants sit where they are claimed to: they admit the posture a pod
+    /// gets when it names no minimum, and they refuse the microVM posture they
+    /// cannot deliver. Without this, weakening `CONTAINER` to the empty
+    /// capability — or widening it back to Firecracker's — would stay green.
+    #[test]
+    fn container_and_local_admit_the_default_posture_and_refuse_what_they_cannot_back() {
+        // What a pod gets with `minimum_isolation: None` — the common case.
+        let default_posture = IsolationLattice::localhost();
+        for backend in [&BackendCapability::CONTAINER, &BackendCapability::LOCAL] {
+            let e = require_isolation(default_posture, backend)
+                .unwrap_or_else(|e| panic!("{} must admit the default posture: {e}", backend.name));
+            assert!(
+                e.is_faithful(),
+                "{} strengthened the default posture to {}",
+                backend.name,
+                e.enforced
+            );
+
+            // ...and neither can back a microVM.
+            let err = require_isolation(IsolationLattice::microvm(), backend)
+                .expect_err("a microVM posture is not deliverable without a separate kernel");
+            let EnforcementError::Unenforceable { backend: b, .. } = err;
+            assert_eq!(b, backend.name);
+        }
+
+        // The floor is genuinely a floor: `local` cannot even namespace.
+        assert!(
+            require_isolation(IsolationLattice::sandboxed(), &BackendCapability::LOCAL).is_err(),
+            "local declares process-only execution; a sandboxed posture must be refused"
+        );
     }
 
     // ── Fail-closed when even the strongest enforceable level is too weak ──
@@ -404,6 +557,7 @@ mod tests {
                 FileIsolation::Ephemeral,
             ],
             network: &[NetworkIsolation::Host],
+            delivers: NO_FLOOR,
         };
         let requested = IsolationLattice {
             process: ProcessIsolation::MicroVM,
@@ -419,68 +573,5 @@ mod tests {
                 backend: "host-only",
             }
         );
-    }
-
-    // ── The act-gate ties a verified authority to an enforceable posture ──
-
-    #[test]
-    fn require_enforced_carries_authority_and_posture() {
-        // The authority stands in for any verified-permission proof.
-        let authority = "verified:spiffe://agent/coder-042";
-        let authorized = require_enforced(
-            authority,
-            IsolationLattice::sandboxed(),
-            &BackendCapability::APPLE_VZ,
-        )
-        .expect("apple can enforce a posture ≥ sandboxed (by strengthening)");
-        assert_eq!(authorized.authority, "verified:spiffe://agent/coder-042");
-        assert_eq!(
-            authorized.isolation.enforced.network,
-            NetworkIsolation::Airgapped
-        );
-    }
-
-    /// End-to-end: a **verified portcullis delegation** (the "who-may" answer,
-    /// portcullis's own `VerifiedPermissions`) flows through the act-gate and
-    /// emerges as an [`Authorized`] carrying both the delegation and the
-    /// enforceable posture — on Apple, the secure default's `Filtered` egress
-    /// is strengthened to `Airgapped`, never weakened. This is the unification:
-    /// one gate consumes a capability delegation exactly as it would a PCA
-    /// policy decision.
-    #[test]
-    fn require_enforced_accepts_a_verified_portcullis_delegation() {
-        use crate::certificate::{SinkScope, VerifiedPermissions};
-        use crate::PermissionLattice;
-
-        let delegation = VerifiedPermissions::new(
-            PermissionLattice::restrictive(),
-            2,
-            "spiffe://nucleus.local/human/alice".into(),
-            "spiffe://nucleus.local/agent/coder-042".into(),
-            SinkScope::default(),
-        );
-
-        let authorized = require_enforced(
-            delegation,
-            IsolationLattice::sandboxed(),
-            &BackendCapability::APPLE_VZ,
-        )
-        .expect("a verified delegation + an enforceable posture → authorized");
-
-        // The delegation rides through intact …
-        assert_eq!(authorized.authority.chain_depth, 2);
-        assert_eq!(
-            authorized.authority.leaf_identity,
-            "spiffe://nucleus.local/agent/coder-042"
-        );
-        // … and the posture was strengthened (Filtered → Airgapped), not weakened.
-        assert_eq!(
-            authorized.isolation.enforced.network,
-            NetworkIsolation::Airgapped
-        );
-        assert!(authorized
-            .isolation
-            .enforced
-            .at_least(&authorized.isolation.requested));
     }
 }

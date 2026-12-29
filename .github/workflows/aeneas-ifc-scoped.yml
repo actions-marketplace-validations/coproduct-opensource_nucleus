@@ -23,9 +23,13 @@ name: Aeneas IFC (scoped extraction + noninterference)
 # extracted::egress ran clean — 4/4 functions translated, 0 opaque.
 #
 # The one real gotcha, which is what a stale build looks like: `charon cargo`
-# exits 0 and emits NOTHING when cargo has nothing to recompile. Run
-# `cargo clean -p nucleus-ifc-kernel` first. The .llbc lands at the REPO ROOT,
-# not in the crate directory.
+# exits 0 and emits NOTHING when cargo has nothing to recompile. The extraction
+# step below now runs `cargo clean -p nucleus-ifc-kernel` first, which is what
+# this comment used to only ADVISE — for a long time the sole thing making the
+# advice unnecessary was `rm -rf /data/work` in ci/fly-runner/entrypoint.sh
+# wiping the target dir every boot, i.e. a runner implementation detail in
+# another file that this gate's correctness quietly rested on. The .llbc lands
+# at the REPO ROOT, not in the crate directory.
 
 on:
   push:
@@ -40,19 +44,22 @@ on:
       - "crates/nucleus-ifc-kernel/**"
       - "crates/portcullis-core/lean/**"
       - ".github/workflows/aeneas-ifc-scoped.yml"
+      - ".github/actions/setup-aeneas/action.yml"
+      - ".github/actions/hydrate-mathlib/action.yml"
+      - ".github/actions/hydrate-mathlib/MathlibImports.lean"
+      - "ci/scope/aeneas-ifc-scoped.paths"
+      - "crates/ci-scope/**"
   pull_request:
-    paths:
-      # C8 "re-checked on every change": the proof's production domain is the
-      # whole nucleus-ifc-kernel crate (the extracted mirror AND the production
-      # types it is parity-bound to — IFCLabel/SinkClass/ConfLevel/... in
-      # ifc_ops.rs/lib.rs, previously OUTSIDE this filter) plus the Lean proofs.
-      # Derived, not enumerated, so a new production source file cannot slip the
-      # trigger (the old allowlist watched only src/extracted/**).
-      - "crates/nucleus-ifc-kernel/**"
-      - "crates/portcullis-core/lean/**"
-      - ".github/workflows/aeneas-ifc-scoped.yml"
   merge_group:
   workflow_dispatch:
+
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: aeneas-ifc-scoped-real-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -67,22 +74,53 @@ env:
   EXTRACT_ROOTS: "nucleus_ifc_kernel::extracted::ifc_integrity::iflows_to,nucleus_ifc_kernel::extracted::ifc_integrity::imeet,nucleus_ifc_kernel::extracted::ifc_integrity::irun_step,nucleus_ifc_kernel::extracted::ifc_confidentiality::cflows_to,nucleus_ifc_kernel::extracted::ifc_confidentiality::cjoin,nucleus_ifc_kernel::extracted::ifc_confidentiality::crun_step,nucleus_ifc_kernel::extracted::ifc_authority::aflows_to,nucleus_ifc_kernel::extracted::ifc_authority::ameet,nucleus_ifc_kernel::extracted::ifc_authority::arun_step,nucleus_ifc_kernel::extracted::ifc_derivation::djoin,nucleus_ifc_kernel::extracted::ifc_derivation::dleq,nucleus_ifc_kernel::extracted::ifc_derivation::drun_step,nucleus_ifc_kernel::extracted::ifc_provenance::punion,nucleus_ifc_kernel::extracted::ifc_provenance::psubset,nucleus_ifc_kernel::extracted::ifc_provenance::prun_step,nucleus_ifc_kernel::extracted::mediation::scope_admits,nucleus_ifc_kernel::extracted::mediation::opcode,nucleus_ifc_kernel::extracted::mediation::sinkcode,nucleus_ifc_kernel::extracted::mediation::med_step,nucleus_ifc_kernel::extracted::mediation::med_idle,nucleus_ifc_kernel::extracted::credential::sinkrank,nucleus_ifc_kernel::extracted::credential::sink_ceiling,nucleus_ifc_kernel::extracted::credential::cred_may_deliver,nucleus_ifc_kernel::extracted::credential::credential_may_reach,nucleus_ifc_kernel::extracted::egress::netmask,nucleus_ifc_kernel::extracted::egress::in_cidr,nucleus_ifc_kernel::extracted::egress::rule_matches,nucleus_ifc_kernel::extracted::egress::rule_admits,nucleus_ifc_kernel::extracted::capability_quantale::caprank,nucleus_ifc_kernel::extracted::capability_quantale::capunit,nucleus_ifc_kernel::extracted::capability_quantale::capbot,nucleus_ifc_kernel::extracted::capability_quantale::capmeet,nucleus_ifc_kernel::extracted::capability_quantale::capjoin,nucleus_ifc_kernel::extracted::capability_quantale::capleq,nucleus_ifc_kernel::extracted::capability_quantale::capresidual,nucleus_ifc_kernel::extracted::identity::matcode,nucleus_ifc_kernel::extracted::identity::prinrank,nucleus_ifc_kernel::extracted::identity::mat_label,nucleus_ifc_kernel::extracted::identity::principal_ceiling,nucleus_ifc_kernel::extracted::identity::ident_may_deliver,nucleus_ifc_kernel::extracted::identity::identity_reaches_workload,nucleus_ifc_kernel::extracted::channel::chanrank,nucleus_ifc_kernel::extracted::channel::is_public,nucleus_ifc_kernel::extracted::channel::channel_admits,nucleus_ifc_kernel::extracted::channel::channel_reaches_workload,nucleus_ifc_kernel::extracted::declassify::mask_admits,nucleus_ifc_kernel::extracted::declassify::effective_conf,nucleus_ifc_kernel::extracted::declassify::declass_release_ok,nucleus_ifc_kernel::extracted::declassify::declass_fresh,nucleus_ifc_kernel::extracted::declassify::declass_step,nucleus_ifc_kernel::extracted::declassify::value_authorized"
 
 jobs:
+  # Both required names have a single producer on every pull request.
+  # Mixed changes must run the proof even if they include unrelated files.
+  scope:
+    name: Scoped Aeneas (Rust → Lean 4) — routing decision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      relevant: ${{ steps.relevance.outputs.relevant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      # Missing ranges and unreadable diffs run the proof. A malformed
+      # scope list fails this required job.
+      - name: Determine proof scope
+        id: relevance
+        env:
+          SCOPE_PATHS: ci/scope/aeneas-ifc-scoped.paths
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: cargo run -q --locked -p ci-scope
+
   aeneas-ifc-scoped:
     name: Scoped Aeneas (Rust → Lean 4) + parity tests
+    needs: scope
+    # Out-of-scope groups still report the required context.
     runs-on: ubuntu-24.04
     timeout-minutes: 40
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
 
       # --- Rust nightly for Charon MIR extraction ---
       - name: Install Rust nightly for Charon
-        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        if: needs.scope.outputs.relevant == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.CHARON_NIGHTLY }}
           components: rustc-dev,llvm-tools-preview,rust-src
 
       - name: Rust / cargo cache (Charon target dir)
+        if: ${{ runner.environment == 'github-hosted' && (needs.scope.outputs.relevant == 'true') }}
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2.9.1
         with:
           workspaces: crates/nucleus-ifc-kernel
@@ -94,37 +132,23 @@ jobs:
       # of the real IFCLabel::join / flows_to and that GitPush requires Trusted.
       # They close the model<->code gap that the Lean theorem then builds on.
       - name: Stable toolchain (for cargo test)
-        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        if: needs.scope.outputs.relevant == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
       - name: Parity tests (extracted slice == production enforcement)
+        if: needs.scope.outputs.relevant == 'true'
         run: cargo test -p nucleus-ifc-kernel --lib extracted
 
-      # --- Aeneas prebuilt binaries (Charon + Aeneas, no OCaml build) ---
-      - name: Cache Aeneas binary
-        id: cache-aeneas-bin
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Install verified Aeneas and Charon
+        if: needs.scope.outputs.relevant == 'true'
+        uses: ./.github/actions/setup-aeneas
         with:
-          path: /tmp/aeneas-bin
-          key: aeneas-bin-${{ runner.os }}-${{ env.AENEAS_RELEASE }}
-
-      - name: Download Aeneas pre-built binaries
-        if: steps.cache-aeneas-bin.outputs.cache-hit != 'true'
-        run: |
-          gh release download "$AENEAS_RELEASE" \
-            --repo AeneasVerif/aeneas \
-            --pattern "aeneas-linux-x86_64.tar.gz" \
-            --dir /tmp
-          mkdir -p /tmp/aeneas-bin
-          tar xzf /tmp/aeneas-linux-x86_64.tar.gz -C /tmp/aeneas-bin
-        env:
-          GH_TOKEN: ${{ github.token }}
-
-      - name: Add Aeneas to PATH
-        run: echo "/tmp/aeneas-bin" >> "$GITHUB_PATH"
+          release: ${{ env.AENEAS_RELEASE }}
 
       - name: Verify tools
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           which charon && charon version
           which aeneas && aeneas -version
@@ -133,8 +157,17 @@ jobs:
       # --start-from each root walks ONLY the reachable callees, so the
       # crashing unrelated function bodies are never translated by Aeneas.
       - name: Charon scoped MIR extraction
+        if: needs.scope.outputs.relevant == 'true'
         working-directory: crates/nucleus-ifc-kernel
         run: |
+          # `charon cargo` exits 0 and emits NOTHING when cargo has nothing to
+          # recompile: on a warm target directory this extracts nothing, the
+          # regenerate-then-diff downstream finds no diff, and the gate goes
+          # GREEN having checked nothing. The only thing that forced a rebuild
+          # was `rm -rf /data/work` in ci/fly-runner/entrypoint.sh wiping the
+          # target dir every boot — a runner detail, in another file, that this
+          # gate's correctness depended on without saying so.
+          cargo clean -p nucleus-ifc-kernel
           STARTS=""
           IFS=',' read -ra ROOTS <<< "$EXTRACT_ROOTS"
           for r in "${ROOTS[@]}"; do
@@ -145,6 +178,7 @@ jobs:
           charon cargo --preset aeneas $STARTS
 
       - name: Aeneas Lean 4 translation (scoped slice)
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           mkdir -p crates/portcullis-core/lean/ci-generated-ifc
           # Charon now runs in crates/nucleus-ifc-kernel (the IFC source crate
@@ -169,6 +203,7 @@ jobs:
       # committed Lean lib keeps the stable PortcullisCoreIFC module name so it
       # does not collide with the whole-crate «PortcullisCore» lib.
       - name: Canonicalize generated-ifc from the fresh extraction
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           DST=crates/portcullis-core/lean/generated-ifc/PortcullisCoreIFC
           SRC=crates/portcullis-core/lean/ci-generated-ifc
@@ -185,6 +220,7 @@ jobs:
           echo "generated-ifc/ canonicalized from the fresh extraction; theorem builds against it."
 
       - name: Canonicalize generated-mediation from the fresh extraction
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           DST=crates/portcullis-core/lean/generated-mediation/PortcullisCoreMediation
           SRC=crates/portcullis-core/lean/ci-generated-ifc
@@ -215,6 +251,7 @@ jobs:
       # disclosed hand-edit as the two steps above: only the inter-module import
       # is retargeted so the lib names do not collide.
       - name: Canonicalize generated-egress from the fresh extraction
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           DST=crates/portcullis-core/lean/generated-egress/PortcullisCoreEgress
           SRC=crates/portcullis-core/lean/ci-generated-ifc
@@ -231,6 +268,7 @@ jobs:
           echo "generated-egress/ canonicalized from the fresh extraction; theorem builds against it."
 
       - name: Canonicalize generated-credential from the fresh extraction
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           DST=crates/portcullis-core/lean/generated-credential/PortcullisCoreCredential
           SRC=crates/portcullis-core/lean/ci-generated-ifc
@@ -260,6 +298,7 @@ jobs:
       # That is why the lake build step below gained two targets rather than this
       # being a one-line addition.
       - name: Canonicalize generated-cap-quantale from the fresh extraction
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           DST=crates/portcullis-core/lean/generated-cap-quantale/PortcullisCoreCapQuantale
           SRC=crates/portcullis-core/lean/ci-generated-ifc
@@ -280,6 +319,7 @@ jobs:
       # only the inter-module import is retargeted so the lib name does not
       # collide with the whole-crate «PortcullisCore» lib.
       - name: Canonicalize generated-identity from the fresh extraction
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           DST=crates/portcullis-core/lean/generated-identity/PortcullisCoreIdentity
           SRC=crates/portcullis-core/lean/ci-generated-ifc
@@ -299,6 +339,7 @@ jobs:
       # taxonomy. Same single disclosed hand-edit as every step above: only the
       # inter-module import is retargeted so the lib name does not collide.
       - name: Canonicalize generated-channel from the fresh extraction
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           DST=crates/portcullis-core/lean/generated-channel/PortcullisCoreChannel
           SRC=crates/portcullis-core/lean/ci-generated-ifc
@@ -321,6 +362,7 @@ jobs:
       # disclosed hand-edit as every step above: only the inter-module import is
       # retargeted so the lib name does not collide.
       - name: Canonicalize generated-declass from the fresh extraction
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           DST=crates/portcullis-core/lean/generated-declass/PortcullisCoreDeclass
           SRC=crates/portcullis-core/lean/ci-generated-ifc
@@ -337,6 +379,7 @@ jobs:
           echo "generated-declass/ canonicalized from the fresh extraction; theorem builds against it."
 
       - name: Dump FULL canonical generated defs (to develop the proof against)
+        if: needs.scope.outputs.relevant == 'true'
         run: |
           echo "CANONICAL-TYPES-START"
           cat crates/portcullis-core/lean/generated-ifc/PortcullisCoreIFC/Types.lean
@@ -345,20 +388,90 @@ jobs:
           cat crates/portcullis-core/lean/generated-ifc/PortcullisCoreIFC/Funs.lean
           echo "CANONICAL-FUNS-END"
 
-      # --- Build the theorem + capture the REAL axiom set ---
-      - name: Install elan (Lean toolchain)
-        run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-            | sh -s -- -y --no-modify-path
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-
-      - uses: coproduct-opensource/lean-mathlib-cache@9f69375ab6b89d215afa6938964e0200f15cd9ed # v1.0.1
+      # Reuse the previous run's Lake output. Lake decides freshness by content-hash
+      # traces, not mtimes, so an older .lake is sound: what changed rebuilds, the
+      # rest replays. Saved from main only (a merge-group or PR cache is visible to
+      # that ref alone). A miss or a failed restore costs time, never a verdict.
+      # Mathlib is left out: `lake exe cache get` fetches its oleans every run, and
+      # its checkout plus build is ~8 GB, most of the repository's cache quota.
+      - name: Restore Lake build output
+        id: lake-cache
+        if: needs.scope.outputs.relevant == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "5"
         with:
-          lean-project-dir: crates/portcullis-core/lean
-          build-target: PortcullisCoreIFC
-          cache-key-prefix: lean-ifc
+          path: |
+            crates/portcullis-core/lean/.lake/*
+            !crates/portcullis-core/lean/.lake/packages
+            crates/portcullis-core/lean/.lake/packages/*
+            !crates/portcullis-core/lean/.lake/packages/mathlib
+          key: lake-v1-portcullis-core-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/portcullis-core/lean/lean-toolchain', 'crates/portcullis-core/lean/lake-manifest.json', 'crates/portcullis-core/lean/lakefile.lean') }}-${{ github.job }}-${{ hashFiles('crates/portcullis-core/lean/**/*.lean', '!crates/portcullis-core/lean/.lake/**') }}
+          restore-keys: |
+            lake-v1-portcullis-core-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/portcullis-core/lean/lean-toolchain', 'crates/portcullis-core/lean/lake-manifest.json', 'crates/portcullis-core/lean/lakefile.lean') }}-${{ github.job }}-
+            lake-v1-portcullis-core-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/portcullis-core/lean/lean-toolchain', 'crates/portcullis-core/lean/lake-manifest.json', 'crates/portcullis-core/lean/lakefile.lean') }}-
 
-      - name: lake build (extracted core + theorem)
+      # --- Build the theorem + capture the REAL axiom set ---
+      - name: Hydrate Mathlib artifacts
+        if: needs.scope.outputs.relevant == 'true'
+        uses: ./.github/actions/hydrate-mathlib
+        with:
+          package: crates/portcullis-core/lean
+          dependency-source: .lake/packages/aeneas/backends/lean/Aeneas
+
+      - name: Build Lean project with cached artifacts
+        if: needs.scope.outputs.relevant == 'true'
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        env:
+          LEAN_NUM_THREADS: "4"
+        with:
+          lake-package-directory: crates/portcullis-core/lean
+          auto-config: "false"
+          build: "true"
+          test: "false"
+          lint: "false"
+          use-mathlib-cache: "false"
+          use-github-cache: "false"
+          build-args: >-
+            PortcullisCoreIFC
+            IntegrityNoninterferenceExtracted
+            ConfidentialityNoninterferenceExtracted
+            AuthorityNoninterferenceExtracted
+            DerivationNoninterferenceExtracted
+            ProvenanceNoninterferenceExtracted
+            MediationScopeExtracted
+            PortcullisCoreEgress
+            EgressConfinementExtracted
+            PortcullisCoreCredential
+            CredentialNoninterferenceExtracted
+            PortcullisCoreCapQuantale
+            CapabilityResiduatedQuantaleProofs
+            PortcullisCoreIdentity
+            IdentityMaterialNoninterferenceExtracted
+            PortcullisCoreChannel
+            ChannelAdmissionExtracted
+            PortcullisCoreDeclass
+            DeclassifySinkScopeExtracted
+
+      # Only reached when the build above succeeded, so a failed build never
+      # becomes the next run's starting point.
+      - name: Save Lake build output
+        if: ${{ needs.scope.outputs.relevant == 'true' && github.ref == 'refs/heads/main' && steps.lake-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            crates/portcullis-core/lean/.lake/*
+            !crates/portcullis-core/lean/.lake/packages
+            crates/portcullis-core/lean/.lake/packages/*
+            !crates/portcullis-core/lean/.lake/packages/mathlib
+          key: ${{ steps.lake-cache.outputs.cache-primary-key }}
+
+      - name: Replay build messages for axiom-profile checks (extracted core + theorem)
+        if: needs.scope.outputs.relevant == 'true'
         working-directory: crates/portcullis-core/lean
         # `shell: bash` is LOAD-BEARING, not style. GitHub's default `run` shell
         # is `bash -e {0}` — `-e` WITHOUT pipefail — so `lake build X | tee log`
@@ -409,18 +522,25 @@ jobs:
 
       # The #print axioms commands are in the .lean file; their output lands in
       # the build log above. Surface it explicitly and fail on a dirty axiom set.
+
       - name: Assert clean axiom set (no sorryAx / opaque axioms)
+        if: needs.scope.outputs.relevant == 'true'
         working-directory: crates/portcullis-core/lean
         shell: bash
         run: |
-          LOGS="/tmp/lake-ifc.log /tmp/lake-auth-ifc.log /tmp/lake-deriv-ifc.log /tmp/lake-prov-ifc.log /tmp/lake-mediation.log /tmp/lake-egress.log /tmp/lake-credential.log /tmp/lake-capquantale.log /tmp/lake-identity.log /tmp/lake-channel.log /tmp/lake-declass.log"
+          logs=(
+            /tmp/lake-ifc.log /tmp/lake-auth-ifc.log /tmp/lake-deriv-ifc.log
+            /tmp/lake-prov-ifc.log /tmp/lake-mediation.log /tmp/lake-egress.log
+            /tmp/lake-credential.log /tmp/lake-capquantale.log /tmp/lake-identity.log
+            /tmp/lake-channel.log /tmp/lake-declass.log
+          )
 
           # NON-VACUITY FIRST. Every check below is "the log does not contain a
           # bad string", and an EMPTY log satisfies all of them — which is
           # exactly what a failed or skipped build produces. So require positive
           # evidence that `#print axioms` actually ran before believing its
           # silence about sorryAx.
-          for log in $LOGS; do
+          for log in "${logs[@]}"; do
             if [ ! -s "$log" ]; then
               echo "ERROR: $log is missing or empty. The build did not run, so the"
               echo "axiom assertions below would pass by saying nothing."
@@ -435,16 +555,26 @@ jobs:
           done
 
           echo "=== #print axioms output (from build logs) ==="
-          for log in $LOGS; do
+          for log in "${logs[@]}"; do
             echo "--- $log ---"
             grep -nE "axioms|sorryAx|propext|Quot\.sound|Classical\.choice|External" "$log" || true
           done
 
-          if grep -qE "sorryAx|External" $LOGS; then
-            echo "ERROR: dirty axiom set — sorryAx or an opaque *External axiom is on the proof's critical path."
-            exit 1
-          fi
-          echo "No sorryAx / opaque-External axiom detected in the axiom audit."
+          grep_status=0
+          grep -qE "sorryAx|External" "${logs[@]}" || grep_status=$?
+          case "$grep_status" in
+            0)
+              echo "ERROR: dirty axiom set — sorryAx or an opaque *External axiom is on the proof's critical path."
+              exit 1
+              ;;
+            1)
+              echo "No sorryAx / opaque-External axiom detected in the axiom audit."
+              ;;
+            *)
+              echo "ERROR: could not read the axiom audit logs."
+              exit 1
+              ;;
+          esac
 
           # EVERY axiom named must be on the clean-Lean allowlist.
           #
@@ -486,12 +616,12 @@ jobs:
           #
           # Every fixture I invented for this check was single-line. The real
           # build is what found it.
-          flat=$(cat $LOGS | tr '\n' ' ')
+          flat=$(cat "${logs[@]}" | tr '\n' ' ')
 
           # SELF-CONSISTENCY, which is what would have caught the above at once:
           # the number of axiom lists EXTRACTED must equal the number PRINTED. A
           # parser that silently drops entries fails here instead of passing.
-          printed=$(grep -hc "depends on axioms" $LOGS | paste -sd+ - | bc)
+          printed=$(grep -hc "depends on axioms" "${logs[@]}" | paste -sd+ - | bc)
           extracted=$(printf '%s' "$flat" | grep -oE "depends on axioms: \[[^]]*\]" | wc -l | tr -d ' ')
           if [ "$printed" != "$extracted" ]; then
             echo "ERROR: $printed theorems printed an axiom profile but only $extracted were"
@@ -506,7 +636,7 @@ jobs:
                 | grep -vE "^($ALLOWED)$" | grep -v '^$' | sort -u || true)
           if [ -n "$bad" ]; then
             echo "ERROR: axiom(s) outside the clean set on a proof's critical path:"
-            echo "$bad" | sed 's/^/  /'
+            printf '  %s\n' "${bad//$'\n'/$'\n  '}"
             echo "Allowed: propext, Classical.choice, Quot.sound."
             echo "If one of these is genuinely intended, widening the allowlist is a"
             echo "decision to record in docs/production-delta.md, not a CI edit."
@@ -519,6 +649,7 @@ jobs:
           # above are it — pin them in a follow-up, with a real log as input.
 
       - name: Reject sorry (proof holes)
+        if: needs.scope.outputs.relevant == 'true'
         working-directory: crates/portcullis-core/lean
         run: |
           # Match `sorry`/`admit` only as actual tactic/term USAGE (preceded by

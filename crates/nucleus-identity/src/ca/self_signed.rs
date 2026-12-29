@@ -44,13 +44,14 @@ use crate::attestation::LaunchAttestation;
 use crate::ca::CaClient;
 use crate::certificate::{Certificate, PrivateKey, TrustBundle, WorkloadCertificate};
 use crate::identity::Identity;
-use crate::{oid, Error, Result};
+use crate::{Error, Result, oid};
 use async_trait::async_trait;
 use rcgen::PublicKeyData;
 use rcgen::{
     BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, SignatureAlgorithm,
 };
+use std::path::Path;
 use std::time::Duration;
 use time::{Duration as TimeDuration, OffsetDateTime};
 use x509_parser::certification_request::X509CertificationRequest;
@@ -58,14 +59,19 @@ use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::FromDer;
 use x509_parser::x509::AlgorithmIdentifier;
 
+/// Basename of the persisted root certificate, under the directory passed to
+/// [`SelfSignedCa::load_or_create`].
+const CA_CERT_FILE: &str = "ca-cert.pem";
+/// Basename of the persisted root private key, under the same directory.
+/// Written with `0o600` on Unix — see [`SelfSignedCa::persist`].
+const CA_KEY_FILE: &str = "ca-key.pem";
+
 /// A self-signed Certificate Authority for development and testing.
 pub struct SelfSignedCa {
     /// The trust domain this CA serves.
     trust_domain: String,
     /// The root CA key pair.
     root_key: KeyPair,
-    /// The root CA certificate parameters (needed for creating Issuer).
-    root_params: CertificateParams,
     /// The root certificate in our Certificate type.
     root_certificate: Certificate,
     /// Trust bundle containing just the root cert.
@@ -111,9 +117,11 @@ impl SelfSignedCa {
             .map_err(|e| Error::CaSigning(format!("invalid CA SAN: {e}")))?;
         params.subject_alt_names = vec![SanType::URI(ca_san)];
 
-        // Self-sign the certificate
+        // Self-sign the certificate. `params` is not retained afterward: signing
+        // reconstructs an `Issuer` from the persisted root cert PEM instead (see
+        // `issuer()`), which is what lets a loaded CA and a freshly created one
+        // behave identically from here on.
         let root_cert = params
-            .clone()
             .self_signed(&root_key)
             .map_err(|e| Error::CaSigning(format!("root cert generation failed: {e}")))?;
 
@@ -124,10 +132,116 @@ impl SelfSignedCa {
         Ok(Self {
             trust_domain,
             root_key,
-            root_params: params,
             root_certificate,
             trust_bundle,
         })
+    }
+
+    /// Reconstructs a CA from a previously issued root certificate and its key,
+    /// both PEM-encoded. Used by [`Self::load_or_create`] to restore a
+    /// persisted root; also usable directly by a caller that stores the pair
+    /// elsewhere (a secret manager, an HSM-backed key with an exported cert).
+    ///
+    /// The result is indistinguishable from one built by [`Self::new`]: both
+    /// derive their signing `Issuer` from `root_cert_pem` at each signing call
+    /// (see [`Self::issuer`]), so nothing downstream can tell a loaded root
+    /// from a freshly minted one.
+    pub fn from_pem(
+        trust_domain: impl Into<String>,
+        root_cert_pem: &str,
+        root_key_pem: &str,
+    ) -> Result<Self> {
+        let trust_domain = trust_domain.into();
+        let root_key = KeyPair::from_pem(root_key_pem)
+            .map_err(|e| Error::CaSigning(format!("failed to load CA root key: {e}")))?;
+        let root_certificate = Certificate::from_pem(root_cert_pem)?;
+        let trust_bundle = TrustBundle::new(vec![root_certificate.clone()]);
+
+        Ok(Self {
+            trust_domain,
+            root_key,
+            root_certificate,
+            trust_bundle,
+        })
+    }
+
+    /// Loads a CA root persisted under `dir` (`ca-cert.pem` + `ca-key.pem`), or
+    /// creates and persists a fresh one if neither file exists.
+    ///
+    /// This is the constructor a long-lived node should use instead of
+    /// [`Self::new`]. `new` mints a fresh root key on every call, so a node
+    /// that called it directly on each restart would silently invalidate every
+    /// SVID it had ever issued — the CA root is the trust anchor mTLS peers
+    /// verify against, so its identity changing is not a cosmetic detail.
+    ///
+    /// An existing-but-unreadable or partial pair (one file present, the other
+    /// missing) is a **hard error**, not a fall-through to regeneration:
+    /// silently minting a new root on a read failure would have the same
+    /// blast radius as never persisting at all, just with a log line instead
+    /// of a comment explaining why nothing worked. An operator who wants a
+    /// fresh root removes both files themselves — this function does not
+    /// second-guess that.
+    pub fn load_or_create(trust_domain: impl Into<String>, dir: &Path) -> Result<Self> {
+        let trust_domain = trust_domain.into();
+        let cert_path = dir.join(CA_CERT_FILE);
+        let key_path = dir.join(CA_KEY_FILE);
+        let cert_exists = cert_path.exists();
+        let key_exists = key_path.exists();
+
+        if cert_exists != key_exists {
+            return Err(Error::Internal(format!(
+                "CA root at {} is incomplete ({} exists={cert_exists}, {} exists={key_exists}) \
+                 — refusing to guess which file is authoritative; restore the missing file or \
+                 remove both to mint a fresh root",
+                dir.display(),
+                CA_CERT_FILE,
+                CA_KEY_FILE,
+            )));
+        }
+
+        if cert_exists {
+            let cert_pem = std::fs::read_to_string(&cert_path)?;
+            let key_pem = std::fs::read_to_string(&key_path)?;
+            return Self::from_pem(trust_domain, &cert_pem, &key_pem).map_err(|e| {
+                Error::Internal(format!(
+                    "CA root at {} is unreadable ({e}) — NOT regenerating: a fresh root would \
+                     silently invalidate every SVID this CA has issued. Remove {} and {} \
+                     yourself to mint a new one.",
+                    dir.display(),
+                    CA_CERT_FILE,
+                    CA_KEY_FILE,
+                ))
+            });
+        }
+
+        std::fs::create_dir_all(dir)?;
+        let ca = Self::new(&trust_domain)?;
+        ca.persist(&cert_path, &key_path)?;
+        Ok(ca)
+    }
+
+    /// Writes the root cert and key to the given paths, restricting the key
+    /// file to `0o600` on Unix. Called once, by [`Self::load_or_create`] on
+    /// the create path — never on the load path, so re-loading an existing
+    /// root never rewrites it.
+    fn persist(&self, cert_path: &Path, key_path: &Path) -> Result<()> {
+        std::fs::write(cert_path, self.root_cert_pem())?;
+        std::fs::write(key_path, self.root_key_pem())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
+    /// Reconstructs a signing [`rcgen::Issuer`] from the root certificate's PEM
+    /// and the root key, rather than from `CertificateParams` kept in memory.
+    /// This is what makes [`Self::from_pem`] produce a CA indistinguishable
+    /// from [`Self::new`]'s: both sign through this same reconstruction.
+    fn issuer(&self) -> Result<rcgen::Issuer<'_, &KeyPair>> {
+        rcgen::Issuer::from_ca_cert_pem(self.root_certificate.to_pem(), &self.root_key)
+            .map_err(|e| Error::CaSigning(format!("failed to reconstruct CA issuer: {e}")))
     }
 
     /// Returns the PEM-encoded root certificate.
@@ -173,10 +287,10 @@ impl SelfSignedCa {
             for ext in extensions {
                 if let ParsedExtension::SubjectAlternativeName(san) = ext {
                     for name in &san.general_names {
-                        if let GeneralName::URI(uri) = name {
-                            if uri.starts_with("spiffe://") {
-                                return Ok(uri.to_string());
-                            }
+                        if let GeneralName::URI(uri) = name
+                            && uri.starts_with("spiffe://")
+                        {
+                            return Ok(uri.to_string());
                         }
                     }
                 }
@@ -227,6 +341,73 @@ impl SelfSignedCa {
         identity: &Identity,
         ttl: Duration,
     ) -> Result<WorkloadCertificate> {
+        self.sign_csr_with_key_now(csr_pem, private_key_pem, identity, ttl)
+    }
+
+    /// Issues a certificate for `identity` from a key pair generated here.
+    ///
+    /// Synchronous: signing with this CA never waits on anything, so a caller
+    /// outside an async runtime (or inside one it may not block) need not
+    /// build one. The key never leaves the returned certificate. The checks
+    /// are [`Self::sign_csr_with_key`]'s, over a CSR made for exactly
+    /// `identity`.
+    pub fn issue(&self, identity: &Identity, ttl: Duration) -> Result<WorkloadCertificate> {
+        let (csr, private_key) = crate::CsrOptions::new(identity.to_spiffe_uri())
+            .generate()?
+            .into_parts();
+        self.sign_csr_with_key_now(&csr, &private_key, identity, ttl)
+    }
+
+    /// [`Self::issue`] for a launch the tier cannot measure: the leaf states it,
+    /// naming `tier` (OID `.1.6`, ADR 0016 D5). What a host tier issues a pod in
+    /// place of a plain certificate that read like the absence of a check.
+    pub fn issue_unmeasured(
+        &self,
+        identity: &Identity,
+        ttl: Duration,
+        tier: crate::attestation::UnmeasuredTier,
+    ) -> Result<WorkloadCertificate> {
+        let (csr, private_key) = crate::CsrOptions::new(identity.to_spiffe_uri())
+            .generate()?
+            .into_parts();
+        let ext = Self::create_unmeasured_extension(tier)?;
+        self.sign_csr_with_extensions_now(&csr, &private_key, identity, ttl, vec![ext])
+    }
+
+    /// The unmeasured-launch extension naming `tier`. Non-critical, like the
+    /// launch attestation: a relying party that does not read it sees no launch
+    /// claim, which is what an unmeasured launch is.
+    fn create_unmeasured_extension(
+        tier: crate::attestation::UnmeasuredTier,
+    ) -> Result<CustomExtension> {
+        let mut ext = CustomExtension::from_oid_content(
+            oid::OID_NUCLEUS_UNMEASURED_LAUNCH_TUPLE,
+            tier.extension_value()?,
+        );
+        ext.set_criticality(false);
+        Ok(ext)
+    }
+
+    /// The body of [`Self::sign_csr_with_key`]: nothing in it awaits.
+    fn sign_csr_with_key_now(
+        &self,
+        csr_pem: &str,
+        private_key_pem: &str,
+        identity: &Identity,
+        ttl: Duration,
+    ) -> Result<WorkloadCertificate> {
+        self.sign_csr_with_extensions_now(csr_pem, private_key_pem, identity, ttl, vec![])
+    }
+
+    /// [`Self::sign_csr_with_key_now`] with `extensions` on the leaf.
+    fn sign_csr_with_extensions_now(
+        &self,
+        csr_pem: &str,
+        private_key_pem: &str,
+        identity: &Identity,
+        ttl: Duration,
+        extensions: Vec<CustomExtension>,
+    ) -> Result<WorkloadCertificate> {
         // Validate the CSR and extract the SPIFFE URI
         let csr_spiffe_uri = self.validate_csr(csr_pem)?;
 
@@ -253,7 +434,7 @@ impl SelfSignedCa {
             .map_err(|e| Error::CaSigning(format!("failed to load private key: {e}")))?;
 
         // Sign the certificate using the workload's key pair
-        let chain = self.sign_with_keypair(&key_pair, identity, ttl)?;
+        let chain = self.sign_with_keypair_and_extensions(&key_pair, identity, ttl, extensions)?;
 
         let expiry = chain[0].not_after()?;
         let private_key = PrivateKey::from_pem(private_key_pem)?;
@@ -266,7 +447,36 @@ impl SelfSignedCa {
         ))
     }
 
+    /// A leaf this CA signs carrying exactly `extensions` (OID tuple, DER
+    /// value), each non-critical: the leaves no shipping signing path makes,
+    /// for the handshake's refusal tests (ADR 0016 D4).
+    #[cfg(test)]
+    pub(crate) fn sign_with_raw_extensions(
+        &self,
+        csr_pem: &str,
+        private_key_pem: &str,
+        identity: &Identity,
+        extensions: &[(&[u64], Vec<u8>)],
+    ) -> Result<WorkloadCertificate> {
+        let extensions = extensions
+            .iter()
+            .map(|(oid, value)| {
+                let mut ext = CustomExtension::from_oid_content(oid, value.clone());
+                ext.set_criticality(false);
+                ext
+            })
+            .collect();
+        self.sign_csr_with_extensions_now(
+            csr_pem,
+            private_key_pem,
+            identity,
+            Duration::from_secs(3600),
+            extensions,
+        )
+    }
+
     /// Signs a certificate using the provided key pair.
+    #[cfg(test)]
     fn sign_with_keypair(
         &self,
         key_pair: &KeyPair,
@@ -300,8 +510,18 @@ impl SelfSignedCa {
         params.not_before = now;
         params.not_after = now + ttl_duration;
 
-        // Set as end-entity certificate
-        params.is_ca = IsCa::NoCa;
+        // ExplicitNoCa, not NoCa. rcgen's `NoCa` OMITS the basicConstraints
+        // extension entirely; `ExplicitNoCa` emits it with `CA:FALSE`. The
+        // X.509-SVID standard says a leaf "MUST set the cA field to false",
+        // and an absent extension does not set anything.
+        //
+        // This was not a theoretical gap: the `spiffe` crate refused our SVIDs
+        // outright with `MissingX509Extension(OID(2.5.29.19))`. Our own
+        // validator did not catch it, because `is_ca()` reports false when the
+        // extension is missing — the security property held while the
+        // conformance one did not, which is exactly the kind of thing only a
+        // real client finds.
+        params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyEncipherment,
@@ -319,8 +539,9 @@ impl SelfSignedCa {
         // Add custom extensions (e.g., attestation)
         params.custom_extensions = custom_extensions;
 
-        // Create an issuer from the root CA params and key
-        let issuer = rcgen::Issuer::from_params(&self.root_params, &self.root_key);
+        // Reconstructed from the persisted root cert PEM, not from
+        // `CertificateParams` kept in memory -- see `Self::issuer`.
+        let issuer = self.issuer()?;
 
         // Sign the certificate with the workload's key pair
         let signed_cert = params
@@ -413,6 +634,7 @@ impl SelfSignedCa {
         public_key: &CsrPublicKey,
         identity: &Identity,
         ttl: Duration,
+        role: LeafRole,
     ) -> Result<Vec<Certificate>> {
         // Build certificate parameters
         let mut params = CertificateParams::new(vec![])
@@ -435,10 +657,7 @@ impl SelfSignedCa {
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyEncipherment,
         ];
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
+        params.extended_key_usages = role.extended_key_usages();
 
         // Set validity period
         let now = OffsetDateTime::now_utc();
@@ -446,8 +665,9 @@ impl SelfSignedCa {
         params.not_before = now;
         params.not_after = now + ttl_duration;
 
-        // Create an issuer from the root CA params and key
-        let issuer = rcgen::Issuer::from_params(&self.root_params, &self.root_key);
+        // Reconstructed from the persisted root cert PEM, not from
+        // `CertificateParams` kept in memory -- see `Self::issuer`.
+        let issuer = self.issuer()?;
 
         // Sign the certificate using the public key from the CSR
         let signed_cert = params
@@ -465,20 +685,66 @@ impl SelfSignedCa {
     }
 }
 
+/// Which side of a TLS handshake a leaf this CA signs may stand on.
+///
+/// A foreign-domain leaf (the federated exchange's) is a CLIENT credential and
+/// nothing else. Several node clients verify the node's server certificate by
+/// chain and EKU alone -- no hostname, no SPIFFE ID -- so a leaf carrying
+/// `ServerAuth` from this CA would pass as the node itself to every one of
+/// them. Leaving `ServerAuth` off makes webpki refuse it at all of those sites
+/// at once, rather than relying on each to remember a trust-domain check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafRole {
+    /// A workload in this CA's own trust domain: may serve and may call.
+    Local,
+    /// A principal in another trust domain: may only call.
+    Foreign,
+}
+
+impl LeafRole {
+    fn extended_key_usages(self) -> Vec<ExtendedKeyUsagePurpose> {
+        match self {
+            LeafRole::Local => vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+            LeafRole::Foreign => vec![ExtendedKeyUsagePurpose::ClientAuth],
+        }
+    }
+}
+
 /// Public key extracted from a CSR, implementing rcgen's PublicKeyData trait.
 ///
 /// This allows signing certificates using only the public key from a CSR,
 /// without requiring the corresponding private key.
+///
+/// rcgen's [`PublicKeyData::der_bytes`] is the key's BIT STRING contents, NOT
+/// the SubjectPublicKeyInfo: rcgen wraps it in an SPKI itself. Handing it the
+/// CSR's whole SPKI (`spki.raw`) wrapped it twice, and every certificate this
+/// CA signed from a CSR carried a public key no TLS stack would load
+/// (`EE_KEY_TOO_SMALL` / `X509_PUBKEY_get0: decode error`). So the only way to
+/// build one is [`CsrPublicKey::from_spki`], which takes the key bits itself.
 struct CsrPublicKey {
-    /// DER-encoded SubjectPublicKeyInfo from the CSR.
-    spki_der: Vec<u8>,
+    /// The public key's BIT STRING contents (e.g. the SEC1 point for ECDSA).
+    key_bits: Vec<u8>,
     /// The signature algorithm for this public key.
     algorithm: &'static SignatureAlgorithm,
 }
 
+impl CsrPublicKey {
+    /// The key a CSR asks to be certified, or `None` for an algorithm this CA
+    /// does not sign.
+    fn from_spki(spki: &x509_parser::x509::SubjectPublicKeyInfo<'_>) -> Option<Self> {
+        Some(Self {
+            key_bits: spki.subject_public_key.data.to_vec(),
+            algorithm: detect_algorithm(&spki.algorithm)?,
+        })
+    }
+}
+
 impl PublicKeyData for CsrPublicKey {
     fn der_bytes(&self) -> &[u8] {
-        &self.spki_der
+        &self.key_bits
     }
 
     fn algorithm(&self) -> &'static SignatureAlgorithm {
@@ -491,11 +757,11 @@ use x509_parser::oid_registry::asn1_rs::oid;
 /// Detect the rcgen SignatureAlgorithm from an x509_parser AlgorithmIdentifier.
 fn detect_algorithm(alg: &AlgorithmIdentifier<'_>) -> Option<&'static SignatureAlgorithm> {
     // Known OIDs for public key algorithms
-    let rsa_oid = oid!(1.2.840 .113549 .1 .1 .1); // RSA encryption
-    let ec_oid = oid!(1.2.840 .10045 .2 .1); // id-ecPublicKey
-    let ed25519_oid = oid!(1.3.101 .112); // Ed25519
-    let secp256r1_oid = oid!(1.2.840 .10045 .3 .1 .7); // secp256r1/prime256v1
-    let secp384r1_oid = oid!(1.3.132 .0 .34); // secp384r1
+    let rsa_oid = oid!(1.2.840.113549.1.1.1); // RSA encryption
+    let ec_oid = oid!(1.2.840.10045.2.1); // id-ecPublicKey
+    let ed25519_oid = oid!(1.3.101.112); // Ed25519
+    let secp256r1_oid = oid!(1.2.840.10045.3.1.7); // secp256r1/prime256v1
+    let secp384r1_oid = oid!(1.3.132.0.34); // secp384r1
 
     // Check for Ed25519
     if alg.algorithm == ed25519_oid {
@@ -510,14 +776,14 @@ fn detect_algorithm(alg: &AlgorithmIdentifier<'_>) -> Option<&'static SignatureA
     // Check for EC keys - need to check the curve parameter
     if alg.algorithm == ec_oid {
         // Parse parameters to determine curve
-        if let Some(params) = &alg.parameters {
-            if let Ok(curve_oid) = params.as_oid() {
-                if curve_oid == secp256r1_oid {
-                    return Some(&rcgen::PKCS_ECDSA_P256_SHA256);
-                }
-                if curve_oid == secp384r1_oid {
-                    return Some(&rcgen::PKCS_ECDSA_P384_SHA384);
-                }
+        if let Some(params) = &alg.parameters
+            && let Ok(curve_oid) = params.as_oid()
+        {
+            if curve_oid == secp256r1_oid {
+                return Some(&rcgen::PKCS_ECDSA_P256_SHA256);
+            }
+            if curve_oid == secp384r1_oid {
+                return Some(&rcgen::PKCS_ECDSA_P384_SHA384);
             }
         }
     }
@@ -588,6 +854,55 @@ impl CaClient for SelfSignedCa {
             expiry,
             identity.clone(),
         ))
+    }
+
+    async fn sign_measured_csr(
+        &self,
+        csr: &str,
+        private_key: &str,
+        identity: &Identity,
+        ttl: Duration,
+        claims: &super::MeasuredClaims<'_>,
+    ) -> Result<WorkloadCertificate> {
+        // Exhaustive, so a claim added later is not silently left off (E-1).
+        let super::MeasuredClaims {
+            attestation,
+            mediator_key_sha256,
+            launch_quote_sha256,
+            isolation_profile,
+        } = *claims;
+        let mut profile = CustomExtension::from_oid_content(
+            oid::OID_NUCLEUS_ISOLATION_PROFILE_TUPLE,
+            isolation_profile.extension_value()?,
+        );
+        // Non-critical: a verifier that predates `.1.8` (a pinned guest) must
+        // ignore it, not refuse the leaf.
+        profile.set_criticality(false);
+        let mut extensions = vec![Self::create_attestation_extension(attestation), profile];
+        if let Some(binding) = mediator_key_sha256 {
+            extensions.push(Self::create_mediation_key_binding_extension(binding));
+        }
+        if let Some(quote) = launch_quote_sha256 {
+            let mut ext = CustomExtension::from_oid_content(
+                oid::OID_NUCLEUS_LAUNCH_QUOTE_TUPLE,
+                crate::launch_quote::launch_quote_extension_value(quote),
+            );
+            ext.set_criticality(false);
+            extensions.push(ext);
+        }
+        self.sign_csr_with_extensions_now(csr, private_key, identity, ttl, extensions)
+    }
+
+    async fn sign_unmeasured_csr(
+        &self,
+        csr: &str,
+        private_key: &str,
+        identity: &Identity,
+        ttl: Duration,
+        tier: crate::attestation::UnmeasuredTier,
+    ) -> Result<WorkloadCertificate> {
+        let ext = Self::create_unmeasured_extension(tier)?;
+        self.sign_csr_with_extensions_now(csr, private_key, identity, ttl, vec![ext])
     }
 
     async fn sign_fused_csr(
@@ -714,22 +1029,12 @@ impl CaClient for SelfSignedCa {
 
         // Extract the SubjectPublicKeyInfo from the CSR
         let csr_info = &parsed_csr.certification_request_info;
-        let spki = &csr_info.subject_pki;
-        let spki_der = spki.raw.to_vec();
-
-        // Detect the algorithm from the CSR's public key
-        let algorithm = detect_algorithm(&spki.algorithm).ok_or_else(|| {
+        let public_key = CsrPublicKey::from_spki(&csr_info.subject_pki).ok_or_else(|| {
             Error::CaSigning("unsupported public key algorithm in CSR".to_string())
         })?;
 
-        // Create a wrapper that implements PublicKeyData
-        let public_key = CsrPublicKey {
-            spki_der,
-            algorithm,
-        };
-
         // Sign using the public key from the CSR
-        let chain = self.sign_with_public_key(&public_key, identity, ttl)?;
+        let chain = self.sign_with_public_key(&public_key, identity, ttl, LeafRole::Local)?;
 
         // Convert certificate chain to PEM
         let pem = chain
@@ -739,6 +1044,43 @@ impl CaClient for SelfSignedCa {
             .join("\n");
 
         Ok(pem)
+    }
+
+    async fn sign_csr_for_foreign_trust_domain(
+        &self,
+        csr: &str,
+        identity: &Identity,
+        ttl: Duration,
+    ) -> Result<String> {
+        // Disjoint from `sign_csr_only` by construction: see the trait docs.
+        if identity.trust_domain() == self.trust_domain {
+            return Err(Error::TrustDomainMismatch {
+                expected: "a trust domain other than this CA's own".to_string(),
+                actual: identity.trust_domain().to_string(),
+            });
+        }
+        let csr_der = Self::pem_to_der(csr, "CERTIFICATE REQUEST")?;
+        let requested = crate::certificate::spiffe_uri_from_csr_der(&csr_der)?;
+        if requested != identity.to_spiffe_uri() {
+            return Err(Error::VerificationFailed(
+                "CSR SPIFFE URI is not the identity being issued".to_string(),
+            ));
+        }
+        let (_, parsed_csr) = X509CertificationRequest::from_der(&csr_der)
+            .map_err(|e| Error::CsrGeneration(format!("failed to parse CSR: {e}")))?;
+        // The same extraction `sign_csr_only` uses (#3029): the key's BIT
+        // STRING, not the whole SPKI, which rcgen would wrap a second time.
+        let public_key =
+            CsrPublicKey::from_spki(&parsed_csr.certification_request_info.subject_pki)
+                .ok_or_else(|| {
+                    Error::CaSigning("unsupported public key algorithm in CSR".to_string())
+                })?;
+        let chain = self.sign_with_public_key(&public_key, identity, ttl, LeafRole::Foreign)?;
+        Ok(chain
+            .iter()
+            .map(|c| c.to_pem())
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     fn trust_bundle(&self) -> &TrustBundle {
@@ -818,6 +1160,40 @@ mod tests {
 
         // Verify the certificate uses the workload's own key (no key escrow)
         assert_eq!(cert.private_key_pem(), cert_sign.private_key());
+    }
+
+    /// The certificate `sign_csr_only` issues carries the CSR's key, byte for
+    /// byte, in a SubjectPublicKeyInfo a verifier can parse. Every other CSR test
+    /// checks the SAN; none read the key back, which is how a doubly wrapped
+    /// SPKI shipped.
+    #[tokio::test]
+    async fn a_csr_signed_certificate_carries_the_csrs_key_unwrapped() {
+        use x509_parser::prelude::FromDer as _;
+        let ca = SelfSignedCa::new("nucleus.local").unwrap();
+        let identity = Identity::new("nucleus.local", "default", "csr-only");
+        let request = crate::CsrOptions::new(identity.to_spiffe_uri())
+            .generate()
+            .unwrap();
+
+        let chain = ca
+            .sign_csr_only(request.csr(), &identity, Duration::from_secs(300))
+            .await
+            .unwrap();
+
+        let csr_der = SelfSignedCa::pem_to_der(request.csr(), "CERTIFICATE REQUEST").unwrap();
+        let (_, csr) = X509CertificationRequest::from_der(&csr_der).unwrap();
+        let leaf_der = SelfSignedCa::pem_to_der(&chain, "CERTIFICATE").unwrap();
+        let (_, leaf) = x509_parser::certificate::X509Certificate::from_der(&leaf_der).unwrap();
+
+        let issued = leaf.public_key();
+        assert_eq!(
+            issued.raw, csr.certification_request_info.subject_pki.raw,
+            "the issued SPKI is not the CSR's SPKI"
+        );
+        assert!(
+            issued.parsed().is_ok(),
+            "the issued public key does not parse"
+        );
     }
 
     #[tokio::test]
@@ -1085,7 +1461,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sign_fused_csr_embeds_fingerprint() {
-        use crate::attestation::{extract_permission_fingerprint, LaunchAttestation};
+        use crate::attestation::{LaunchAttestation, extract_permission_fingerprint};
 
         let ca = SelfSignedCa::new("nucleus.local").unwrap();
         let identity = Identity::new("nucleus.local", "default", "fused-agent");
@@ -1155,7 +1531,7 @@ mod tests {
     #[tokio::test]
     async fn a_mediator_key_binding_extension_is_surfaced_by_the_verifier() {
         use crate::assurance::{SelfMeasuredBackend, SvidAttestationBackend};
-        use crate::attestation::{extract_mediation_key_binding, AttestationRequirements};
+        use crate::attestation::{AttestationRequirements, extract_mediation_key_binding};
 
         let ca = SelfSignedCa::new("nucleus.local").unwrap();
         let identity = Identity::new("nucleus.local", "default", "mediator-agent");
@@ -1183,12 +1559,12 @@ mod tests {
             Some(binding),
             "the binding must be extractable straight from the leaf DER"
         );
-        let va = SelfMeasuredBackend
+        let va = SelfMeasuredBackend::new(ca.trust_bundle().clone())
             .verify_svid(leaf.to_pem(), &AttestationRequirements::any(), true)
             .unwrap()
             .expect("an attested leaf verifies");
         assert_eq!(
-            va.subject_key_sha256,
+            va.subject_key_sha256(),
             Some(binding),
             "the verifier must surface the bound key as subject_key_sha256"
         );
@@ -1201,7 +1577,7 @@ mod tests {
     #[tokio::test]
     async fn sign_attested_and_bound_csr_embeds_a_verifiable_binding() {
         use crate::assurance::{SelfMeasuredBackend, SvidAttestationBackend};
-        use crate::attestation::{extract_mediation_key_binding, AttestationRequirements};
+        use crate::attestation::{AttestationRequirements, extract_mediation_key_binding};
         use crate::ca::CaClient;
 
         let ca = SelfSignedCa::new("nucleus.local").unwrap();
@@ -1228,11 +1604,11 @@ mod tests {
             extract_mediation_key_binding(cert.leaf().der()),
             Some(binding)
         );
-        let va = SelfMeasuredBackend
+        let va = SelfMeasuredBackend::new(ca.trust_bundle().clone())
             .verify_svid(cert.leaf().to_pem(), &AttestationRequirements::any(), true)
             .unwrap()
             .expect("attested");
-        assert_eq!(va.subject_key_sha256, Some(binding));
+        assert_eq!(va.subject_key_sha256(), Some(binding));
     }
 
     /// The control: an attested SVID WITHOUT the binding extension surfaces
@@ -1260,11 +1636,11 @@ mod tests {
             )
             .unwrap();
 
-        let va = SelfMeasuredBackend
+        let va = SelfMeasuredBackend::new(ca.trust_bundle().clone())
             .verify_svid(chain[0].to_pem(), &AttestationRequirements::any(), true)
             .unwrap()
             .expect("an attested leaf verifies");
-        assert_eq!(va.subject_key_sha256, None);
+        assert_eq!(va.subject_key_sha256(), None);
     }
 
     #[test]
@@ -1283,5 +1659,222 @@ mod tests {
         let content = ext.content();
         assert!(!content.is_empty());
         assert_eq!(content[0], 0x30, "DER should start with SEQUENCE tag");
+    }
+
+    /// Persistence module. This is the property the whole change exists for:
+    /// a node that restarts must keep signing SVIDs under the SAME root, or
+    /// mTLS peers that cached the old root reject the new one silently on
+    /// every subsequent restart — the failure mode described in
+    /// `SelfSignedCa::load_or_create`'s doc comment.
+    mod persistence {
+        use super::*;
+
+        /// The property that matters: a CA loaded back from disk signs
+        /// certificates a client trusting the FIRST instance's root still
+        /// accepts. Comparing PEM equality would only prove serialization
+        /// round-trips; this proves the two instances are the same trust
+        /// anchor, by running the SAME webpki chain verification a real mTLS
+        /// peer would (`did_builder::verify_svid_chain`) against a trust
+        /// bundle built from the pre-reload instance's root.
+        #[tokio::test]
+        async fn a_reloaded_ca_signs_under_the_same_root() {
+            let dir = tempfile::tempdir().unwrap();
+
+            let first = SelfSignedCa::load_or_create("nucleus.local", dir.path()).unwrap();
+            let first_root_pem = first.root_cert_pem();
+            let first_bundle =
+                TrustBundle::new(vec![Certificate::from_pem(&first_root_pem).unwrap()]);
+
+            let second = SelfSignedCa::load_or_create("nucleus.local", dir.path()).unwrap();
+            assert_eq!(
+                second.root_cert_pem(),
+                first_root_pem,
+                "second load_or_create must return the SAME root, not mint a new one"
+            );
+
+            // Sign with the reloaded instance, verify against the trust bundle
+            // built from the ORIGINAL (pre-reload) instance's root -- proving
+            // they are the same anchor, not merely two instances with
+            // identical-looking PEM.
+            let identity = Identity::new("nucleus.local", "default", "reloaded-signer");
+            let cert_sign = crate::CsrOptions::new(identity.to_spiffe_uri())
+                .generate()
+                .unwrap();
+            let key_pair = KeyPair::from_pem(cert_sign.private_key()).unwrap();
+            let chain = second
+                .sign_with_keypair(&key_pair, &identity, Duration::from_secs(3600))
+                .unwrap();
+
+            crate::did_builder::verify_svid_chain(&chain[0], &first_bundle)
+                .expect("a cert signed after reload must verify against the pre-reload bundle");
+        }
+
+        /// A partial pair (cert present, key deleted -- or vice versa) is a
+        /// hard error, not a silent fresh mint. Simulates a crash or a manual
+        /// mistake mid-rotation.
+        #[test]
+        fn a_partial_pair_is_refused_not_regenerated() {
+            let dir = tempfile::tempdir().unwrap();
+            let ca = SelfSignedCa::load_or_create("nucleus.local", dir.path()).unwrap();
+            drop(ca);
+
+            std::fs::remove_file(dir.path().join(CA_KEY_FILE)).unwrap();
+            assert!(dir.path().join(CA_CERT_FILE).exists());
+
+            let err = SelfSignedCa::load_or_create("nucleus.local", dir.path())
+                .expect_err("a cert with no matching key must not silently mint a fresh root");
+            assert!(
+                err.to_string().contains("incomplete"),
+                "unexpected error: {err}"
+            );
+        }
+
+        /// A corrupt key file is also a hard error, not a fall-through to
+        /// regeneration -- the failure mode this whole module exists to close.
+        #[test]
+        fn a_corrupt_key_file_is_refused_not_regenerated() {
+            let dir = tempfile::tempdir().unwrap();
+            let ca = SelfSignedCa::load_or_create("nucleus.local", dir.path()).unwrap();
+            let original_root = ca.root_cert_pem();
+            drop(ca);
+
+            std::fs::write(dir.path().join(CA_KEY_FILE), b"not a key").unwrap();
+
+            let err = SelfSignedCa::load_or_create("nucleus.local", dir.path())
+                .expect_err("a corrupt key file must not silently mint a fresh root");
+            assert!(
+                err.to_string().contains("NOT regenerating"),
+                "unexpected error: {err}"
+            );
+
+            // And the untouched cert file proves nothing was overwritten as a
+            // side effect of the failed load attempt.
+            let cert_on_disk = std::fs::read_to_string(dir.path().join(CA_CERT_FILE)).unwrap();
+            assert_eq!(cert_on_disk, original_root);
+        }
+
+        /// The key file lands with owner-only permissions.
+        #[cfg(unix)]
+        #[test]
+        fn the_persisted_key_file_is_owner_only() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let _ca = SelfSignedCa::load_or_create("nucleus.local", dir.path()).unwrap();
+
+            let mode = std::fs::metadata(dir.path().join(CA_KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "key file mode was {mode:o}");
+        }
+    }
+
+    /// The federated exchange's signer: a foreign-domain identity is issued
+    /// when the CSR asks for exactly it, and never for this CA's own domain.
+    #[tokio::test]
+    async fn a_foreign_trust_domain_is_issued_only_what_its_csr_names() {
+        let ca = SelfSignedCa::new("node.local").unwrap();
+        let ttl = Duration::from_secs(300);
+        let principal = Identity::new("tenant.example", "rt", "alice");
+
+        let csr = crate::CsrOptions::new(principal.to_spiffe_uri())
+            .generate()
+            .unwrap();
+        let pem = ca
+            .sign_csr_for_foreign_trust_domain(csr.csr(), &principal, ttl)
+            .await
+            .expect("the named identity is issued");
+        let leaf = crate::certificate::Certificate::from_pem(&pem).unwrap();
+        assert_eq!(
+            crate::spiffe_uri_from_svid(leaf.der()).unwrap(),
+            principal.to_spiffe_uri()
+        );
+
+        // A CSR for someone else is refused, not re-labelled.
+        let bob = crate::CsrOptions::new("spiffe://tenant.example/ns/rt/sa/bob")
+            .generate()
+            .unwrap();
+        assert!(
+            ca.sign_csr_for_foreign_trust_domain(bob.csr(), &principal, ttl)
+                .await
+                .is_err()
+        );
+
+        // This CA's own domain never goes through the federated door.
+        let own = Identity::new("node.local", "system", "cli");
+        let own_csr = crate::CsrOptions::new(own.to_spiffe_uri())
+            .generate()
+            .unwrap();
+        assert!(
+            ca.sign_csr_for_foreign_trust_domain(own_csr.csr(), &own, ttl)
+                .await
+                .is_err()
+        );
+    }
+
+    /// A foreign-domain leaf may call the node and may never stand in for it.
+    ///
+    /// The clients this protects verify the node's server certificate by chain
+    /// and EKU only (`tls_certs_only` + `danger_accept_invalid_hostnames`), so
+    /// the whole defence is webpki's server-usage check refusing the leaf. The
+    /// control is the SAME leaf passing the client-usage check, and a local
+    /// leaf passing the server one: without them a broken chain would read as
+    /// the EKU doing its job.
+    #[tokio::test]
+    async fn a_foreign_leaf_is_refused_as_a_server_and_accepted_as_a_client() {
+        use rustls::pki_types::{CertificateDer, UnixTime};
+        use webpki::{EndEntityCert, KeyUsage};
+
+        let ca = SelfSignedCa::new("node.local").unwrap();
+        let ttl = Duration::from_secs(300);
+        let anchor_der = CertificateDer::from(ca.root_certificate.der().to_vec());
+        let anchors = [webpki::anchor_from_trusted_cert(&anchor_der)
+            .unwrap()
+            .to_owned()];
+        let verify = |pem: &str, usage: KeyUsage| {
+            let leaf = crate::certificate::Certificate::from_pem(pem).unwrap();
+            let der = CertificateDer::from(leaf.der().to_vec());
+            EndEntityCert::try_from(&der)
+                .unwrap()
+                .verify_for_usage(
+                    webpki::ALL_VERIFICATION_ALGS,
+                    &anchors,
+                    &[],
+                    UnixTime::now(), // Sample after issuance, even across a second boundary.
+                    usage,
+                    None,
+                    None,
+                )
+                .map(|_| ())
+        };
+
+        let tenant = Identity::new("tenant.example", "rt", "alice");
+        let csr = crate::CsrOptions::new(tenant.to_spiffe_uri())
+            .generate()
+            .unwrap();
+        let foreign = ca
+            .sign_csr_for_foreign_trust_domain(csr.csr(), &tenant, ttl)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                verify(&foreign, KeyUsage::server_auth()),
+                Err(webpki::Error::RequiredEkuNotFoundContext(_))
+            ),
+            "a tenant's leaf must not verify as a server: {:?}",
+            verify(&foreign, KeyUsage::server_auth())
+        );
+        verify(&foreign, KeyUsage::client_auth()).expect("it still authenticates as a client");
+
+        let local = Identity::new("node.local", "pods", "p1");
+        let local_csr = crate::CsrOptions::new(local.to_spiffe_uri())
+            .generate()
+            .unwrap();
+        let local_pem = ca
+            .sign_csr_only(local_csr.csr(), &local, ttl)
+            .await
+            .unwrap();
+        verify(&local_pem, KeyUsage::server_auth()).expect("a local leaf still serves");
     }
 }

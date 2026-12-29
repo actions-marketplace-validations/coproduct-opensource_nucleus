@@ -59,7 +59,7 @@ Nucleus interposes a Firecracker microVM between the AI agent and tool execution
 │         ▼                                                        │
 │  ┌─────────────────────────────────────────────────────────────┐│
 │  │  nucleus-node                                                ││
-│  │  ├── HMAC-SHA256 signature verification                     ││
+│  │  ├── mTLS client-identity verification                      ││
 │  │  ├── Lattice-guard permission check                         ││
 │  │  └── Approval token validation                              ││
 │  └─────────────────────────────────────────────────────────────┘│
@@ -96,13 +96,10 @@ Nucleus interposes a Firecracker microVM between the AI agent and tool execution
 
 ### Step 1: Install Nucleus
 
-```bash
-# From source
-git clone https://github.com/coproduct-opensource/nucleus
-cd nucleus
-cargo install --path crates/nucleus-node
-cargo install --path crates/nucleus-cli
+Install the CLI as described in the canonical
+[install section](../runtime-reference.md#install). `nucleus setup` installs the node.
 
+```bash
 # Setup (generates secrets, configures VM)
 nucleus setup
 nucleus doctor  # Verify installation
@@ -185,7 +182,7 @@ openclaw exec "curl http://evil.com/exfil"
 |-----------|-----------|
 | **Filesystem isolation** | Firecracker VM with mapped `/workspace` only |
 | **Network isolation** | Linux network namespace, iptables egress rules |
-| **Request authenticity** | HMAC-SHA256 signing of all requests |
+| **Request authenticity** | mTLS client identity, or a kernel-verified vsock / Unix-socket peer |
 | **Approval audit** | Cryptographically chained audit log |
 | **Secret protection** | Credentials in macOS Keychain, never in VM |
 | ** Uninhabitable state detection** | Lattice-guard alerts on dangerous combinations |

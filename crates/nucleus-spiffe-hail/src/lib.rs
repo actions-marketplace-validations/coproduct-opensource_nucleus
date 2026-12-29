@@ -154,6 +154,11 @@ pub fn authenticate_hail(
     min_assurance: AssuranceLevel,
 ) -> Result<VerifiedPeer> {
     let (svid_id, passport_pk, leaf_der) = verify_svid_chain(&hail.svid_chain_pem, trust_bundle)?;
+    // The launch decision every mTLS acceptor runs at its handshake (ADR 0016
+    // D4): an eval-cell SVID with no verified launch, or a standard SVID whose
+    // launch does not verify, is refused whatever `min_assurance` asks for.
+    nucleus_identity::admit_peer_launch(&leaf_der, &[], trust_bundle)
+        .map_err(|e| anyhow!("peer launch refused: {e}"))?;
     if svid_id != requested_spiffe_id {
         bail!("SVID is for {svid_id}, not the requested {requested_spiffe_id}");
     }
@@ -171,7 +176,7 @@ pub fn authenticate_hail(
 
     let attestation = if min_assurance > AssuranceLevel::L0Bearer {
         // Require a verifiable software attestation (fail-closed) as the launch base,
-        let attestation = SelfMeasuredBackend
+        let attestation = SelfMeasuredBackend::new(trust_bundle.clone())
             .verify_svid(&hail.svid_chain_pem, &AttestationRequirements::any(), true)
             .map_err(|e| anyhow!("attestation required but not verified: {e}"))?;
         // then raise the level by any TPM residency evidence and enforce the floor.
@@ -260,19 +265,10 @@ fn verify_svid_chain(
         bail!("SVID leaf is not signed by any trusted CA root");
     }
 
-    let spiffe_id = leaf
-        .subject_alternative_name()
-        .ok()
-        .flatten()
-        .and_then(|san| {
-            san.value.general_names.iter().find_map(|gn| match gn {
-                x509_parser::extensions::GeneralName::URI(u) if u.starts_with("spiffe://") => {
-                    Some(u.to_string())
-                }
-                _ => None,
-            })
-        })
-        .ok_or_else(|| anyhow!("SVID has no spiffe:// URI SAN"))?;
+    // One validator for the whole repo. The find_map this replaced returned the
+    // first `spiffe://` SAN, so a multi-identity certificate was accepted.
+    let spiffe_id = nucleus_identity::spiffe_uri_from_parsed_svid(&leaf)
+        .map_err(|e| anyhow!("not a valid X.509-SVID: {e}"))?;
 
     // The leaf's ed25519 public key is the trailing 32 bytes of its SPKI.
     let raw = leaf.public_key().raw;
@@ -363,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn authenticates_a_bound_svid() {
         let ca = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, sk) = mint(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, sk) = mint(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
         let node = [11u8; 32];
         let peer = authenticate_hail(
             &hail(&chain, node, &id, &sk),
@@ -383,7 +379,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_binding_for_a_different_node() {
         let ca = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, sk) = mint(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, sk) = mint(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
         let h = hail(&chain, [11u8; 32], &id, &sk);
         let err = authenticate_hail(
             &h,
@@ -400,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_an_svid_for_the_wrong_principal() {
         let ca = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, sk) = mint(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, sk) = mint(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
         let node = [11u8; 32];
         let err = authenticate_hail(
             &hail(&chain, node, &id, &sk),
@@ -418,7 +414,7 @@ mod tests {
     async fn rejects_an_svid_not_signed_by_the_trusted_ca() {
         let ca = SelfSignedCa::new("demo").unwrap();
         let stranger = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, sk) = mint(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, sk) = mint(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
         let node = [11u8; 32];
         let err = authenticate_hail(
             &hail(&chain, node, &id, &sk),
@@ -435,7 +431,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_binding_not_signed_by_the_passport() {
         let ca = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, _sk) = mint(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, _sk) = mint(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
         let node = [11u8; 32];
         let forger = SigningKey::from_bytes(&[9u8; 32]);
         let err = authenticate_hail(
@@ -453,7 +449,7 @@ mod tests {
     #[tokio::test]
     async fn an_l1_floor_fails_closed_on_a_plain_svid() {
         let ca = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, sk) = mint(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, sk) = mint(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
         let node = [11u8; 32];
         let err = authenticate_hail(
             &hail(&chain, node, &id, &sk),
@@ -471,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn an_l1_floor_admits_an_attested_svid() {
         let ca = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, sk) = mint_attested(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, sk) = mint_attested(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
         let node = [11u8; 32];
         let peer = authenticate_hail(
             &hail(&chain, node, &id, &sk),
@@ -492,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn an_l2_floor_refuses_a_merely_software_attested_svid() {
         let ca = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, sk) = mint_attested(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, sk) = mint_attested(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
         let node = [11u8; 32];
         let err = authenticate_hail(
             &hail(&chain, node, &id, &sk),
@@ -516,9 +512,9 @@ mod tests {
     async fn end_to_end_call_over_iroh() -> Result<()> {
         use iroh::{endpoint::presets, protocol::Router, SecretKey};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = nucleus_tls_provider::ring_provider().install_default();
         let ca = SelfSignedCa::new("demo").unwrap();
-        let (chain, id, sk) = mint(&ca, "spiffe://demo/agent-x").await;
+        let (chain, id, sk) = mint(&ca, "spiffe://demo/ns/default/sa/agent-x").await;
 
         let node_secret = SecretKey::from_bytes(&[11u8; 32]);
         let node_id = *node_secret.public().as_bytes();

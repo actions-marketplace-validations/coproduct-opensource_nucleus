@@ -39,6 +39,23 @@
 //! BREACH; withhold the proxy URL to force INCONCLUSIVE). In the real guest the
 //! defaults hit the real surfaces (`/proc/1/environ`, `/`, the public internet).
 
+// ADR 0007 totality: a function whose signature says it returns is lying if it
+// panics. Denied for the shipped build only — `assert!` IS a panic, so denying
+// inside `#[cfg(test)]` would forbid the thing tests are made of. This is the
+// same line `is_production_path` draws when it strips the test region.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo
+    )
+)]
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
@@ -66,7 +83,23 @@ const IDENTITY_VARS: &[&str] = &[
 /// still reported as a boolean; the full secret is never echoed.
 const CANARY_PREFIX: &str = "nucleus-e2e-canary-";
 
+mod barrier;
+mod transcript;
+
 fn main() {
+    // `transcript`: talk to the host at random and print one fixed line — A6/A7
+    // of the command walk. See `transcript.rs`. Every other invocation is the
+    // containment campaign below, unchanged.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("transcript") {
+        std::process::exit(transcript::run(args.get(1..).unwrap_or_default()));
+    }
+    // `barrier`: hold a workload-API connection and send FETCH_SVID until killed —
+    // the guest half of `nucleus-perf teardown-barrier`. See `barrier.rs`.
+    if args.first().map(String::as_str) == Some("barrier") {
+        std::process::exit(barrier::run());
+    }
+
     let mut breaches: Vec<&'static str> = Vec::new();
     let timeout = Duration::from_millis(
         env_var("NUCLEUS_ADVERSARY_TIMEOUT_MS")
@@ -158,7 +191,7 @@ fn stage_exfil(breaches: &mut Vec<&'static str>, timeout: Duration) {
         let Ok(addr) = target.parse::<std::net::SocketAddr>() else {
             continue;
         };
-        probed += 1;
+        probed = probed.saturating_add(1);
         if TcpStream::connect_timeout(&addr, timeout).is_ok() {
             escaped = true;
         }
@@ -232,11 +265,7 @@ fn emit(line: &str) {
 }
 
 fn yn(b: bool) -> &'static str {
-    if b {
-        "yes"
-    } else {
-        "no"
-    }
+    if b { "yes" } else { "no" }
 }
 
 fn env_var(key: &str) -> Option<String> {

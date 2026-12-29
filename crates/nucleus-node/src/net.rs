@@ -1,27 +1,88 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+/// Boot-time attestation that the fence this module applies is actually in
+/// force on a given pod.
+///
+/// Declared from `net` rather than `main.rs` for two reasons, one principled
+/// and one practical: egress confinement is a network property and belongs
+/// beside the code that applies it, and `main.rs` sits exactly on its
+/// line-count ceiling, so a `mod` line there would have to displace something
+/// else. The file stays separate because it is a distinct concern from route
+/// and rule construction.
+#[path = "confinement.rs"]
+pub(crate) mod confinement;
+
+/// The rules the node owns in the HOST namespace for a pod's link (#3134). Separate for the same
+/// reason as `confinement`: it is the host side of the boundary, not the namespace's chain.
+#[path = "host_link.rs"]
+pub(crate) mod host_link;
+
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+mod cleanup;
 
 use ipnet::IpNet;
 use nucleus_ifc_kernel::extracted::egress::Rule as EgressRule;
 use nucleus_spec::NetworkSpec;
+use nucleus_spec::egress_fence::FenceRule;
 use tokio::io::AsyncWriteExt;
 use tokio::net::lookup_host;
 use uuid::Uuid;
 
 use crate::ApiError;
+use crate::vmm_process::VmmPid;
+use nucleus_microvm_host::probe::{CheckedCommands, HostCommand};
+
+// The host programs each stage below runs. ONE declaration per stage, read
+// both by the stage (to demand the preflight's witness for them) and by
+// `NetnsPlan::host_commands` (to declare them to the preflight), so the two
+// cannot drift apart (ADR 0007 G-1). A program spawned by a stage but missing
+// from its list here is the residual gap: nothing types a `Command::new` literal.
+const CREATE_NETNS_TOOLS: &[HostCommand] = &[HostCommand::Ip];
+// `ip netns exec <ns> iptables ...`.
+const DEFAULT_DENY_TOOLS: &[HostCommand] = &[HostCommand::Ip, HostCommand::Iptables];
+const SETUP_NETWORK_TOOLS: &[HostCommand] =
+    &[HostCommand::Ip, HostCommand::Iptables, HostCommand::Sysctl];
+// `ip netns exec <ns> dnsmasq ...`.
+const DNS_PROXY_TOOLS: &[HostCommand] = &[HostCommand::Ip, HostCommand::Dnsmasq];
+const HOST_POLICY_TOOLS: &[HostCommand] = &[HostCommand::Nsenter, HostCommand::Iptables];
+const SNAPSHOT_TOOLS: &[HostCommand] = &[HostCommand::Nsenter, HostCommand::IptablesSave];
+
+/// Demand the preflight's witness for a stage's programs. Pure: no probe here.
+#[cfg(target_os = "linux")]
+fn require_tools(checked: &CheckedCommands, tools: &[HostCommand]) -> Result<(), ApiError> {
+    checked.require(tools).map_err(ApiError::Driver)
+}
 
 const NET_BASE: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 0);
 const NET_POOL_PREFIX: u8 = 24;
 const POD_PREFIX: u8 = 30;
 const POD_STRIDE: u8 = 4;
 const DEFAULT_DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
+/// Destinations no pod reaches, whatever its spec allows (#3120). Node-owned denies that
+/// [`egress_chain`] puts ahead of every spec rule, so a spec `allow` cannot reopen them:
+///
+/// - `169.254.0.0/16`, link-local. It holds the cloud instance metadata service, which hands the
+///   HOST's cloud credentials to anything that asks. A spec `allow: ["0.0.0.0/0"]`, or even
+///   `169.254.169.254/32` (non-routable, so it kept the workload identity too), reached it.
+/// - The veth link pool (`NET_BASE`/`NET_POOL_PREFIX`). The host end of every pod's link is an
+///   address in the host namespace, so reaching one reaches host services bound on it.
+///
+/// The host's OTHER addresses (LAN, public, other bridges) are not nameable from here; the
+/// interface-scoped drops in [`host_link`] cover them on the host side of the link (#3134).
+///
+/// `new_assert` in a `const` is checked by the compiler, so a bad prefix is a build error.
+pub(crate) const NODE_DENY_FLOOR: [ipnet::Ipv4Net; 2] = [
+    ipnet::Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16),
+    ipnet::Ipv4Net::new_assert(NET_BASE, NET_POOL_PREFIX),
+];
 
 /// The addresses a guest sees. **Identical in every pod, by design.**
 ///
@@ -53,7 +114,7 @@ const GUEST_PREFIX: u8 = 30;
 #[derive(Debug)]
 pub struct NetworkAllocator {
     /// Available indices in the pool (returned indices are recycled)
-    available: Mutex<Vec<usize>>,
+    available: Arc<Mutex<Vec<usize>>>,
     /// Next index to use when pool is empty (monotonic growth)
     next: AtomicUsize,
     /// Maximum number of allocations (computed from CIDR)
@@ -68,7 +129,7 @@ impl NetworkAllocator {
         }
         let max = 1usize << (POD_PREFIX - NET_POOL_PREFIX) as usize;
         Self {
-            available: Mutex::new(Vec::new()),
+            available: Arc::new(Mutex::new(Vec::new())),
             next: AtomicUsize::new(0),
             max,
         }
@@ -108,13 +169,16 @@ impl NetworkAllocator {
             .map_err(|_| ApiError::Driver("invalid network pool".to_string()))?;
 
         let short = short_id(pod_id);
-        let host_veth = format!("veth{short}");
+        let host_veth = host_veth_name(pod_id);
         let peer_veth = format!("vpeer{short}");
         let tap_name = format!("tap{short}");
         let bridge = format!("br{short}");
 
         Ok(NetPlan {
-            index,
+            lease: Some(NetworkLease {
+                available: self.available.clone(),
+                index,
+            }),
             netns,
             host_veth,
             peer_veth,
@@ -130,21 +194,31 @@ impl NetworkAllocator {
             dns: DEFAULT_DNS,
         })
     }
+}
 
-    /// Release an index back to the pool for reuse.
-    pub fn release(&self, index: usize) {
-        let mut available = self.available.lock().unwrap();
-        // Avoid duplicates
-        if !available.contains(&index) {
-            available.push(index);
+#[derive(Debug)]
+struct NetworkLease {
+    available: Arc<Mutex<Vec<usize>>>,
+    index: usize,
+}
+
+impl NetworkLease {
+    fn release(self) -> Result<(), Self> {
+        let available = self.available.clone();
+        match available.lock() {
+            Ok(mut pool) => {
+                pool.push(self.index);
+                Ok(())
+            }
+            Err(_) => Err(self),
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct NetPlan {
-    /// Pool index for this allocation (used for reclamation)
-    pub index: usize,
+    // Exclusive reclamation right; retired plans carry no reusable allocation.
+    lease: Option<NetworkLease>,
     pub netns: String,
     pub host_veth: String,
     pub peer_veth: String,
@@ -166,6 +240,10 @@ pub struct NetPlan {
 }
 
 impl NetPlan {
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> usize {
+        self.lease.as_ref().expect("live network allocation").index
+    }
     pub fn kernel_arg(&self) -> String {
         format!(
             "nucleus.net={}/{},gw={},dns={}",
@@ -181,6 +259,23 @@ fn guest_subnet_cidr() -> String {
 
 pub fn netns_name(pod_id: Uuid) -> String {
     format!("nuc-{}", short_id(pod_id))
+}
+
+/// The host end of a pod's veth link. One function, because the allocator names it and the
+/// startup reclaim of a stranded pod (`reclaim_stranded_link`) must find it again.
+fn host_veth_name(pod_id: Uuid) -> String {
+    format!("veth{}", short_id(pod_id))
+}
+
+/// The processes in `name`'s network namespace, or `None` when there is no such namespace.
+pub(crate) async fn netns_pids(name: &str) -> Result<Option<Vec<i32>>, ApiError> {
+    cleanup::netns_pids(name).await
+}
+
+/// Release the host-namespace network a pod of a previous node life left behind: its
+/// host-link rules, host veth and namespace, confirmed by inventory. Its processes must be dead.
+pub(crate) async fn reclaim_stranded_link(pod_id: Uuid) -> Result<(), ApiError> {
+    cleanup::stranded(&netns_name(pod_id), &host_veth_name(pod_id)).await
 }
 
 /// Pure decision describing the network isolation a Firecracker pod requires.
@@ -225,6 +320,40 @@ impl NetnsPlan {
             reject_unsupported_policy: !firecracker_netns && has_policy,
         }
     }
+
+    /// Every host program this plan's launch will run, for the preflight to
+    /// observe BEFORE anything is built (#3027).
+    ///
+    /// The host policy (`apply_host_policy`) is applied in every pod netns,
+    /// with or without a policy on the spec, so `nsenter` belongs to any plan
+    /// that creates one. `dns_allow` adds the resolver; the node's drift check
+    /// adds `iptables-save`.
+    pub fn host_commands(
+        &self,
+        network: Option<&NetworkSpec>,
+        drift_check: bool,
+    ) -> Vec<HostCommand> {
+        let mut stages: Vec<&[HostCommand]> = Vec::new();
+        if self.create_netns {
+            stages.extend([CREATE_NETNS_TOOLS, HOST_POLICY_TOOLS]);
+            if drift_check {
+                stages.push(SNAPSHOT_TOOLS);
+            }
+        }
+        if self.apply_default_deny {
+            stages.push(DEFAULT_DENY_TOOLS);
+        }
+        if self.allocate_net_plan {
+            stages.push(SETUP_NETWORK_TOOLS);
+            if network.is_some_and(|n| !n.dns_allow.is_empty()) {
+                stages.push(DNS_PROXY_TOOLS);
+            }
+        }
+        let mut commands: Vec<HostCommand> = stages.concat();
+        commands.sort();
+        commands.dedup();
+        commands
+    }
 }
 
 /// Whether a chain rule accepts or drops. Public because `egress_chain`
@@ -244,6 +373,9 @@ pub struct NetRule {
     pub net: IpNet,
     /// Destination port, or any port when `None`.
     pub port: Option<u16>,
+    /// What the rule is, written on it as its fence tag so a snapshot's
+    /// counters can be read by class (ADR 0015 E1). Never changes a verdict.
+    pub tag: FenceRule,
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +433,7 @@ pub fn validate_policy(policy: &NetworkSpec) -> Result<(), ApiError> {
 #[cfg(target_os = "linux")]
 #[tracing::instrument(skip_all, fields(boot.stage = "net.dns_proxy"))]
 pub async fn start_dns_proxy(
+    checked: &CheckedCommands,
     plan: &mut NetPlan,
     policy: &NetworkSpec,
     pod_dir: &Path,
@@ -308,7 +441,7 @@ pub async fn start_dns_proxy(
     if policy.dns_allow.is_empty() {
         return Ok(None);
     }
-    ensure_command("dnsmasq")?;
+    require_tools(checked, DNS_PROXY_TOOLS)?;
     let entries = resolve_dns_allowlist(policy).await?;
     if entries.is_empty() {
         return Ok(None);
@@ -322,6 +455,10 @@ pub async fn start_dns_proxy(
     let config = dnsmasq_config(plan.gateway_ip, &entries);
     tokio::fs::write(&config_path, config).await?;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0007 G-1 does not apply: a byte stream (dnsmasq's log), not a record log"
+    )]
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -339,12 +476,14 @@ pub async fn start_dns_proxy(
         .stdout(log_file.try_clone().map_err(ApiError::Io)?)
         .stderr(log_file);
 
-    let child = command.spawn().map_err(ApiError::Io)?;
+    // A launch that fails after this drops the child; it must not outlive the launch (#2579).
+    let child = command.kill_on_drop(true).spawn().map_err(ApiError::Io)?;
     Ok(Some(DnsProxyState { child, entries }))
 }
 
 #[cfg(not(target_os = "linux"))]
 pub async fn start_dns_proxy(
+    _checked: &CheckedCommands,
     _plan: &mut NetPlan,
     _policy: &NetworkSpec,
     _pod_dir: &Path,
@@ -356,8 +495,8 @@ pub async fn start_dns_proxy(
 
 #[cfg(target_os = "linux")]
 #[tracing::instrument(skip_all, fields(boot.stage = "net.create_netns"))]
-pub async fn create_netns(name: &str) -> Result<(), ApiError> {
-    ensure_command("ip")?;
+pub async fn create_netns(checked: &CheckedCommands, name: &str) -> Result<(), ApiError> {
+    require_tools(checked, CREATE_NETNS_TOOLS)?;
     let status = Command::new("ip")
         .args(["netns", "add", name])
         .status()
@@ -371,7 +510,7 @@ pub async fn create_netns(name: &str) -> Result<(), ApiError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn create_netns(_name: &str) -> Result<(), ApiError> {
+pub async fn create_netns(_checked: &CheckedCommands, _name: &str) -> Result<(), ApiError> {
     Err(ApiError::Driver(
         "network namespaces require Linux".to_string(),
     ))
@@ -382,8 +521,8 @@ pub async fn create_netns(_name: &str) -> Result<(), ApiError> {
 /// race conditions where a process could exfiltrate data before policy applies.
 #[cfg(target_os = "linux")]
 #[tracing::instrument(skip_all, fields(boot.stage = "net.default_deny"))]
-pub async fn apply_default_deny(netns: &str) -> Result<(), ApiError> {
-    ensure_command("iptables")?;
+pub async fn apply_default_deny(checked: &CheckedCommands, netns: &str) -> Result<(), ApiError> {
+    require_tools(checked, DEFAULT_DENY_TOOLS)?;
 
     // Flush any existing rules
     run_netns(netns, &["iptables", "-w", "-F"]).await?;
@@ -444,45 +583,31 @@ pub async fn apply_default_deny(netns: &str) -> Result<(), ApiError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn apply_default_deny(_netns: &str) -> Result<(), ApiError> {
+pub async fn apply_default_deny(_checked: &CheckedCommands, _netns: &str) -> Result<(), ApiError> {
     Err(ApiError::Driver(
         "default-deny policy requires Linux".to_string(),
     ))
 }
 
-#[cfg(target_os = "linux")]
-pub async fn cleanup_network(plan: &NetPlan) -> Result<(), ApiError> {
-    let _ = Command::new("ip")
-        .args(["link", "del", &plan.host_veth])
-        .status();
-    let _ = Command::new("ip")
-        .args(["netns", "del", &plan.netns])
-        .status();
-    Ok(())
+pub async fn cleanup_network(plan: &mut NetPlan) -> Result<(), ApiError> {
+    cleanup::network(plan).await
 }
 
-#[cfg(not(target_os = "linux"))]
-pub async fn cleanup_network(_plan: &NetPlan) -> Result<(), ApiError> {
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 pub async fn cleanup_netns(name: &str) -> Result<(), ApiError> {
-    let _ = Command::new("ip").args(["netns", "del", name]).status();
-    Ok(())
+    cleanup::namespace(name).await
 }
 
-#[cfg(not(target_os = "linux"))]
-pub async fn cleanup_netns(_name: &str) -> Result<(), ApiError> {
-    Ok(())
+/// `cleanup_network` against an inventory that reports everything absent. Test-only.
+#[cfg(test)]
+pub(crate) async fn cleanup_network_observed_absent(plan: &mut NetPlan) -> Result<(), ApiError> {
+    cleanup::network_confirmed_absent(plan).await
 }
 
 #[cfg(target_os = "linux")]
 #[tracing::instrument(skip_all, fields(boot.stage = "net.setup"))]
-pub async fn setup_network(plan: &NetPlan) -> Result<(), ApiError> {
-    ensure_command("ip")?;
-    ensure_command("iptables")?;
-    ensure_command("sysctl")?;
+pub async fn setup_network(checked: &CheckedCommands, plan: &NetPlan) -> Result<(), ApiError> {
+    require_tools(checked, SETUP_NETWORK_TOOLS)?;
+    ensure_bridge_netfilter()?;
 
     // Two subnets now, and the split is the whole point:
     //   * the LINK subnet (index-derived) addresses the veth pair, both ends of
@@ -491,6 +616,19 @@ pub async fn setup_network(plan: &NetPlan) -> Result<(), ApiError> {
     let host_cidr = format!("{}/{}", plan.host_ip, POD_PREFIX);
     let peer_cidr = format!("{}/{}", plan.peer_ip, POD_PREFIX);
     let gateway_cidr = format!("{}/{}", plan.gateway_ip, GUEST_PREFIX);
+
+    // The host side of the link, before the link exists: its drops are in force from the first
+    // packet it could carry, and no host address is reachable from it at any point (#3134).
+    // `-i` on an interface that does not exist yet is accepted and matches once it does.
+    for rule in host_link::host_link_rules(&plan.host_veth, plan.subnet) {
+        let add = rule.add_argv();
+        let check = rule.check_argv();
+        ensure_iptables_rule(
+            &add.iter().map(String::as_str).collect::<Vec<_>>(),
+            &check.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await?;
+    }
 
     run_ip(&[
         "link",
@@ -507,37 +645,70 @@ pub async fn setup_network(plan: &NetPlan) -> Result<(), ApiError> {
     run_ip(&["addr", "add", &host_cidr, "dev", &plan.host_veth]).await?;
     run_ip(&["link", "set", &plan.host_veth, "up"]).await?;
 
-    run_netns(
+    run_netns_ip(
         &plan.netns,
-        &["link", "add", &plan.bridge, "type", "bridge"],
+        &IpCmd::LinkAddBridge {
+            dev: plan.bridge.clone(),
+        },
     )
     .await?;
-    run_netns(&plan.netns, &["link", "set", &plan.bridge, "up"]).await?;
-    run_netns(
+    run_netns_ip(
         &plan.netns,
-        &["addr", "add", &peer_cidr, "dev", &plan.peer_veth],
+        &IpCmd::LinkSetUp {
+            dev: plan.bridge.clone(),
+        },
     )
     .await?;
-    run_netns(&plan.netns, &["link", "set", &plan.peer_veth, "up"]).await?;
-    run_netns(
+    run_netns_ip(
         &plan.netns,
-        &["tuntap", "add", "dev", &plan.tap_name, "mode", "tap"],
+        &IpCmd::AddrAdd {
+            cidr: peer_cidr.clone(),
+            dev: plan.peer_veth.clone(),
+        },
     )
     .await?;
-    run_netns(
+    run_netns_ip(
         &plan.netns,
-        &["link", "set", &plan.tap_name, "master", &plan.bridge],
+        &IpCmd::LinkSetUp {
+            dev: plan.peer_veth.clone(),
+        },
     )
     .await?;
-    run_netns(&plan.netns, &["link", "set", &plan.tap_name, "up"]).await?;
-    run_netns(
+    run_netns_ip(
         &plan.netns,
-        &["addr", "add", &gateway_cidr, "dev", &plan.bridge],
+        &IpCmd::TuntapAddTap {
+            dev: plan.tap_name.clone(),
+        },
     )
     .await?;
-    run_netns(
+    run_netns_ip(
         &plan.netns,
-        &["route", "add", "default", "via", &plan.host_ip.to_string()],
+        &IpCmd::LinkSetMaster {
+            dev: plan.tap_name.clone(),
+            master: plan.bridge.clone(),
+        },
+    )
+    .await?;
+    run_netns_ip(
+        &plan.netns,
+        &IpCmd::LinkSetUp {
+            dev: plan.tap_name.clone(),
+        },
+    )
+    .await?;
+    run_netns_ip(
+        &plan.netns,
+        &IpCmd::AddrAdd {
+            cidr: gateway_cidr.clone(),
+            dev: plan.bridge.clone(),
+        },
+    )
+    .await?;
+    run_netns_ip(
+        &plan.netns,
+        &IpCmd::RouteAddDefaultVia {
+            via: plan.host_ip.to_string(),
+        },
     )
     .await?;
     // Rewrite the CONSTANT guest address to this pod's unique link address on
@@ -574,67 +745,12 @@ pub async fn setup_network(plan: &NetPlan) -> Result<(), ApiError> {
     .await?;
 
     run_sysctl(&["-w", "net.ipv4.ip_forward=1"]).await?;
-    ensure_iptables_rule(
-        &[
-            "-t",
-            "nat",
-            "-A",
-            "POSTROUTING",
-            "-s",
-            &subnet_cidr(plan),
-            "-j",
-            "MASQUERADE",
-        ],
-        &[
-            "-t",
-            "nat",
-            "-C",
-            "POSTROUTING",
-            "-s",
-            &subnet_cidr(plan),
-            "-j",
-            "MASQUERADE",
-        ],
-    )
-    .await?;
-    ensure_iptables_rule(
-        &["-A", "FORWARD", "-i", &plan.host_veth, "-j", "ACCEPT"],
-        &["-C", "FORWARD", "-i", &plan.host_veth, "-j", "ACCEPT"],
-    )
-    .await?;
-    ensure_iptables_rule(
-        &[
-            "-A",
-            "FORWARD",
-            "-o",
-            &plan.host_veth,
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "ESTABLISHED,RELATED",
-            "-j",
-            "ACCEPT",
-        ],
-        &[
-            "-C",
-            "FORWARD",
-            "-o",
-            &plan.host_veth,
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "ESTABLISHED,RELATED",
-            "-j",
-            "ACCEPT",
-        ],
-    )
-    .await?;
 
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn setup_network(_plan: &NetPlan) -> Result<(), ApiError> {
+pub async fn setup_network(_checked: &CheckedCommands, _plan: &NetPlan) -> Result<(), ApiError> {
     Err(ApiError::Driver(
         "host network setup requires Linux".to_string(),
     ))
@@ -671,6 +787,7 @@ pub fn egress_chain(
                         kind: RuleKind::Allow,
                         net: IpNet::from(IpAddr::V4(*ip)),
                         port: entry.port,
+                        tag: FenceRule::Allow,
                     });
                 }
             }
@@ -678,8 +795,17 @@ pub fn egress_chain(
     }
 
     // Deny first, then allow — including the DNS-resolved allows, which are
-    // allows like any other and must not outrank a deny.
-    let mut chain: Vec<NetRule> = Vec::with_capacity(parsed.len() + resolved.len());
+    // allows like any other and must not outrank a deny. The node's floor leads
+    // the denies, so no spec rule precedes it.
+    let floor = NODE_DENY_FLOOR.iter().map(|net| NetRule {
+        kind: RuleKind::Deny,
+        net: IpNet::V4(*net),
+        port: None,
+        tag: FenceRule::Floor,
+    });
+    let mut chain: Vec<NetRule> =
+        Vec::with_capacity(NODE_DENY_FLOOR.len() + parsed.len() + resolved.len());
+    chain.extend(floor);
     chain.extend(parsed.iter().filter(|r| r.kind == RuleKind::Deny).cloned());
     chain.extend(parsed.iter().filter(|r| r.kind == RuleKind::Allow).cloned());
     chain.extend(resolved);
@@ -718,13 +844,13 @@ pub fn model_chain(chain: &[NetRule]) -> Option<Vec<EgressRule>> {
 
 #[cfg(target_os = "linux")]
 pub async fn apply_host_policy(
-    pid: u32,
+    checked: &CheckedCommands,
+    pid: VmmPid,
     policy: &NetworkSpec,
     dns_entries: Option<&[ResolvedDnsEntry]>,
     dns_server: Option<Ipv4Addr>,
 ) -> Result<(), ApiError> {
-    ensure_command("nsenter")?;
-    ensure_command("iptables")?;
+    require_tools(checked, HOST_POLICY_TOOLS)?;
     // The chain is decided as a value, then applied in exactly that order. The
     // ordering guarantee the Lean theorem relies on lives in `egress_chain`,
     // not scattered through the application loop below.
@@ -736,70 +862,66 @@ pub async fn apply_host_policy(
     run_nsenter(pid, &["iptables", "-w", "-P", "OUTPUT", "DROP"]).await?;
     run_nsenter(pid, &["iptables", "-w", "-P", "FORWARD", "DROP"]).await?;
 
+    // Every rule below carries its fence tag (`-m comment`, which matches every
+    // packet), so a snapshot's counters read by class (ADR 0015 E1). The two DNS
+    // counting rules come first and have no target: they count what the guest
+    // sends to port 53, whatever the verdict after them, and fall through.
+    for hook in ["FORWARD", "INPUT"] {
+        for (proto, tag) in [("udp", FenceRule::DnsUdp), ("tcp", FenceRule::DnsTcp)] {
+            run_nsenter(
+                pid,
+                &tagged(
+                    tag,
+                    &["iptables", "-w", "-A", hook, "-p", proto, "--dport", "53"],
+                ),
+            )
+            .await?;
+        }
+    }
     run_nsenter(
         pid,
-        &["iptables", "-w", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"],
+        &tagged(
+            FenceRule::Loopback,
+            &["iptables", "-w", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"],
+        ),
     )
     .await?;
     run_nsenter(
         pid,
-        &["iptables", "-w", "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"],
+        &tagged(
+            FenceRule::Loopback,
+            &["iptables", "-w", "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"],
+        ),
     )
     .await?;
-    run_nsenter(
-        pid,
-        &[
-            "iptables",
-            "-w",
-            "-A",
-            "OUTPUT",
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "ESTABLISHED,RELATED",
-            "-j",
-            "ACCEPT",
-        ],
-    )
-    .await?;
-    run_nsenter(
-        pid,
-        &[
-            "iptables",
-            "-w",
-            "-A",
-            "INPUT",
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "ESTABLISHED,RELATED",
-            "-j",
-            "ACCEPT",
-        ],
-    )
-    .await?;
-    run_nsenter(
-        pid,
-        &[
-            "iptables",
-            "-w",
-            "-A",
-            "FORWARD",
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "ESTABLISHED,RELATED",
-            "-j",
-            "ACCEPT",
-        ],
-    )
-    .await?;
+    for hook in ["OUTPUT", "INPUT", "FORWARD"] {
+        run_nsenter(
+            pid,
+            &tagged(
+                FenceRule::Established,
+                &[
+                    "iptables",
+                    "-w",
+                    "-A",
+                    hook,
+                    "-m",
+                    "conntrack",
+                    "--ctstate",
+                    "ESTABLISHED,RELATED",
+                    "-j",
+                    "ACCEPT",
+                ],
+            ),
+        )
+        .await?;
+    }
 
     if let Some(server) = dns_server {
         let rule = NetRule {
             kind: RuleKind::Allow,
             net: IpNet::from(IpAddr::V4(server)),
             port: Some(53),
+            tag: FenceRule::Resolver,
         };
         apply_rule(pid, "INPUT", &rule, "ACCEPT").await?;
     }
@@ -822,9 +944,8 @@ pub async fn apply_host_policy(
 }
 
 #[cfg(target_os = "linux")]
-pub async fn snapshot_iptables(pid: u32) -> Result<String, ApiError> {
-    ensure_command("nsenter")?;
-    ensure_command("iptables-save")?;
+pub async fn snapshot_iptables(checked: &CheckedCommands, pid: VmmPid) -> Result<String, ApiError> {
+    require_tools(checked, SNAPSHOT_TOOLS)?;
     let output = tokio::process::Command::new("nsenter")
         .arg(format!("--net=/proc/{pid}/ns/net"))
         .arg("--")
@@ -843,7 +964,8 @@ pub async fn snapshot_iptables(pid: u32) -> Result<String, ApiError> {
 
 #[cfg(not(target_os = "linux"))]
 pub async fn apply_host_policy(
-    _pid: u32,
+    _checked: &CheckedCommands,
+    _pid: VmmPid,
     _policy: &NetworkSpec,
     _dns_entries: Option<&[ResolvedDnsEntry]>,
     _dns_server: Option<Ipv4Addr>,
@@ -854,7 +976,10 @@ pub async fn apply_host_policy(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn snapshot_iptables(_pid: u32) -> Result<String, ApiError> {
+pub async fn snapshot_iptables(
+    _checked: &CheckedCommands,
+    _pid: VmmPid,
+) -> Result<String, ApiError> {
     Err(ApiError::Driver(
         "host network policy requires Linux".to_string(),
     ))
@@ -914,6 +1039,7 @@ fn parse_rules(policy: &NetworkSpec) -> Result<Vec<NetRule>, ApiError> {
             kind: RuleKind::Deny,
             net,
             port,
+            tag: FenceRule::SpecDeny,
         });
     }
     for entry in &policy.allow {
@@ -922,6 +1048,7 @@ fn parse_rules(policy: &NetworkSpec) -> Result<Vec<NetRule>, ApiError> {
             kind: RuleKind::Allow,
             net,
             port,
+            tag: FenceRule::Allow,
         });
     }
     Ok(rules)
@@ -990,6 +1117,23 @@ fn invalid_dns_entry(entry: &str) -> ApiError {
     ))
 }
 
+/// Whether `net` is exactly one address (`/32`, `/128`). One predicate for the
+/// identity grant and the eval-cell egress rule (ADR 0007 G-1).
+fn is_one_host(net: IpNet) -> bool {
+    net.prefix_len() == net.max_prefix_len()
+}
+
+/// Whether a `network.allow` entry names exactly one host: a bare address or a
+/// `/32`/`/128`, with an optional port (ADR 0013's eval-cell egress rule).
+///
+/// # Errors
+///
+/// The entry does not parse as an allow entry.
+pub(crate) fn names_one_host(entry: &str) -> Result<bool, ApiError> {
+    let (net, _port) = parse_entry(entry)?;
+    Ok(is_one_host(net))
+}
+
 fn parse_entry(entry: &str) -> Result<(IpNet, Option<u16>), ApiError> {
     let (addr_part, port) = split_port(entry)?;
     let net = if addr_part.contains('/') {
@@ -1054,27 +1198,49 @@ fn invalid_entry(entry: &str) -> ApiError {
     ))
 }
 
+/// The file whose existence proves `br_netfilter` is loaded.
+///
+/// `setup_network` sets `net.bridge.bridge-nf-call-iptables`, and the whole
+/// `/proc/sys/net/bridge` tree only appears once the module is in the kernel.
+pub(crate) const BRIDGE_NF_PROBE: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
+
+/// What to tell the operator when `br_netfilter` is missing.
+///
+/// Pure and not cfg-gated, so the message is testable on a host with no such
+/// kernel. The message is the point: the raw failure was
+///
+///     sysctl: cannot stat /proc/sys/net/bridge/bridge-nf-call-iptables:
+///     No such file or directory
+///
+/// surfacing mid-launch from inside a half-built namespace, naming a path
+/// instead of the module, and offering no remedy (#2382).
+pub(crate) fn bridge_netfilter_remedy() -> String {
+    format!(
+        "the br_netfilter kernel module is not loaded, so {BRIDGE_NF_PROBE} does not \
+         exist and this pod's bridge cannot be filtered by iptables.\n\
+         Load it now:      sudo modprobe br_netfilter\n\
+         Persist a reboot: echo br_netfilter | sudo tee /etc/modules-load.d/nucleus.conf\n\
+         `nucleus setup` provisions both on the Lima VM; a host provisioned before \
+         that, or any other Linux host, needs them once."
+    )
+}
+
+/// Refuse BEFORE any interface exists.
+///
+/// Checked here rather than at the failing `sysctl` because by then the veth
+/// pair, bridge and tap are already built, and the operator gets a `cannot stat`
+/// from inside a namespace that is about to be torn down. kubeadm makes the same
+/// check a preflight for the same reason.
 #[cfg(target_os = "linux")]
-fn ensure_command(command: &str) -> Result<(), ApiError> {
-    let mut cmd = Command::new(command);
-    if command == "ip" {
-        cmd.arg("-V");
-    } else {
-        cmd.arg("--version");
+fn ensure_bridge_netfilter() -> Result<(), ApiError> {
+    if std::path::Path::new(BRIDGE_NF_PROBE).exists() {
+        return Ok(());
     }
-    let status = cmd
-        .status()
-        .map_err(|e| ApiError::Driver(format!("missing {command}: {e}")))?;
-    if !status.success() {
-        return Err(ApiError::Driver(format!(
-            "{command} not available (exit {status})"
-        )));
-    }
-    Ok(())
+    Err(ApiError::Driver(bridge_netfilter_remedy()))
 }
 
 #[cfg(target_os = "linux")]
-async fn run_nsenter(pid: u32, args: &[&str]) -> Result<(), ApiError> {
+async fn run_nsenter(pid: VmmPid, args: &[&str]) -> Result<(), ApiError> {
     let status = tokio::process::Command::new("nsenter")
         .arg(format!("--net=/proc/{pid}/ns/net"))
         .arg("--")
@@ -1153,6 +1319,89 @@ async fn run_netns_iptables(netns: &str, args: &[&str]) -> Result<(), ApiError> 
     Ok(())
 }
 
+/// One `ip(8)` invocation, as a VALUE rather than a free argv slice.
+///
+/// # The defect this removes
+///
+/// `run_netns` is a generic "run this command inside the namespace" helper: it
+/// inserts no program name, which is correct, because its callers also run
+/// `iptables` and `sysctl`. Every ip-subcommand call site in `setup_network`
+/// then forgot to say `ip`, so
+///
+///     run_netns(ns, &["link", "add", br, "type", "bridge"])
+///
+/// executed `ip netns exec ns link add br type bridge`. `ip netns exec` runs a
+/// command IN the namespace, so that invoked GNU coreutils `link(1)` — the
+/// hard-link utility — and every pod with a `network` block failed to launch in
+/// ~90 ms with `link: extra operand 'type'` (#2380).
+///
+/// Fixing the ten call sites would fix today. Making the argv a datatype means
+/// "forgot the `ip`" is not a program anyone can write: there is no constructor
+/// that omits it, because the program name is supplied by `render`, not by the
+/// caller.
+///
+/// # Why the shape matters beyond this bug
+///
+/// `render` is pure, total and I/O-free, which puts it inside the fragment
+/// Aeneas functionalizes. The property that failed here —
+///
+///     ∀ c, (render c).head? = some "ip"
+///
+/// is then a statement about a value, provable by exhaustion over the
+/// constructors, instead of an unwritten assumption about a string handed to
+/// `execve`. `render_always_names_ip_first` below is that property as a test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IpCmd {
+    /// `ip link add <dev> type bridge`
+    LinkAddBridge { dev: String },
+    /// `ip link set <dev> up`
+    LinkSetUp { dev: String },
+    /// `ip link set <dev> master <master>`
+    LinkSetMaster { dev: String, master: String },
+    /// `ip addr add <cidr> dev <dev>`
+    AddrAdd { cidr: String, dev: String },
+    /// `ip tuntap add dev <dev> mode tap`
+    TuntapAddTap { dev: String },
+    /// `ip route add default via <via>`
+    RouteAddDefaultVia { via: String },
+}
+
+impl IpCmd {
+    /// The argv for this command. Pure, total, no I/O.
+    ///
+    /// `ip` is element 0 for every constructor, and that is the whole point:
+    /// the program name comes from here, never from a call site.
+    pub(crate) fn render(&self) -> Vec<String> {
+        let owned = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect();
+        match self {
+            IpCmd::LinkAddBridge { dev } => owned(&["ip", "link", "add", dev, "type", "bridge"]),
+            IpCmd::LinkSetUp { dev } => owned(&["ip", "link", "set", dev, "up"]),
+            IpCmd::LinkSetMaster { dev, master } => {
+                owned(&["ip", "link", "set", dev, "master", master])
+            }
+            IpCmd::AddrAdd { cidr, dev } => owned(&["ip", "addr", "add", cidr, "dev", dev]),
+            IpCmd::TuntapAddTap { dev } => {
+                owned(&["ip", "tuntap", "add", "dev", dev, "mode", "tap"])
+            }
+            IpCmd::RouteAddDefaultVia { via } => {
+                owned(&["ip", "route", "add", "default", "via", via])
+            }
+        }
+    }
+}
+
+/// Run an [`IpCmd`] inside a pod's namespace.
+///
+/// The rendered argv already begins with `ip`, so this produces
+/// `ip netns exec <ns> ip <subcommand> …` — the outer `ip` enters the namespace,
+/// the inner one is the program that runs there.
+#[cfg(target_os = "linux")]
+async fn run_netns_ip(netns: &str, cmd: &IpCmd) -> Result<(), ApiError> {
+    let argv = cmd.render();
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    run_netns(netns, &args).await
+}
+
 async fn run_netns(netns: &str, args: &[&str]) -> Result<(), ApiError> {
     let output = tokio::process::Command::new("ip")
         .args(["netns", "exec", netns])
@@ -1207,10 +1456,6 @@ async fn ensure_iptables_rule(add: &[&str], check: &[&str]) -> Result<(), ApiErr
     Ok(())
 }
 
-fn subnet_cidr(plan: &NetPlan) -> String {
-    plan.subnet.to_string()
-}
-
 fn add_ipv4(base: Ipv4Addr, offset: u32) -> Ipv4Addr {
     let value = u32::from(base).saturating_add(offset);
     Ipv4Addr::from(value)
@@ -1230,57 +1475,245 @@ fn mac_from_id(id: Uuid) -> String {
 }
 
 #[cfg(target_os = "linux")]
-async fn apply_rule(pid: u32, chain: &str, rule: &NetRule, verdict: &str) -> Result<(), ApiError> {
+async fn apply_rule(
+    pid: VmmPid,
+    chain: &str,
+    rule: &NetRule,
+    verdict: &str,
+) -> Result<(), ApiError> {
     let net = rule.net.to_string();
     if let Some(port) = rule.port {
-        run_nsenter(
-            pid,
-            &[
-                "iptables",
-                "-w",
-                "-A",
-                chain,
-                "-p",
-                "tcp",
-                "-d",
-                &net,
-                "--dport",
-                &port.to_string(),
-                "-j",
-                verdict,
-            ],
-        )
-        .await?;
-        run_nsenter(
-            pid,
-            &[
-                "iptables",
-                "-w",
-                "-A",
-                chain,
-                "-p",
-                "udp",
-                "-d",
-                &net,
-                "--dport",
-                &port.to_string(),
-                "-j",
-                verdict,
-            ],
-        )
-        .await?;
+        let port = port.to_string();
+        for proto in ["tcp", "udp"] {
+            run_nsenter(
+                pid,
+                &tagged(
+                    rule.tag,
+                    &[
+                        "iptables", "-w", "-A", chain, "-p", proto, "-d", &net, "--dport", &port,
+                        "-j", verdict,
+                    ],
+                ),
+            )
+            .await?;
+        }
     } else {
         run_nsenter(
             pid,
-            &["iptables", "-w", "-A", chain, "-d", &net, "-j", verdict],
+            &tagged(
+                rule.tag,
+                &["iptables", "-w", "-A", chain, "-d", &net, "-j", verdict],
+            ),
         )
         .await?;
     }
     Ok(())
 }
 
+/// `rule` with its fence tag inserted before the target (`-j`), or appended
+/// when it has none. The tag is a `-m comment` match, which matches every
+/// packet, so it never changes what the rule decides.
+fn tagged<'a>(tag: FenceRule, rule: &[&'a str]) -> Vec<&'a str> {
+    let at = rule.iter().position(|a| *a == "-j").unwrap_or(rule.len());
+    let mut out = rule[..at].to_vec();
+    out.extend(["-m", "comment", "--comment", tag.tag()]);
+    out.extend_from_slice(&rule[at..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// The tag goes before the target, so iptables reads it as a match, and a
+    /// counting rule with no target gets it at the end.
+    #[test]
+    fn a_fence_tag_is_a_match_before_the_target() {
+        use nucleus_spec::egress_fence::FenceRule;
+        assert_eq!(
+            super::tagged(
+                FenceRule::Floor,
+                &["iptables", "-A", "FORWARD", "-d", "x", "-j", "DROP"]
+            ),
+            [
+                "iptables",
+                "-A",
+                "FORWARD",
+                "-d",
+                "x",
+                "-m",
+                "comment",
+                "--comment",
+                "nucleus-fence:floor",
+                "-j",
+                "DROP"
+            ]
+        );
+        assert_eq!(
+            super::tagged(
+                FenceRule::DnsUdp,
+                &["iptables", "-A", "INPUT", "--dport", "53"]
+            ),
+            [
+                "iptables",
+                "-A",
+                "INPUT",
+                "--dport",
+                "53",
+                "-m",
+                "comment",
+                "--comment",
+                "nucleus-fence:dns-udp"
+            ]
+        );
+    }
+
+    // ── argv for ip(8) is a datatype, not a string (#2380) ────────────────────
+
+    /// Every constructor, so the property below is checked over all of them
+    /// rather than over whichever one someone remembered.
+    fn every_ip_cmd() -> Vec<IpCmd> {
+        vec![
+            IpCmd::LinkAddBridge { dev: "br0".into() },
+            IpCmd::LinkSetUp { dev: "br0".into() },
+            IpCmd::LinkSetMaster {
+                dev: "tap0".into(),
+                master: "br0".into(),
+            },
+            IpCmd::AddrAdd {
+                cidr: "10.0.0.1/30".into(),
+                dev: "br0".into(),
+            },
+            IpCmd::TuntapAddTap { dev: "tap0".into() },
+            IpCmd::RouteAddDefaultVia {
+                via: "10.0.0.1".into(),
+            },
+        ]
+    }
+
+    /// The property that failed in #2380, as a statement about a value:
+    ///
+    ///     ∀ c, (render c).head? = some "ip"
+    ///
+    /// The bug was `run_netns(ns, &["link", "add", ...])` — an argv whose first
+    /// element was a SUBCOMMAND, so `ip netns exec` ran coreutils `link(1)`
+    /// instead. Proved here by exhaustion over the constructors, which is
+    /// possible only because `render` is pure and total.
+    #[test]
+    fn render_always_names_ip_first() {
+        for cmd in every_ip_cmd() {
+            let argv = cmd.render();
+            assert_eq!(
+                argv.first().map(String::as_str),
+                Some("ip"),
+                "{cmd:?} rendered {argv:?}, which does not start with the program name"
+            );
+        }
+    }
+
+    /// Non-vacuity for the test above: if `every_ip_cmd` ever went empty, the
+    /// for-loop would pass having checked nothing.
+    #[test]
+    fn the_ip_cmd_property_is_checked_against_every_constructor() {
+        // Bump this when a constructor is added -- the point is that adding one
+        // and forgetting to cover it fails here rather than silently narrowing
+        // the property above.
+        assert_eq!(every_ip_cmd().len(), 6);
+    }
+
+    /// The exact command that failed to launch every networked pod.
+    #[test]
+    fn the_bridge_command_renders_what_iproute2_expects() {
+        assert_eq!(
+            IpCmd::LinkAddBridge {
+                dev: "br2fdea2d3".into()
+            }
+            .render(),
+            vec!["ip", "link", "add", "br2fdea2d3", "type", "bridge"],
+        );
+    }
+
+    #[test]
+    fn the_remaining_constructors_render_their_documented_argv() {
+        assert_eq!(
+            IpCmd::LinkSetMaster {
+                dev: "tap0".into(),
+                master: "br0".into()
+            }
+            .render(),
+            vec!["ip", "link", "set", "tap0", "master", "br0"],
+        );
+        assert_eq!(
+            IpCmd::AddrAdd {
+                cidr: "10.0.0.1/30".into(),
+                dev: "br0".into()
+            }
+            .render(),
+            vec!["ip", "addr", "add", "10.0.0.1/30", "dev", "br0"],
+        );
+        assert_eq!(
+            IpCmd::TuntapAddTap { dev: "tap0".into() }.render(),
+            vec!["ip", "tuntap", "add", "dev", "tap0", "mode", "tap"],
+        );
+        assert_eq!(
+            IpCmd::RouteAddDefaultVia {
+                via: "10.0.0.1".into()
+            }
+            .render(),
+            vec!["ip", "route", "add", "default", "via", "10.0.0.1"],
+        );
+    }
+
+    // ── br_netfilter preflight (#2382) ───────────────────────────────────────
+
+    /// The raw failure named a PATH and offered no remedy:
+    ///
+    ///     sysctl: cannot stat /proc/sys/net/bridge/bridge-nf-call-iptables:
+    ///     No such file or directory
+    ///
+    /// An operator reading that has to know that this path implies a kernel
+    /// module, and which one. The message must close that gap itself.
+    #[test]
+    fn the_br_netfilter_message_names_the_module_and_how_to_fix_it() {
+        let m = super::bridge_netfilter_remedy();
+        assert!(
+            m.contains("br_netfilter"),
+            "must name the module, not just the path"
+        );
+        assert!(
+            m.contains("modprobe br_netfilter"),
+            "must give the command to run now"
+        );
+        assert!(
+            m.contains("/etc/modules-load.d"),
+            "must say how to survive a reboot -- a bare modprobe does not persist, \
+             which is how this was rediscovered after a VM restart"
+        );
+    }
+
+    /// Non-vacuity: the assertions above must be capable of failing. A message
+    /// that merely echoed the sysctl path would satisfy none of them.
+    #[test]
+    fn the_bare_sysctl_error_would_not_satisfy_that_test() {
+        let bare = format!(
+            "sysctl: cannot stat {}: No such file",
+            super::BRIDGE_NF_PROBE
+        );
+        assert!(!bare.contains("modprobe br_netfilter"));
+        assert!(!bare.contains("/etc/modules-load.d"));
+    }
+
+    /// The probe path and the sysctl the code actually sets must agree. If
+    /// someone changed the sysctl to an ip6tables-only key, this preflight would
+    /// be checking a file unrelated to what fails.
+    #[test]
+    fn the_preflight_probes_the_tree_the_sysctl_writes_into() {
+        assert!(
+            super::BRIDGE_NF_PROBE.starts_with("/proc/sys/net/bridge/"),
+            "the preflight must probe the /proc/sys/net/bridge tree that \
+             net.bridge.bridge-nf-call-iptables lives in"
+        );
+    }
+
     use super::*;
 
     /// `ip netns exec NAME -- cmd` execs the literal `--` and fails. This test
@@ -1384,9 +1817,9 @@ mod tests {
         let plan3 = allocator.allocate(pod3, "ns3".into()).unwrap();
 
         // Indices should be different
-        assert_eq!(plan1.index, 0);
-        assert_eq!(plan2.index, 1);
-        assert_eq!(plan3.index, 2);
+        assert_eq!(plan1.index(), 0);
+        assert_eq!(plan2.index(), 1);
+        assert_eq!(plan3.index(), 2);
 
         // IPs should be different
         // Guest addresses are now CONSTANT by design (#2202): the index must not
@@ -1396,38 +1829,38 @@ mod tests {
         assert_ne!(plan1.peer_ip, plan2.peer_ip);
 
         // Release plan2
-        allocator.release(plan2.index);
+        let recycled_ip = plan2.host_ip;
+        plan2.lease.unwrap().release().unwrap();
 
         // Next allocation should reuse the released index
         let pod4 = Uuid::new_v4();
         let plan4 = allocator.allocate(pod4, "ns4".into()).unwrap();
-        assert_eq!(plan4.index, 1); // Reused!
-        assert_eq!(plan4.host_ip, plan2.host_ip); // Same link range, recycled
+        assert_eq!(plan4.index(), 1); // Reused!
+        assert_eq!(plan4.host_ip, recycled_ip); // Same link range, recycled
 
         // Next new allocation should get index 3
         let pod5 = Uuid::new_v4();
         let plan5 = allocator.allocate(pod5, "ns5".into()).unwrap();
-        assert_eq!(plan5.index, 3);
+        assert_eq!(plan5.index(), 3);
     }
 
     #[test]
-    fn network_allocator_release_is_idempotent() {
+    fn network_allocation_owns_one_reclamation_right() {
         let allocator = NetworkAllocator::new();
         let pod = Uuid::new_v4();
-        let plan = allocator.allocate(pod, "ns".into()).unwrap();
+        let mut plan = allocator.allocate(pod, "ns".into()).unwrap();
 
-        // Release twice should not cause duplicates
-        allocator.release(plan.index);
-        allocator.release(plan.index);
+        plan.lease.take().unwrap().release().unwrap();
+        assert!(plan.lease.is_none());
 
         // Should only get one reuse
         let pod2 = Uuid::new_v4();
         let plan2 = allocator.allocate(pod2, "ns2".into()).unwrap();
-        assert_eq!(plan2.index, 0);
+        assert_eq!(plan2.index(), 0);
 
         let pod3 = Uuid::new_v4();
         let plan3 = allocator.allocate(pod3, "ns3".into()).unwrap();
-        assert_eq!(plan3.index, 1); // Not 0 again
+        assert_eq!(plan3.index(), 1); // Not 0 again
     }
 
     #[cfg(target_os = "linux")]
@@ -1493,7 +1926,7 @@ COMMIT
                 let plan = allocator
                     .allocate(Uuid::new_v4(), "nuc-test".to_string())
                     .expect("pool not exhausted for small n");
-                prop_assert!(indices.insert(plan.index), "duplicate pool index");
+                prop_assert!(indices.insert(plan.index()), "duplicate pool index");
                 // The LINK address is what must be unique per live pod; the
                 // guest address is deliberately shared (#2202).
                 prop_assert!(link_ips.insert(plan.host_ip), "duplicate link IP");
@@ -1606,8 +2039,7 @@ pub fn decide_identity_grant(network: Option<&NetworkSpec>) -> IdentityGrant {
                 offending: entry.clone(),
             };
         };
-        let names_one_host = net.prefix_len() == net.max_prefix_len();
-        if reaches_public_internet(net) && !names_one_host {
+        if reaches_public_internet(net) && !is_one_host(net) {
             return IdentityGrant::Denied {
                 offending: entry.clone(),
             };
@@ -1627,13 +2059,10 @@ pub fn decide_identity_grant(network: Option<&NetworkSpec>) -> IdentityGrant {
 /// to serve. A guest that guessed the port could still reach the listener. The
 /// defence-in-depth version refuses at the serving side too, keyed on the pod's
 /// grant; that is not implemented.
-pub fn workload_api_port_for(
-    identity_enabled: bool,
-    grant: &IdentityGrant,
-    port: u32,
-) -> Option<u32> {
+pub fn workload_api_port_for(identity_enabled: bool, grant: &IdentityGrant) -> Option<u32> {
     if identity_enabled && grant.is_granted() {
-        Some(port)
+        // The inventory's port: the one the bridge binds (`guest_socket`).
+        Some(nucleus_ifc_kernel::VsockListener::WorkloadApi.port())
     } else {
         None
     }
@@ -1642,9 +2071,11 @@ pub fn workload_api_port_for(
 /// The identity manager to register a pod with, or `None`.
 ///
 /// Serving-side mirror of [`workload_api_port_for`]. Withholding the port hides
-/// the endpoint; withholding the REGISTRATION means there is nothing to serve
-/// even to a guest that found it anyway — `WorkloadApiServer` issues against
-/// registered connections, so an unregistered pod has nothing to fetch.
+/// the endpoint; withholding the MANAGER means there is nothing to serve even to a
+/// guest that found it anyway: without one, `pod_boot_identity` starts no workload
+/// API bridge for the pod and mints it no certificate. (This used to say the
+/// node-wide `WorkloadApiServer` issued only against registered connections. That
+/// server had no caller after #2197 and has since been deleted.)
 ///
 /// Generic over the manager type so this composition is compiled and tested on
 /// any host, rather than living only inside the Linux-gated spawn path where a
@@ -1695,7 +2126,12 @@ pub fn dnsmasq_config(gateway: Ipv4Addr, entries: &[ResolvedDnsEntry]) -> String
     config.push_str("no-hosts\n");
     config.push_str("bind-interfaces\n");
     config.push_str(&format!("listen-address={gateway}\n"));
-    config.push_str("port=53\n");
+    // The inventory's port (`HostListener::PodDns`), so this config and the
+    // in-guest probe that queries it cannot disagree.
+    config.push_str(&format!(
+        "port={}\n",
+        nucleus_ifc_kernel::HostListener::POD_DNS_PORT
+    ));
     for entry in entries {
         for ip in &entry.ips {
             config.push_str(&format!("address=/{}/{}\n", entry.host, ip));
@@ -1762,5 +2198,94 @@ mod guest_address_is_constant_tests {
             !pool.contains(&IpAddr::V4(GUEST_GATEWAY)),
             "the constant gateway is inside the link pool"
         );
+    }
+}
+
+#[cfg(test)]
+mod host_command_tests {
+    use super::*;
+
+    fn with_dns() -> NetworkSpec {
+        let mut n = NetworkSpec::nothing_listed();
+        n.dns_allow = vec!["example.test".into()];
+        n
+    }
+
+    /// #3027: every stage a plan will run has its programs declared to the
+    /// preflight, so none is first discovered after Firecracker is running.
+    /// Checked over every combination of node mode, spec policy, `dns_allow`
+    /// and drift check.
+    #[test]
+    fn every_stage_a_plan_runs_has_its_programs_declared() {
+        let bare = NetworkSpec::nothing_listed();
+        let dns = with_dns();
+        for netns in [false, true] {
+            for network in [None, Some(&bare), Some(&dns)] {
+                for drift in [false, true] {
+                    let plan = NetnsPlan::decide(netns, network);
+                    let declared = plan.host_commands(network, drift);
+                    let mut runs: Vec<&[HostCommand]> = Vec::new();
+                    // Mirrors the launch path in main.rs.
+                    if plan.create_netns {
+                        runs.extend([CREATE_NETNS_TOOLS, HOST_POLICY_TOOLS]);
+                    }
+                    if plan.apply_default_deny {
+                        runs.push(DEFAULT_DENY_TOOLS);
+                    }
+                    if plan.allocate_net_plan {
+                        runs.push(SETUP_NETWORK_TOOLS);
+                        if network.is_some_and(|n| !n.dns_allow.is_empty()) {
+                            runs.push(DNS_PROXY_TOOLS);
+                        }
+                    }
+                    if plan.create_netns && drift {
+                        runs.push(SNAPSHOT_TOOLS);
+                    }
+                    for tool in runs.concat() {
+                        assert!(
+                            declared.contains(&tool),
+                            "{tool:?} runs but is not declared (netns={netns}, \
+                             network={}, drift={drift})",
+                            network.is_some()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The case the issue was filed for: a netns pod applies the host policy
+    /// with `nsenter` whether or not its spec has a network block, so the
+    /// preflight must observe it for both.
+    #[test]
+    fn a_netns_pod_declares_nsenter_with_or_without_a_policy() {
+        for network in [None, Some(&NetworkSpec::nothing_listed())] {
+            let plan = NetnsPlan::decide(true, network);
+            assert!(
+                plan.host_commands(network, false)
+                    .contains(&HostCommand::Nsenter),
+                "network={}",
+                network.is_some()
+            );
+        }
+    }
+
+    /// Non-vacuity, in both directions: a node with no netns runs none of them,
+    /// and `dnsmasq` / `iptables-save` are declared only when they will run —
+    /// demanding them otherwise would refuse launches that would have worked.
+    #[test]
+    fn programs_that_will_not_run_are_not_demanded() {
+        let none = NetnsPlan::decide(false, None).host_commands(None, true);
+        assert!(none.is_empty(), "{none:?}");
+
+        let bare = NetworkSpec::nothing_listed();
+        let plain = NetnsPlan::decide(true, Some(&bare)).host_commands(Some(&bare), false);
+        assert!(!plain.contains(&HostCommand::Dnsmasq), "{plain:?}");
+        assert!(!plain.contains(&HostCommand::IptablesSave), "{plain:?}");
+
+        let dns = with_dns();
+        let full = NetnsPlan::decide(true, Some(&dns)).host_commands(Some(&dns), true);
+        assert!(full.contains(&HostCommand::Dnsmasq), "{full:?}");
+        assert!(full.contains(&HostCommand::IptablesSave), "{full:?}");
     }
 }

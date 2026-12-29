@@ -27,10 +27,11 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use ed25519_dalek::SigningKey;
 use nucleus_provenance_memory::{SignedTaskRef, TokenError, TokenScope};
 use portcullis_core::discharge::{
-    preflight_action, ActionTerm, DischargedBundle, PreflightResult, VerifiedScope,
+    ActionTerm, DischargedBundle, PreflightResult, VerifiedScope, preflight_action,
 };
 use portcullis_core::flow::NodeKind;
 use portcullis_core::ifc_api::FlowTracker;
@@ -38,9 +39,10 @@ use portcullis_core::labeled::{self, Labeled};
 use portcullis_core::{CapabilityLattice, CapabilityLevel, IFCLabel, Operation, SinkClass};
 
 use crate::{
-    production_effects, AgentSpawnEffect, EffectError, FileEffect, GitEffect, ShellEffect,
-    ShellOutput, WebEffect,
+    AgentSpawnEffect, EffectError, FileEffect, GitEffect, ShellEffect, ShellOutput, WebEffect,
+    act_commit, act_push, act_run, production_effects,
 };
+use portcullis_core::act::Act;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // VerifiedTaskRef — typestate proof that a task token verified (PR2, #2032)
@@ -60,16 +62,17 @@ use crate::{
 /// Fields are private: callers read the granted authority through
 /// [`scope`](Self::scope) but can never fabricate a `VerifiedTaskRef` with a
 /// scope the signature chain did not authorize.
+///
+/// Only the verified SCOPE is kept. The token chain and root anchor used to
+/// be retained "so a parent can attenuate it for a child" — that path
+/// (`spawn_child_with_token`) had no caller and was removed in the
+/// certificate convergence: a child pod's authority is a `LatticeCertificate`
+/// minted by the node from the parent's, and the task token is derived from
+/// that certificate's effective lattice (#2444).
 #[derive(Debug, Clone)]
 pub struct VerifiedTaskRef {
-    /// The owned, verified token chain (retained so a parent can attenuate it
-    /// for a child; re-verified on every hop).
-    token: SignedTaskRef,
     /// The effective (most-attenuated) scope, cloned out of `verify`'s borrow.
     scope: TokenScope,
-    /// The root issuer key this token was pinned to — reused as the trust
-    /// anchor when re-verifying attenuated children.
-    root_issuer: [u8; 32],
 }
 
 impl VerifiedTaskRef {
@@ -89,30 +92,15 @@ impl VerifiedTaskRef {
         now: u64,
         expected_nonce: [u8; 16],
     ) -> Result<Self, TokenError> {
-        // Clone the effective scope out of the borrowed verify result, then the
-        // borrow ends and we can move `signed` into the owned typestate.
+        // The chain is verified and then dropped: only the effective scope
+        // is carried, so the raw, re-presentable token is never handed on.
         let scope = signed.verify(&root_issuer, now, &expected_nonce)?.clone();
-        Ok(Self {
-            token: signed,
-            scope,
-            root_issuer,
-        })
+        Ok(Self { scope })
     }
 
     /// The verified effective (most-attenuated) scope this token grants.
     pub fn scope(&self) -> &TokenScope {
         &self.scope
-    }
-
-    /// The owned token chain (for parent-side attenuation). Crate-internal so
-    /// the raw, re-presentable token is not handed to agent code.
-    pub(crate) fn token(&self) -> &SignedTaskRef {
-        &self.token
-    }
-
-    /// The pinned root trust anchor (reused when re-verifying children).
-    pub(crate) fn root_issuer(&self) -> &[u8; 32] {
-        &self.root_issuer
     }
 }
 
@@ -348,6 +336,98 @@ impl ReadOutput {
     /// The FlowTracker node ID for this read (for IFC ancestry tracking).
     pub fn node_id(&self) -> u64 {
         self.node_id
+    }
+}
+
+/// Which runtime `NodeKind` each compile-time-labelled output lifts.
+///
+/// # Why a registry and not an inference
+///
+/// The `Labeled<T, I, C>` machinery in `portcullis_core::labeled` is a
+/// Denning-style security lattice encoded in the trait system, and its own
+/// `compile_fail` doctest proves the thing that matters: `Secret` data cannot
+/// reach a function requiring `ConfAtMost<Public>`. That is a compile error, not
+/// a check someone runs.
+///
+/// The registry lists the kinds lifted at a production boundary. Other kinds
+/// are tracked by `FlowTracker` at runtime, which is
+/// sound but is a check rather than a proof — and a check has to be reached.
+///
+/// This registry is how the gap gets a number. Each row says "this `NodeKind`
+/// has been lifted to the type system, by this output type". The gate reads the
+/// `NodeKind` enum for the population and this array for the discharge, so both
+/// sides are syntax and neither needs a resolver — the discipline
+/// `inert_authority`'s closed witness vocabulary already uses.
+///
+/// A row cannot over-claim: the gate checks the named type exists and carries a
+/// `Labeled<` field. A row naming a type that does not, or does not label, is a
+/// failure rather than a free point.
+pub const LIFTED_TO_TYPES: [(&str, &str); 4] = [
+    // A file read is trusted input at internal confidentiality.
+    ("FileRead", "ReadOutput"),
+    // Web content is adversarial at public confidentiality: passing it where
+    // `Trusted` is required does not compile.
+    ("WebContent", "FetchOutput"),
+    ("ToolResponse", "ToolResponseOutput"),
+    ("HTTPResponse", "NodeHttpResponse"),
+];
+
+/// Payload from the authenticated node management API.
+/// The tags match the runtime HTTP response observation.
+pub struct NodeHttpResponse<T> {
+    payload: Labeled<T, labeled::Untrusted, labeled::Internal>,
+}
+
+impl<T> std::fmt::Debug for NodeHttpResponse<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeHttpResponse").finish_non_exhaustive()
+    }
+}
+
+impl<T> NodeHttpResponse<T> {
+    pub fn from_node_payload(payload: T) -> Self {
+        Self {
+            payload: Labeled::new(payload),
+        }
+    }
+
+    /// Release the value at the authorized workload response boundary. The caller
+    /// remains responsible for runtime flow observation.
+    pub fn into_workload_payload(self) -> T {
+        self.payload.into_inner()
+    }
+}
+
+/// Binary tool response at the authenticated artifact read boundary.
+/// Its label agrees with the intrinsic IFC label of `NodeKind::ToolResponse`.
+///
+/// ```
+/// use portcullis_core::labeled::{ConfAtMost, Internal, Labeled, Untrusted};
+/// use portcullis_effects::runtime::ToolResponseOutput;
+/// fn internal_sink<C: ConfAtMost<Internal>>(_: Labeled<Vec<u8>, Untrusted, C>) {}
+/// internal_sink(ToolResponseOutput::from_bytes(vec![42]).into_data());
+/// ```
+///
+/// ```compile_fail,E0277
+/// use portcullis_core::labeled::{ConfAtMost, Public, Labeled, Untrusted};
+/// use portcullis_effects::runtime::ToolResponseOutput;
+/// fn public_sink<C: ConfAtMost<Public>>(_: Labeled<Vec<u8>, Untrusted, C>) {}
+/// public_sink(ToolResponseOutput::from_bytes(vec![42]).into_data());
+/// ```
+pub struct ToolResponseOutput {
+    data: Labeled<Vec<u8>, labeled::Untrusted, labeled::Internal>,
+}
+
+impl ToolResponseOutput {
+    /// Attach the tool response label as soon as the bounded read succeeds.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            data: Labeled::new(bytes),
+        }
+    }
+
+    pub fn into_data(self) -> Labeled<Vec<u8>, labeled::Untrusted, labeled::Internal> {
+        self.data
     }
 }
 
@@ -691,8 +771,14 @@ impl NucleusRuntime {
         &mut self,
         _token: &UnmediatedAccess,
         proof: DischargedBundle,
+        // `+ use<>` is edition-2024 precise capturing. An RPIT there now captures
+        // every in-scope lifetime, including the `&mut self`, which would keep the
+        // runtime mutably borrowed for as long as the returned effects live --
+        // making `rt.flow_tracker()` unusable afterwards. The value borrows
+        // nothing (`production_effects` takes an owned clone of the policy), so
+        // capturing nothing is both correct and what the 2021 behaviour was.
     ) -> Result<
-        impl FileEffect + WebEffect + ShellEffect + GitEffect + AgentSpawnEffect,
+        impl FileEffect + WebEffect + ShellEffect + GitEffect + AgentSpawnEffect + use<>,
         RuntimeError,
     > {
         // `preflight_unmediated` discharges against the strictest egress sink,
@@ -838,8 +924,12 @@ impl NucleusRuntime {
     }
 
     /// Preflight a shell command — returns proof bundle without executing.
-    pub fn preflight_shell(&self) -> Result<DischargedBundle, RuntimeError> {
-        let term = self.build_term(Operation::RunBash, SinkClass::BashExec);
+    ///
+    /// Takes `cmd`. It did not, and could not therefore mint a bundle bound to
+    /// the command: the caller supplied it afterwards, to `run_shell`. A proof
+    /// obtained before the target exists cannot be a proof about the target.
+    pub fn preflight_shell(&self, cmd: &str) -> Result<DischargedBundle, RuntimeError> {
+        let term = self.build_term_for(&act_run(cmd));
         self.discharge(&term)
     }
 
@@ -864,8 +954,11 @@ impl NucleusRuntime {
     }
 
     /// Preflight a git commit — returns proof bundle without executing.
-    pub fn preflight_commit(&self) -> Result<DischargedBundle, RuntimeError> {
-        let term = self.build_term(Operation::GitCommit, SinkClass::GitCommit);
+    ///
+    /// Takes `message`, for the reason [`preflight_shell`](Self::preflight_shell)
+    /// takes `cmd`.
+    pub fn preflight_commit(&self, message: &str) -> Result<DischargedBundle, RuntimeError> {
+        let term = self.build_term_for(&act_commit(message));
         self.discharge(&term)
     }
 
@@ -890,8 +983,13 @@ impl NucleusRuntime {
     }
 
     /// Preflight a git push — returns proof bundle without executing.
-    pub fn preflight_push(&self) -> Result<DischargedBundle, RuntimeError> {
-        let term = self.build_term(Operation::GitPush, SinkClass::GitPush);
+    ///
+    /// Takes `remote`, for the reason [`preflight_shell`](Self::preflight_shell)
+    /// takes `cmd`. The branch is not part of the binding — see
+    /// `RealEffects::push`, which explains why the mint and the spend must
+    /// agree on exactly this much and no more.
+    pub fn preflight_push(&self, remote: &str) -> Result<DischargedBundle, RuntimeError> {
+        let term = self.build_term_for(&act_push(remote));
         self.discharge(&term)
     }
 
@@ -937,6 +1035,26 @@ impl NucleusRuntime {
     /// highest taint as the artifact label. This ensures the discharge checks
     /// (IntegrityGate, NoAdversarialAncestry, DerivationClear) operate on
     /// actual session state, not fabricated defaults.
+    /// Build an `ActionTerm` for a specific [`Act`], so the bundle it discharges
+    /// binds the target and not only its category.
+    ///
+    /// [`build_term`](Self::build_term) sets `subject` from `self.task` — the
+    /// agent's prose description of what it is doing. That is useful in a
+    /// denial message and useless as a binding: a bundle whose subject is
+    /// "refactor the parser" authorises any shell command at all. The three
+    /// verbs whose effects actually spawn a process go through here instead,
+    /// and their `preflight_*` takes the target for that reason.
+    ///
+    /// The remaining `preflight_*` methods still use `build_term`. That is
+    /// visible rather than hidden: each one that has not moved is a verb whose
+    /// authority still binds a category, and `Authority::spend` (as opposed to
+    /// `spend_on`) is the matching half.
+    fn build_term_for(&self, act: &Act) -> ActionTerm {
+        let mut term = self.build_term(act.operation(), act.sink_class());
+        term.subject = act.subject();
+        term
+    }
+
     fn build_term(&self, operation: Operation, sink_class: SinkClass) -> ActionTerm {
         // Back-compat shim: the discharge `ActionTerm` shape is unchanged. The
         // verified task scope (PR2) is discarded here; callers that need it use
@@ -1210,95 +1328,22 @@ impl NucleusRuntime {
             // raises both taint ceiling (OpaqueExternal) and conf ceiling.
             // A more precise approach would set ceilings directly, but
             // the FlowTracker API only allows raising via observation.
-            let _ = child
+            // The result is PROPAGATED, not discarded. This used to be
+            // `let _ = ...` (ADR 0007 C-5). A sentinel that fails to be observed
+            // leaves the child's ceilings BELOW the parent's, so a tainted parent
+            // hands back a child that reads as CLEAN — the taint escape this
+            // branch exists to prevent, and it would be silent. ADR 0007 A-2:
+            // "I could not look" is never "I looked and it was fine."
+            child
                 .flow_tracker_mut()
-                .observe(portcullis_core::flow::NodeKind::WebContent);
+                .observe(portcullis_core::flow::NodeKind::WebContent)
+                .map_err(|e| {
+                    RuntimeError::Config(format!(
+                        "child runtime could not inherit the parent's flow ceilings: {e}"
+                    ))
+                })?;
         }
 
-        Ok(child)
-    }
-
-    /// Spawn a child runtime **and** propagate an attenuated capability token
-    /// (PR2, #2032).
-    ///
-    /// This is [`spawn_child`](Self::spawn_child) plus token minting. It runs
-    /// the identical capability-ceiling attenuation (child ≤ parent on every
-    /// dimension, inherited taint/confidentiality) and, alongside it, the parent
-    /// mints the child's [`SignedTaskRef`] by **attenuation**: it appends a block
-    /// granting `child_scope`, signs it with the parent-held `attenuator` key,
-    /// and pins the child's effective nonce to the parent-generated
-    /// `child_nonce`. The freshly minted token is then re-verified under the
-    /// parent's own root anchor with `expected_nonce = child_nonce`.
-    ///
-    /// ## The locked invariant (why this method exists)
-    ///
-    /// Every token input is **host/parent-controlled**: `child_scope`,
-    /// `child_nonce`, `issued_at`, `ttl`, `now`, and `attenuator` are arguments
-    /// supplied by the spawning host; the trust anchor (`root_issuer`) is read
-    /// from the parent's already-verified token. **None is read from `task` or
-    /// any agent-facing field.** In particular the child can neither choose nor
-    /// observe its `expected_nonce`. That is the truncation defense from
-    /// [`SignedTaskRef::verify`]'s module docs: a child that drops its own
-    /// attenuation block to recover the parent's wider scope ends on a block
-    /// whose nonce ≠ `child_nonce`, so re-verification fails
-    /// `TokenError::NonceMismatch`.
-    ///
-    /// Because the mint is re-verified fail-closed, a **widening** `child_scope`
-    /// (⊋ the parent's effective scope) is rejected (`Err`) — no child runtime
-    /// carrying an out-of-scope token can be constructed.
-    ///
-    /// Requires the parent to hold a verified task token; otherwise returns
-    /// [`RuntimeError::Config`] (use [`spawn_child`](Self::spawn_child) for
-    /// capability-only delegation).
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_child_with_token(
-        &self,
-        child_profile: PolicyProfile,
-        task: impl Into<String>,
-        child_scope: TokenScope,
-        child_nonce: [u8; 16],
-        issued_at: u64,
-        ttl: u64,
-        now: u64,
-        attenuator: &SigningKey,
-    ) -> Result<NucleusRuntime, RuntimeError> {
-        // The parent must hold a verified token to attenuate from.
-        let parent_token = self.task_token.as_ref().ok_or_else(|| {
-            RuntimeError::Config(
-                "spawn_child_with_token requires the parent to hold a verified task \
-                 token; use spawn_child for capability-only delegation"
-                    .to_string(),
-            )
-        })?;
-
-        // Capability-level attenuation (child ≤ parent) + taint inheritance +
-        // build. Reuses the audited spawn_child path so the ceiling check is not
-        // duplicated. This is the existing child ≤ parent point.
-        let mut child = self.spawn_child(child_profile, task)?;
-
-        // Token attenuation ALONGSIDE the capability attenuation. `child_scope`
-        // is the parent-supplied tightening; the re-verify below enforces
-        // child_scope ⊆ parent effective scope (any widening → Err).
-        let child_token =
-            parent_token
-                .token()
-                .attenuate(child_scope, child_nonce, issued_at, ttl, attenuator);
-
-        // Re-verify under the SAME pinned root anchor, with expected_nonce set
-        // to the parent-generated child_nonce (never agent-chosen). Fail-closed:
-        // widened / expired / spliced / truncated → Err, so `child.task_token`
-        // is `Some` only for a token that provably verified as ⊆ parent.
-        let verified =
-            VerifiedTaskRef::verify(child_token, *parent_token.root_issuer(), now, child_nonce)
-                .map_err(|e| RuntimeError::Denied {
-                    attempted: format!("mint attenuated task token for child {child_profile}"),
-                    reason: format!("attenuated token failed verification: {e}"),
-                    suggestion: "ensure child_scope ⊆ the parent's verified scope and the \
-                         token is unexpired"
-                        .to_string(),
-                })?;
-
-        child.task_token = Some(verified);
         Ok(child)
     }
 
@@ -1573,6 +1618,14 @@ impl NucleusRuntimeBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_http_response_tags_match_runtime_flow_labels() {
+        let response = NodeHttpResponse::from_node_payload(());
+        let label = portcullis_core::flow::intrinsic_label(NodeKind::HTTPResponse, 0);
+        assert_eq!(response.payload.integrity_level(), label.integrity);
+        assert_eq!(response.payload.conf_level(), label.confidentiality);
+    }
 
     // ── PR-B token helpers ──────────────────────────────────────────────
     //
@@ -2188,7 +2241,7 @@ mod tests {
     fn run_shell_denied_by_research_profile() {
         let mut rt = rt_tok(PolicyProfile::Research);
         let result = {
-            let p = rt.preflight_shell().unwrap();
+            let p = rt.preflight_shell("echo hello").unwrap();
             rt.run_shell("echo hello", p)
         };
         assert!(result.is_err());
@@ -2199,7 +2252,7 @@ mod tests {
     fn git_push_denied_by_codegen_profile() {
         let mut rt = rt_tok(PolicyProfile::Codegen);
         let result = {
-            let p = rt.preflight_push().unwrap();
+            let p = rt.preflight_push("origin").unwrap();
             rt.git_push("origin", "main", p)
         };
         assert!(result.is_err());
@@ -2210,7 +2263,7 @@ mod tests {
     fn denied_error_mentions_capability() {
         let mut rt = rt_tok(PolicyProfile::ReadOnly);
         let result = {
-            let p = rt.preflight_shell().unwrap();
+            let p = rt.preflight_shell("echo hello").unwrap();
             rt.run_shell("echo hello", p)
         };
         let err = result.unwrap_err();
@@ -2332,7 +2385,7 @@ mod tests {
         // Codegen has git_commit but NOT git_push
         let mut rt = rt_tok(PolicyProfile::Codegen);
         let result = {
-            let p = rt.preflight_push().unwrap();
+            let p = rt.preflight_push("origin").unwrap();
             rt.git_push("origin", "main", p)
         };
         assert!(result.is_err());
@@ -2379,7 +2432,7 @@ mod tests {
             .build();
 
         let result = {
-            let p = rt.preflight_commit().unwrap();
+            let p = rt.preflight_commit("test commit").unwrap();
             rt.git_commit("test commit", p)
         };
         if let Err(RuntimeError::Denied { .. }) = &result {
@@ -2421,7 +2474,7 @@ mod tests {
             .task_token(token, root_vk, now, nonce)
             .expect("full-scope test token verifies")
             .build();
-        let p = rt.preflight_commit().unwrap();
+        let p = rt.preflight_commit("scoped").unwrap();
         rt.git_commit("scoped", p).expect("commit should succeed");
 
         assert_eq!(
@@ -2436,7 +2489,7 @@ mod tests {
         let mut rt = rt_tok(PolicyProfile::Codegen);
         // run_shell may fail on I/O but should NOT fail on policy
         let result = {
-            let p = rt.preflight_shell().unwrap();
+            let p = rt.preflight_shell("echo test").unwrap();
             rt.run_shell("echo test", p)
         };
         if let Err(RuntimeError::Denied { .. }) = &result {
@@ -2579,6 +2632,37 @@ mod tests {
         assert!(!child.can(RuntimeCapability::WriteFiles)); // ReadOnly has no write
     }
 
+    /// A tainted parent must hand back a tainted child.
+    ///
+    /// `spawn_child` raises the child's ceilings by observing a sentinel node,
+    /// and that call's result was discarded until ADR 0007 C-5. Nothing asserted
+    /// the propagation, so the discard was invisible: a failed observation would
+    /// have produced a child reading as clean out of a tainted parent. This is
+    /// the property that makes the returned error worth returning.
+    #[test]
+    fn a_tainted_parent_hands_back_a_tainted_child() {
+        let mut parent = NucleusRuntime::builder()
+            .profile(PolicyProfile::Codegen)
+            .build();
+        parent
+            .flow_tracker_mut()
+            .observe(portcullis_core::flow::NodeKind::WebContent)
+            .expect("a parent observes web content");
+        assert!(
+            parent.is_tainted(),
+            "the parent is tainted after observing web content"
+        );
+
+        let child = parent
+            .spawn_child(PolicyProfile::ReadOnly, "review")
+            .expect("ReadOnly is under Codegen");
+
+        assert!(
+            child.is_tainted(),
+            "a tainted parent must not hand back a child that reads as clean"
+        );
+    }
+
     #[test]
     fn spawn_child_rejects_escalation() {
         let parent = NucleusRuntime::builder()
@@ -2629,7 +2713,6 @@ mod tests {
         }
 
         const ROOT_NONCE: [u8; 16] = [0u8; 16];
-        const CHILD_NONCE: [u8; 16] = [7u8; 16]; // N' — parent-pinned
         const NOW: u64 = 1_200;
         const ISSUED_AT: u64 = 1_000;
         const TTL: u64 = 500;
@@ -2640,11 +2723,6 @@ mod tests {
                 vec![Operation::ReadFiles, Operation::EditFiles],
                 vec!["src/**".to_string()],
             )
-        }
-
-        // A strict subset S' ⊆ S (drop EditFiles, narrow the path).
-        fn scope_s_prime() -> TokenScope {
-            TokenScope::new(vec![Operation::ReadFiles], vec!["src/lib.rs".to_string()])
         }
 
         // A root token granting S, signed by `root`.
@@ -2666,200 +2744,6 @@ mod tests {
         // 1. Parent(scope S) → spawn_child_with_token → child token S' ⊆ S with
         //    pinned nonce N'; child builds (attenuated_token, N') → Ok, and the
         //    verified scope reachable at build_term is S'.
-        #[test]
-        fn spawn_child_mints_pinned_subset_token() {
-            let root = key(1);
-            let parent = parent_with_token(&root);
-            assert_eq!(parent.task_scope(), Some(&scope_s()));
-
-            let attenuator = key(2); // parent-held attenuation key
-            let child = parent
-                .spawn_child_with_token(
-                    PolicyProfile::ReadOnly,
-                    "child task",
-                    scope_s_prime(),
-                    CHILD_NONCE,
-                    ISSUED_AT,
-                    TTL,
-                    NOW,
-                    &attenuator,
-                )
-                .expect("subset attenuation must mint + verify");
-
-            // The verified scope reachable on the term-building path is S'.
-            assert_eq!(child.task_scope(), Some(&scope_s_prime()));
-            let (_term, scope_at_build_term) =
-                child.build_term_scoped(Operation::ReadFiles, SinkClass::AuditLogAppend);
-            assert_eq!(scope_at_build_term, Some(scope_s_prime()));
-        }
-
-        // 2. A WIDENED child token (scope ⊋ S') → verify returns Err (subset
-        //    check) → no runtime with a widened scope can be constructed.
-        #[test]
-        fn widened_child_token_is_rejected() {
-            let root = key(1);
-            let parent = parent_with_token(&root);
-            let attenuator = key(2);
-
-            // RunBash + "etc/**" are OUTSIDE the parent scope S → widening.
-            let widened = TokenScope::new(
-                vec![Operation::ReadFiles, Operation::RunBash],
-                vec!["etc/**".to_string()],
-            );
-            let result = parent.spawn_child_with_token(
-                PolicyProfile::ReadOnly,
-                "child task",
-                widened,
-                CHILD_NONCE,
-                ISSUED_AT,
-                TTL,
-                NOW,
-                &attenuator,
-            );
-            assert!(
-                matches!(result, Err(RuntimeError::Denied { .. })),
-                "widening child scope must be rejected, got {result:?}"
-            );
-        }
-
-        // 3. A TRUNCATED token (child drops its attenuation block to recover the
-        //    parent scope S) → effective nonce ≠ N' → verify fails on the pinned
-        //    nonce → Err. This is the load-bearing truncation defense.
-        #[test]
-        fn truncated_token_fails_on_pinned_nonce() {
-            let root = key(1);
-            let attenuator = key(2);
-            let root_vk = root.verifying_key().to_bytes();
-
-            // Parent mints the honest child token (root S → child S', nonce N').
-            let honest_child = root_token(&root).attenuate(
-                scope_s_prime(),
-                CHILD_NONCE,
-                ISSUED_AT,
-                TTL,
-                &attenuator,
-            );
-            // Sanity: the honest child verifies under the pinned nonce.
-            assert!(
-                VerifiedTaskRef::verify(honest_child.clone(), root_vk, NOW, CHILD_NONCE).is_ok()
-            );
-
-            // The malicious holder TRUNCATES: drop the child block, present just
-            // the root (which alone grants the wider scope S).
-            let mut truncated = honest_child;
-            truncated.blocks.truncate(1);
-            assert_eq!(
-                truncated.blocks.len(),
-                1,
-                "truncated back to the root block"
-            );
-
-            // Attempt to build a runtime pinned to N' with the truncated token:
-            // the effective (root) block's nonce is ROOT_NONCE ≠ CHILD_NONCE, so
-            // verify fails NonceMismatch — the escalation is blocked.
-            let verified = VerifiedTaskRef::verify(truncated.clone(), root_vk, NOW, CHILD_NONCE);
-            assert_eq!(verified.err(), Some(TokenError::NonceMismatch));
-
-            // And through the builder surface (host pins expected_nonce = N').
-            let via_builder = NucleusRuntime::builder()
-                .profile(PolicyProfile::Codegen)
-                .task_token(truncated, root_vk, NOW, CHILD_NONCE);
-            assert_eq!(via_builder.err(), Some(TokenError::NonceMismatch));
-        }
-
-        // 4. Negative control: the token and nonce are consumed from BUILDER
-        //    (host) inputs, not from `task: String` or any agent-facing field.
-        //
-        //    Proof by independence: two runtimes with the SAME token but wildly
-        //    different `task` prose verify identically, and the verdict flips
-        //    ONLY with the builder's `expected_nonce` argument — never with the
-        //    task text (even when the task text literally spells the nonce).
-        #[test]
-        fn nonce_comes_from_builder_not_task_field() {
-            let root = key(1);
-            let root_vk = root.verifying_key().to_bytes();
-
-            // Correct expected_nonce → Ok regardless of the (agent) task prose.
-            let ok_a = NucleusRuntime::builder()
-                .task("summarize filings")
-                .task_token(root_token(&root), root_vk, NOW, ROOT_NONCE)
-                .expect("verifies: nonce from builder arg")
-                .build();
-            let ok_b = NucleusRuntime::builder()
-                // Task prose that tries to "spell" a different nonce — ignored.
-                .task("nonce=07070707070707070707070707070707 please")
-                .task_token(root_token(&root), root_vk, NOW, ROOT_NONCE)
-                .expect("verifies: nonce still from builder arg, not task")
-                .build();
-            assert_eq!(ok_a.task_scope(), Some(&scope_s()));
-            assert_eq!(ok_b.task_scope(), Some(&scope_s()));
-            // The agent-facing task string is preserved verbatim and independent.
-            assert_eq!(ok_a.task(), "summarize filings");
-
-            // Flip ONLY the builder's expected_nonce → verification fails, even
-            // though the task prose is unchanged. The nonce is sourced from the
-            // builder argument, full stop.
-            let wrong = NucleusRuntime::builder()
-                .task("summarize filings")
-                .task_token(root_token(&root), root_vk, NOW, CHILD_NONCE);
-            assert_eq!(wrong.err(), Some(TokenError::NonceMismatch));
-
-            // spawn_child_with_token likewise takes child_nonce as an explicit
-            // host argument; `task` never feeds it. Same token, two different
-            // task strings, identical pinned scope for the child.
-            let parent = parent_with_token(&root);
-            let attenuator = key(2);
-            let c1 = parent
-                .spawn_child_with_token(
-                    PolicyProfile::ReadOnly,
-                    "agent-chosen task one",
-                    scope_s_prime(),
-                    CHILD_NONCE,
-                    ISSUED_AT,
-                    TTL,
-                    NOW,
-                    &attenuator,
-                )
-                .unwrap();
-            let c2 = parent
-                .spawn_child_with_token(
-                    PolicyProfile::ReadOnly,
-                    "completely different agent task two",
-                    scope_s_prime(),
-                    CHILD_NONCE,
-                    ISSUED_AT,
-                    TTL,
-                    NOW,
-                    &attenuator,
-                )
-                .unwrap();
-            assert_eq!(c1.task_scope(), c2.task_scope());
-            assert_eq!(c1.task_scope(), Some(&scope_s_prime()));
-        }
-
-        // Guard: spawn_child_with_token requires a parent token (fail-closed
-        // Config error), so capability-only sessions can't silently mint tokens.
-        #[test]
-        fn spawn_child_with_token_requires_parent_token() {
-            let parent = NucleusRuntime::builder()
-                .profile(PolicyProfile::Codegen)
-                .build();
-            let attenuator = key(2);
-            let result = parent.spawn_child_with_token(
-                PolicyProfile::ReadOnly,
-                "child",
-                scope_s_prime(),
-                CHILD_NONCE,
-                ISSUED_AT,
-                TTL,
-                NOW,
-                &attenuator,
-            );
-            assert!(matches!(result, Err(RuntimeError::Config(_))));
-        }
-
-        // Guard: plain spawn_child does NOT propagate the token (strictly less
-        // authority — safe default, unchanged behavior).
         #[test]
         fn plain_spawn_child_does_not_propagate_token() {
             let root = key(1);

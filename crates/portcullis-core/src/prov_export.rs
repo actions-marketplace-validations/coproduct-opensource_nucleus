@@ -39,6 +39,16 @@ fn u8_to_node_kind(v: u8) -> NodeKind {
         16 => NodeKind::DeterministicBind,
         17 => NodeKind::ImageContent,
         18 => NodeKind::AudioContent,
+        19 => NodeKind::PDFContent,
+        // 20/21 were missing here while `NodeKind::discriminant()` has assigned
+        // them since the MCP kinds landed, so both decoded to PDFContent via the
+        // fallback. Fail-safe (all three are adversarial) but wrong; fixed while
+        // adding 22 rather than left as a trap beside new code.
+        20 => NodeKind::McpToolResult,
+        21 => NodeKind::McpToolDescription,
+        22 => NodeKind::SponsoredOffer,
+        // Unknown discriminants decode to an ADVERSARIAL kind, never a trusted
+        // one: an unrecognised node must fail closed.
         _ => NodeKind::PDFContent,
     }
 }
@@ -134,6 +144,8 @@ fn prov_category(kind: NodeKind) -> ProvCategory {
         NodeKind::FileRead
         | NodeKind::WebContent
         | NodeKind::McpToolResult
+        | NodeKind::SponsoredOffer
+        | NodeKind::McpToolDescription
         | NodeKind::MemoryRead
         | NodeKind::EnvVar
         | NodeKind::Secret
@@ -198,6 +210,8 @@ fn node_kind_str(kind: NodeKind) -> &'static str {
         NodeKind::ToolResponse => "ToolResponse",
         NodeKind::WebContent => "WebContent",
         NodeKind::McpToolResult => "McpToolResult",
+        NodeKind::SponsoredOffer => "SponsoredOffer",
+        NodeKind::McpToolDescription => "McpToolDescription",
         NodeKind::MemoryRead => "MemoryRead",
         NodeKind::MemoryWrite => "MemoryWrite",
         NodeKind::FileRead => "FileRead",
@@ -389,6 +403,16 @@ mod tests {
     /// The serialized document must not carry relation keys at all — a consumer
     /// reading the JSON should see plainly that no derivation was asserted,
     /// rather than an empty object that looks like a graph with no findings.
+    /// `serde_json` is an OPTIONAL dependency (`artifact`), and `default = []`. A unit
+    /// test inside `src/` has no `required-features` to lean on the way the `[[test]]` targets
+    /// do, so it has to carry the gate itself -- which the sibling `prov_json_serializes` does
+    /// and this one did not.
+    ///
+    /// It compiled anyway under `cargo test -p portcullis-core`, where something in the
+    /// dev-dependency graph turns `artifact` on, and broke under `cargo test --workspace`, where
+    /// feature unification does not. That is why it reached main: the gauntlet does not run the
+    /// workspace suite, so the two commands disagreed and only CI saw it.
+    #[cfg(feature = "artifact")]
     #[test]
     fn serialized_document_omits_relation_keys_entirely() {
         let obs = vec![

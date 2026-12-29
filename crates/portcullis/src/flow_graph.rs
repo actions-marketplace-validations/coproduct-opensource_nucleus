@@ -4,23 +4,30 @@
 //! label accumulator (where reading web content blocks ALL subsequent writes),
 //! the DAG tracks actual causal dependencies. An action that depends only on
 //! local files is unaffected by web content read elsewhere in the session.
+//!
+//! An action's authority comes from its control chain alone; every other
+//! label dimension from all its ancestry. See [`ActionParents`] and
+//! `flow_graph_authority.rs` (#3459).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use tracing::warn;
 
+#[cfg(feature = "crypto")]
+use crate::kernel::VerifiedDeclassification;
+
 use portcullis_core::effect::EffectKind;
 use portcullis_core::flow::{
-    check_flow, intrinsic_label, propagate_label, FlowNode, FlowVerdict, NodeId, NodeKind,
-    QuarantineVerdict, TrustAncestryResult, MAX_PARENTS,
+    intrinsic_label, propagate_label, FlowNode, FlowVerdict, NodeId, NodeKind, QuarantineVerdict,
+    TrustAncestryResult, MAX_PARENTS,
 };
 use portcullis_core::ifc_api::SafetyCheck;
 use portcullis_core::receipt::{
     build_receipt, FlowReceipt, TombstonedAncestor, MAX_RECEIPT_ANCESTORS,
 };
 use portcullis_core::{
-    default_sink_class, ConfLevel, ContentHash, DerivationClass, IFCLabel, IntegLevel, Operation,
-    SinkClass,
+    default_sink_class, AuthorityLevel, ConfLevel, ContentHash, DerivationClass, IFCLabel,
+    IntegLevel, Operation, SinkClass,
 };
 
 /// Errors during graph operations.
@@ -208,12 +215,20 @@ pub struct FlowDecision {
     pub verdict: FlowVerdict,
     /// The NodeId assigned to this action in the graph.
     pub node_id: NodeId,
-    /// The propagated label for this action.
+    /// The propagated label for this action: the full join over every
+    /// parent, control and data. Its `authority` is that join too, which is
+    /// NOT what the verdict was judged by — see [`Self::authority`].
     pub label: IFCLabel,
+    /// The authority the verdict was judged by: what the control chain
+    /// conferred (#3459), lowered by the judged label's own authority only
+    /// when that is `NoAuthority` or the label is `Adversarial`.
+    pub authority: AuthorityLevel,
 }
 
 const MAX_DENIED_NODES: usize = 1024;
-const MAX_QUARANTINED_NODES: usize = 4096;
+// MAX_QUARANTINED_NODES is deliberately gone (SECURITY_TODO #18). `denied` can
+// be capped because eviction TOMBSTONES the node (#480) — fail-closed. Taint
+// cannot: it must persist to be inherited, so a cap could only discard it.
 
 /// Maximum number of slots in the nodes Vec before compaction.
 ///
@@ -308,7 +323,15 @@ pub struct FlowGraph {
     denied: BTreeSet<NodeId>,
     /// Node IDs of explicitly quarantined artifacts.
     /// Descendants inherit quarantine status via causal ancestry traversal.
-    /// Capped at [`MAX_QUARANTINED_NODES`] with oldest-first eviction.
+    ///
+    /// **Not capped, deliberately** (SECURITY_TODO #18). This set used to evict
+    /// oldest-first at a 4096 ceiling, which was wrong twice over: it discarded
+    /// security state that [`FlowGraph::maybe_compact`] goes out of its way to
+    /// PRESERVE ("they carry security-critical state"), and it did not even
+    /// bound the set, because two of the three insertion sites never ran the
+    /// cap. Growth is bounded in practice by the node population, and a
+    /// `NodeId` is 8 bytes; forgetting a taint to save 32 KB is not a trade
+    /// this type gets to make silently.
     quarantined: BTreeSet<NodeId>,
     /// Audit log of compacted nodes, preserving their labels.
     /// Prevents "compaction laundering" — the taint information survives
@@ -354,6 +377,20 @@ pub struct FlowGraph {
     /// in a side map (like `field_lineage`) so the `Copy` extracted `FlowNode`
     /// is untouched.
     content_hashes: HashMap<NodeId, ContentHash>,
+    /// The authority each node's CONTROL chain conferred (#3459), for the two
+    /// kinds of node that have one:
+    ///
+    /// - a rooted [`NodeKind::ModelPlan`]: what it confers when an action
+    ///   names it as control. A plan with no entry is not rooted and confers
+    ///   `NoAuthority`.
+    /// - an action: the chain authority its verdict was judged by, so a
+    ///   receipt recomputed later ([`build_receipt_for`](Self::build_receipt_for))
+    ///   judges by the same authority the insert did. An action never confers
+    ///   authority itself — its kind decides that, not this entry.
+    ///
+    /// A side map for the same reason as `declass_scopes`: `FlowNode` is the
+    /// extracted `Copy` struct, and its parents do not record their role.
+    control_authority: BTreeMap<NodeId, AuthorityLevel>,
     /// Monotonic session taint ceiling — the join of every observed node's
     /// `derivation`. A **ratchet field updated at observe time**, not a scan of
     /// live nodes, so `maybe_compact()` tombstoning can never launder it. Mirrors
@@ -400,7 +437,11 @@ pub struct FlowGraph {
 /// Outcome of the shared governed-release enforcement
 /// [`FlowGraph::authorize_release`] (Phase 4). Every non-`Authorized` variant is
 /// a fail-closed, NON-burning refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Not `Clone`/`Copy` since 2026-09-27: `Authorized` carries the one
+/// [`DeclassScope`] the burn paid for, and a copyable outcome would let one burn
+/// attach a scope to any number of nodes.
+#[derive(Debug, PartialEq, Eq)]
 pub enum ReleaseAuth {
     /// Value-bound, sink-scoped, and one-shot checks all passed; the
     /// authorization has been BURNED. The caller must attach this scope to the
@@ -417,14 +458,83 @@ pub enum ReleaseAuth {
 
 /// A node's declassification scope: the released view and the signed sink
 /// mask it applies to. See [`FlowGraph::effective_label`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// # Only a release can make one (2026-09-27)
+///
+/// A scope is a RELEASE: attaching one lowers what a node contributes to every
+/// operation in its mask. Its fields used to be `pub` and it derived `Copy`, so
+/// anyone with a `&mut FlowGraph` could write one as a struct literal and hand
+/// it to [`FlowGraph::record_release_scope`] — a release with no signature, no
+/// threshold, no value binding and no burn. The fields are now private and the
+/// type is neither `Clone` nor `Copy`: the three places that construct one are
+/// inside this module (the signed apply, the k-of-n
+/// [`FlowGraph::authorize_release`], and inheritance), and a scope read back
+/// through [`FlowGraph::declass_scope`] is a borrow that cannot be re-recorded.
+///
+/// Writing one by hand does not compile:
+///
+/// ```compile_fail
+/// use portcullis::flow_graph::{DeclassScope, FlowGraph};
+/// use portcullis_core::flow::NodeKind;
+/// use portcullis_core::IFCLabel;
+///
+/// let mut g = FlowGraph::new();
+/// let node = g.insert_observation(NodeKind::EnvVar, &[], 0).unwrap();
+/// let _released = IFCLabel::bottom();
+///
+/// // Everything above this line is proven to compile by the block below.
+/// g.record_release_scope(node, DeclassScope { released_label: _released, sink_mask: u16::MAX });
+/// ```
+///
+/// Nor does copying a recorded one onto a second node:
+///
+/// ```compile_fail
+/// use portcullis::flow_graph::{DeclassScope, FlowGraph};
+/// use portcullis_core::flow::NodeKind;
+/// use portcullis_core::IFCLabel;
+///
+/// let mut g = FlowGraph::new();
+/// let node = g.insert_observation(NodeKind::EnvVar, &[], 0).unwrap();
+/// let _released = IFCLabel::bottom();
+///
+/// // Everything above this line is proven to compile by the block below.
+/// let copied: DeclassScope = g.declass_scope(node).unwrap().clone();
+/// g.record_release_scope(node, copied);
+/// ```
+///
+/// The shared preamble, which must pass:
+///
+/// ```
+/// use portcullis::flow_graph::{DeclassScope, FlowGraph};
+/// use portcullis_core::flow::NodeKind;
+/// use portcullis_core::IFCLabel;
+///
+/// let mut g = FlowGraph::new();
+/// let node = g.insert_observation(NodeKind::EnvVar, &[], 0).unwrap();
+/// let _released = IFCLabel::bottom();
+/// # let _: Option<&DeclassScope> = g.declass_scope(node);
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct DeclassScope {
     /// The label the node contributes to operations inside the mask.
-    pub released_label: IFCLabel,
+    released_label: IFCLabel,
     /// Bit mask over `Operation` discriminants (`1 << op as u8`), derived
     /// from the token's signed `allowed_sinks` by
     /// `DeclassificationToken::sink_mask()`. Mask 0 admits nothing.
-    pub sink_mask: u16,
+    sink_mask: u16,
+}
+
+impl DeclassScope {
+    /// The label the node contributes to operations inside the mask.
+    pub fn released_label(&self) -> IFCLabel {
+        self.released_label
+    }
+
+    /// Bit mask over `Operation` discriminants (`1 << op as u8`). Mask 0 admits
+    /// nothing.
+    pub fn sink_mask(&self) -> u16 {
+        self.sink_mask
+    }
 }
 
 impl FlowGraph {
@@ -441,6 +551,7 @@ impl FlowGraph {
             frozen: BTreeSet::new(),
             declass_scopes: HashMap::new(),
             content_hashes: HashMap::new(),
+            control_authority: BTreeMap::new(),
             // Bottom of each lattice / clean session (mirrors FlowTracker::new).
             session_taint_ceiling: DerivationClass::Deterministic,
             session_conf_ceiling: ConfLevel::Public,
@@ -563,27 +674,28 @@ impl FlowGraph {
         Ok(propagate_label(&self.gather_labels(parents), intrinsic))
     }
 
-    /// [`check_flow`] over a node's EFFECTIVE label: where the node carries
+    /// [`check_flow`](portcullis_core::flow::check_flow) over a node's
+    /// EFFECTIVE label: where the node carries
     /// a declass scope admitting its own operation, the released view
     /// governs; everywhere else (no scope, out-of-mask operation, or a
     /// non-action node) the strict stored label does. This is the single
     /// verdict path — insert-time decisions and receipt-time
     /// recomputations both come here, so they cannot disagree.
+    ///
+    /// For an action the authority is the one its control chain conferred
+    /// (recorded at insert; `NoAuthority` if absent), so a recomputation
+    /// judges by the authority the insert did.
     fn check_flow_effective(
         &self,
         node: &FlowNode,
         now: u64,
     ) -> portcullis_core::flow::FlowVerdict {
-        use portcullis_core::extracted::declassify::mask_admits;
-        use portcullis_core::extracted::mediation::med_of;
-        if let (Some(op), Some(scope)) = (node.operation, self.declass_scopes.get(&node.id)) {
-            if mask_admits(scope.sink_mask, med_of(op)) {
-                let mut shadow = *node;
-                shadow.label = scope.released_label;
-                return check_flow(&shadow, now);
-            }
-        }
-        check_flow(node, now)
+        let chain = self
+            .control_authority
+            .get(&node.id)
+            .copied()
+            .unwrap_or(AuthorityLevel::NoAuthority);
+        Self::judge(node, self.declass_scopes.get(&node.id), chain, now).0
     }
 
     /// Insert a data-source observation. NOT flow-checked.
@@ -622,9 +734,16 @@ impl FlowGraph {
         // into the child for exactly the operations every scoped ancestor
         // granted. The child's STORED label above is the strict join.
         let scope = self.inherited_scope(parents, intrinsic);
+        let plan_authority = match kind {
+            NodeKind::ModelPlan => self.rooted_plan_authority(parents, label, intrinsic.authority),
+            _ => None,
+        };
         let id = self.alloc_node(kind, label, parents, None);
         if let Some(s) = scope {
             self.declass_scopes.insert(id, s);
+        }
+        if let Some(a) = plan_authority {
+            self.control_authority.insert(id, a);
         }
 
         // Raise the monotonic session aggregates (mirrors FlowTracker's
@@ -702,11 +821,21 @@ impl FlowGraph {
         self.validate_parents(parents)?;
         // Start from the caller's label and join parents (mirrors
         // `FlowTracker::observe_with_label_and_content_hash_inner`'s fold exactly).
+        let caller_authority = label.authority;
         let label = self
             .gather_labels(parents)
             .into_iter()
             .fold(label, |acc, l| acc.join(l));
+        // A caller-labelled plan is rooted by the same rule as any other, the
+        // caller's authority standing in for the intrinsic one.
+        let plan_authority = match kind {
+            NodeKind::ModelPlan => self.rooted_plan_authority(parents, label, caller_authority),
+            _ => None,
+        };
         let id = self.alloc_node(kind, label, parents, None);
+        if let Some(a) = plan_authority {
+            self.control_authority.insert(id, a);
+        }
         // Raise the monotonic session aggregates — identical block to
         // `insert_observation`, so the caller-labelled path preserves every check
         // `FlowTracker` performs and adds none. Ratchets, not live scans, so
@@ -732,6 +861,14 @@ impl FlowGraph {
     /// node's `derivation`. Mirrors `FlowTracker::session_taint_ceiling`.
     pub fn session_taint_ceiling(&self) -> DerivationClass {
         self.session_taint_ceiling
+    }
+
+    /// The current monotonic session confidentiality ceiling — the highest
+    /// confidentiality any observation carried. Mirrors
+    /// `FlowTracker::session_conf_ceiling`. Read by the guest's shadow taint
+    /// report (#2702, P8), which carries it to the host as a raise.
+    pub fn session_conf_ceiling(&self) -> ConfLevel {
+        self.session_conf_ceiling
     }
 
     /// `true` if any observation in this session carried `Adversarial`
@@ -934,11 +1071,66 @@ impl FlowGraph {
     ///   UNTOUCHED — `FlowTracker::reset_session_ceiling` touches neither, so
     ///   mirroring it must not either (widening the cleanse would be a silent
     ///   behavior change, not parity).
+    ///
+    /// The token is taken **by value** and consumed. It used to be `&token`,
+    /// which is the whole guarantee defeated by the calling convention: a sealed,
+    /// unforgeable, human-authorized token that survives its own use is not
+    /// single-use, and one authorization could lower the ceiling any number of
+    /// times. That is ADR 0007 C-4 — "a one-shot right is taken by value; a `&`
+    /// on a consuming parameter is the bug" — and `f7f9719b`, its load-bearing
+    /// example, is the same defect on `DischargedBundle`.
+    ///
+    /// It also discharges a hypothesis the Lean carries.
+    /// `portcullis-core/lean/SessionCeilingProofs.lean` proves `reset_re_enables`:
+    /// an explicit reset is the ONLY move that re-enables a denied session. That
+    /// theorem is about a reset that happens once. A replayable token is a model
+    /// mismatch, not just untidy code.
+    /// A token authorizes exactly one cleanse:
+    ///
+    /// ```compile_fail
+    /// use portcullis::flow_graph::FlowGraph;
+    /// use portcullis_core::discharge::test_helpers::allowed_bundle;
+    /// use portcullis_core::ifc_api::SessionCleanseToken;
+    /// use portcullis_core::DerivationClass;
+    ///
+    /// let bundle = allowed_bundle();
+    /// let token = SessionCleanseToken::authorize("audited cleanse", &bundle);
+    /// let mut g = FlowGraph::new();
+    /// g.reset_session_ceiling(DerivationClass::Deterministic, token);
+    ///
+    /// // Everything above this line is proven to compile by the block below.
+    /// // This is the only line that can be failing, and it fails because the
+    /// // token was moved into the call above:
+    /// g.reset_session_ceiling(DerivationClass::Deterministic, token);
+    /// ```
+    ///
+    /// The block below is that one character-for-character, minus the last
+    /// statement, and it must pass:
+    ///
+    /// ```
+    /// use portcullis::flow_graph::FlowGraph;
+    /// use portcullis_core::discharge::test_helpers::allowed_bundle;
+    /// use portcullis_core::ifc_api::SessionCleanseToken;
+    /// use portcullis_core::DerivationClass;
+    ///
+    /// let bundle = allowed_bundle();
+    /// let token = SessionCleanseToken::authorize("audited cleanse", &bundle);
+    /// let mut g = FlowGraph::new();
+    /// g.reset_session_ceiling(DerivationClass::Deterministic, token);
+    /// ```
+    ///
+    /// The pairing is what makes the first block mean something, and this
+    /// repository has already been bitten by the alternative: `run_args`'s
+    /// `compile_fail` doctest fails on ARITY, so it pins nothing. Pinning the
+    /// error code does not help — rustdoc accepts `compile_fail,E0382` and does
+    /// not enforce it on stable. The shared preamble does the work: break an
+    /// import and the second block reds.
     pub fn reset_session_ceiling(
         &mut self,
         new_ceiling: DerivationClass,
-        _token: &portcullis_core::ifc_api::SessionCleanseToken,
+        token: portcullis_core::ifc_api::SessionCleanseToken,
     ) {
+        let _consumed = token;
         self.session_taint_ceiling = new_ceiling;
         // The human-authorized cleanse is also the only way to clear the
         // fail-closed poison flag (most-paranoid #3) — same as FlowTracker.
@@ -949,10 +1141,33 @@ impl FlowGraph {
     ///
     /// If any parent is quarantined (directly or via ancestry), the new
     /// action node automatically inherits quarantine status (#639).
+    ///
+    /// # Authority (#3459)
+    ///
+    /// The stored label is the full join over every parent, control and data.
+    /// The verdict is judged on that label with one dimension replaced —
+    /// authority — by what the control chain confers:
+    ///
+    /// 1. each control parent confers: a `UserPrompt` its label's authority; a
+    ///    `ModelPlan` what it was rooted with when observed (a plan with a
+    ///    `UserPrompt` or rooted-plan parent), else `NoAuthority`; any other
+    ///    node `NoAuthority`;
+    /// 2. the chain authority is the meet of those, capped by the action's
+    ///    intrinsic authority, and `NoAuthority` when there is no control
+    ///    parent;
+    /// 3. when the label being judged (strict, or released by a declass scope)
+    ///    has `NoAuthority` or `Adversarial` integrity, its own authority caps
+    ///    the chain too, so content that may not steer a privileged action,
+    ///    and adversarial content, are judged exactly as before the split.
+    ///
+    /// Data parents therefore cannot raise authority, and `Informational` or
+    /// `Suggestive` data (context) cannot lower it; integrity,
+    /// confidentiality, provenance, freshness and derivation are judged on the
+    /// full join, unchanged.
     pub fn insert_action(
         &mut self,
         operation: Operation,
-        parents: &[NodeId],
+        parents: ActionParents<'_>,
         now: u64,
     ) -> Result<FlowDecision, FlowGraphError> {
         self.insert_action_with_effect(operation, parents, now, None)
@@ -962,10 +1177,12 @@ impl FlowGraph {
     pub fn insert_action_with_effect(
         &mut self,
         operation: Operation,
-        parents: &[NodeId],
+        action_parents: ActionParents<'_>,
         now: u64,
         effect_kind: Option<EffectKind>,
     ) -> Result<FlowDecision, FlowGraphError> {
+        let all = action_parents.all();
+        let parents = all.as_slice();
         self.validate_parents(parents)?;
 
         // Check if any parent is quarantined (directly or transitively)
@@ -973,6 +1190,7 @@ impl FlowGraph {
 
         let intrinsic = intrinsic_label(NodeKind::OutboundAction, now);
         let label = propagate_label(&self.gather_labels(parents), intrinsic);
+        let chain = self.chain_authority(action_parents.control, intrinsic.authority);
         let sink_class = Some(default_sink_class(operation));
         let node = self.build_node_with_effect(
             NodeKind::OutboundAction,
@@ -988,20 +1206,11 @@ impl FlowGraph {
         // does. The stored node keeps the strict label either way, so
         // session taint, lineage, and `FlowDecision::label` never launder.
         // This is the same computation `check_flow_effective` performs from
-        // stored state (the scope recorded below), so a later receipt
-        // recomputation cannot disagree with the decision made here.
+        // stored state (the scope and chain authority recorded below), so a
+        // later receipt recomputation cannot disagree with the decision made
+        // here: both go through `judge`.
         let scope = self.inherited_scope(parents, intrinsic);
-        let verdict = {
-            use portcullis_core::extracted::declassify::mask_admits;
-            use portcullis_core::extracted::mediation::med_of;
-            let mut verdict_node = node;
-            if let Some(s) = &scope {
-                if mask_admits(s.sink_mask, med_of(operation)) {
-                    verdict_node.label = s.released_label;
-                }
-            }
-            check_flow(&verdict_node, now)
-        };
+        let (verdict, authority) = Self::judge(&node, scope.as_ref(), chain, now);
         self.maybe_compact();
         let id = self.next_id;
         self.nodes.push(Some(node));
@@ -1009,6 +1218,7 @@ impl FlowGraph {
         if let Some(s) = scope {
             self.declass_scopes.insert(id, s);
         }
+        self.control_authority.insert(id, chain);
 
         // Propagate quarantine to the new action node
         if any_parent_quarantined {
@@ -1030,6 +1240,7 @@ impl FlowGraph {
                     if let Some(slot) = self.nodes.get_mut(oldest as usize) {
                         *slot = None;
                     }
+                    self.control_authority.remove(&oldest);
                 }
             }
         }
@@ -1037,6 +1248,7 @@ impl FlowGraph {
             verdict,
             node_id: id,
             label,
+            authority,
         })
     }
 
@@ -1394,6 +1606,17 @@ impl FlowGraph {
             let idx = *nid as usize;
             idx < self.nodes.len() && self.nodes[idx].is_some()
         });
+
+        // A tombstoned node's control authority can no longer be read: a
+        // tombstoned plan cannot be named as a parent, and a tombstoned action
+        // has no receipt to recompute.
+        // An id that does not fit `usize` names no node, so its entry is dropped.
+        self.control_authority.retain(|nid, _| {
+            usize::try_from(*nid)
+                .ok()
+                .and_then(|idx| self.nodes.get(idx))
+                .is_some_and(Option::is_some)
+        });
     }
 
     /// Read-only access to the compaction audit log.
@@ -1405,24 +1628,134 @@ impl FlowGraph {
         &self.compaction_log
     }
 
+    /// Spend a [`VerifiedDeclassification`](crate::kernel::VerifiedDeclassification)
+    /// on this graph: the ONE public way a signed token records a release.
+    ///
+    /// The witness is taken BY VALUE (ADR 0007 C-4), so a verification pays for
+    /// exactly one application; it can only have come from
+    /// [`Kernel::verify_declassification`](crate::kernel::Kernel::verify_declassification),
+    /// which checked the Ed25519 signature against the governor keys. This call
+    /// decides everything that depends on THIS graph, in this order — each
+    /// refusal is fail-closed and none of them burns:
+    ///
+    /// 1. **One-shot** — the witness's burn id is already in
+    ///    [`Self::release_burn_ledger`] ⇒ `Err(DeclassificationReplayed)`.
+    /// 2. **Value binding** — the node must exist (`NodeNotFound`) and its
+    ///    monitor-recorded ingest hash must equal the token's signed
+    ///    `content_commitment` (`ContentMismatch`).
+    /// 3. **Deadline** — past the witness's `valid_until` (the signed token's,
+    ///    fixed at mint) ⇒ `Expired`.
+    /// 4. **At-most-once-per-node, rule precondition** — `AlreadyDeclassified`,
+    ///    `PreconditionUnmet`.
+    ///
+    /// Only `Applied` records the [`DeclassScope`] and burns the id: a token
+    /// refused for an obstacle that can clear (the machine spec's `runD`
+    /// semantics, capability-primitive `Spike/Declassify.lean`: spend on
+    /// release, never on refusal) stays usable.
+    ///
+    /// Before 2026-09-27 the steps above ran inside the kernel, next to a `pub`
+    /// unsigned `apply_token` that skipped the signature entirely. The steps are
+    /// unchanged; what changed is that the unsigned primitive is now
+    /// `pub(crate)` and the signed path is the only one a caller outside this
+    /// crate can name. Calling the primitive from outside does not compile:
+    ///
+    /// ```compile_fail
+    /// use portcullis::flow_graph::FlowGraph;
+    /// use portcullis_core::declassify::{DeclassificationRule, DeclassificationToken, DeclassifyAction};
+    /// use portcullis_core::flow::NodeKind;
+    /// use portcullis_core::{ConfLevel, Operation};
+    ///
+    /// let mut g = FlowGraph::new();
+    /// let node = g.insert_observation(NodeKind::EnvVar, &[], 0).unwrap();
+    /// let token = DeclassificationToken::new(
+    ///     node,
+    ///     DeclassificationRule {
+    ///         action: DeclassifyAction::LowerConfidentiality { from: ConfLevel::Secret, to: ConfLevel::Public },
+    ///         justification: "unsigned".to_string(),
+    ///     },
+    ///     vec![Operation::GitPush],
+    ///     u64::MAX,
+    ///     "unsigned".to_string(),
+    /// );
+    ///
+    /// // Everything above this line is proven to compile by the block below.
+    /// let _ = g.apply_token(&token, 0);
+    /// ```
+    ///
+    /// The shared preamble, which must pass:
+    ///
+    /// ```
+    /// use portcullis::flow_graph::FlowGraph;
+    /// use portcullis_core::declassify::{DeclassificationRule, DeclassificationToken, DeclassifyAction};
+    /// use portcullis_core::flow::NodeKind;
+    /// use portcullis_core::{ConfLevel, Operation};
+    ///
+    /// let mut g = FlowGraph::new();
+    /// let node = g.insert_observation(NodeKind::EnvVar, &[], 0).unwrap();
+    /// let token = DeclassificationToken::new(
+    ///     node,
+    ///     DeclassificationRule {
+    ///         action: DeclassifyAction::LowerConfidentiality { from: ConfLevel::Secret, to: ConfLevel::Public },
+    ///         justification: "unsigned".to_string(),
+    ///     },
+    ///     vec![Operation::GitPush],
+    ///     u64::MAX,
+    ///     "unsigned".to_string(),
+    /// );
+    /// ```
+    #[cfg(feature = "crypto")]
+    pub fn apply_verified(
+        &mut self,
+        v: VerifiedDeclassification,
+        now: u64,
+    ) -> Result<portcullis_core::declassify::TokenApplyResult, crate::kernel::DenyReason> {
+        use portcullis_core::declassify::TokenApplyResult;
+
+        let (token, burn_id, valid_until) = v.into_parts();
+        // One-shot: already exercised ⇒ refuse with the dedicated replay
+        // verdict, BEFORE recording any scope — a replayed token must not
+        // re-run the application.
+        if self.release_burn_ledger.contains(&burn_id) {
+            return Err(crate::kernel::DenyReason::DeclassificationReplayed {
+                target_node: token.target_node_id.to_string(),
+            });
+        }
+        let result = self.apply_signed(&token, valid_until, now);
+        if matches!(result, TokenApplyResult::Applied { .. }) {
+            self.release_burn_ledger.insert(burn_id);
+        }
+        Ok(result)
+    }
+
     /// Apply a scoped declassification token to a specific node **without
-    /// signature verification**.
+    /// signature verification**. Test-only.
     ///
-    /// # Security Warning
-    ///
-    /// This method does **not** verify the token's Ed25519 signature.
-    /// In production, use [`apply_token_verified()`](Self::apply_token_verified)
-    /// which cryptographically verifies the signature against trusted keys
-    /// before applying the declassification.
-    ///
-    /// This unverified method is retained for backward compatibility and
-    /// testing scenarios where signature infrastructure is not available.
-    ///
-    /// Validates that:
+    /// Until 2026-09-27 this was `pub`, documented "should only be used in
+    /// tests", and nothing enforced that: any caller holding a `&mut FlowGraph`
+    /// could release any node for any sink with no signature. It is now
+    /// `#[cfg(test)]` and crate-private — this crate's tests use it to exercise
+    /// sink scope and at-most-once in isolation, and the production path is
+    /// [`Self::apply_verified`], which shares everything below the expiry check
+    /// through [`Self::record_token_scope`].
+    #[cfg(test)]
+    pub(crate) fn apply_token(
+        &mut self,
+        token: &portcullis_core::declassify::DeclassificationToken,
+        now: u64,
+    ) -> portcullis_core::declassify::TokenApplyResult {
+        if token.is_expired(now) {
+            return portcullis_core::declassify::TokenApplyResult::Expired {
+                valid_until: token.valid_until,
+                now,
+            };
+        }
+        self.record_token_scope(token)
+    }
+
+    /// Record the scope an unexpired token grants. Validates that:
     /// 1. The target node exists in the graph
-    /// 2. The token has not expired
-    /// 3. The node does not already carry a declass scope
-    /// 4. The underlying rule's precondition matches the node's label
+    /// 2. The node does not already carry a declass scope
+    /// 3. The underlying rule's precondition matches the node's label
     ///
     /// On success, records a [`DeclassScope`] for the target node — the
     /// node's stored label is NOT modified. `Applied::original_label` is the
@@ -1437,20 +1770,16 @@ impl FlowGraph {
     /// silently kept its label while `Applied` was returned. A scope on a
     /// frozen node is the legitimate declassification #947 set out to
     /// preserve.
-    pub fn apply_token(
+    ///
+    /// Expiry is the caller's: [`Self::apply_verified`] decides it from the
+    /// witness's deadline, the test-only `apply_token` from the token's, so each
+    /// path reads the deadline exactly once.
+    #[cfg(any(test, feature = "crypto"))]
+    fn record_token_scope(
         &mut self,
         token: &portcullis_core::declassify::DeclassificationToken,
-        now: u64,
     ) -> portcullis_core::declassify::TokenApplyResult {
         use portcullis_core::declassify::TokenApplyResult;
-
-        // Check expiry
-        if token.is_expired(now) {
-            return TokenApplyResult::Expired {
-                valid_until: token.valid_until,
-                now,
-            };
-        }
 
         // Check node exists
         let node = match self.get(token.target_node_id) {
@@ -1484,35 +1813,37 @@ impl FlowGraph {
         }
     }
 
-    /// Apply a declassification token with Ed25519 signature verification.
-    ///
-    /// Unlike `apply_token()`, this method **requires** a valid signature
-    /// verified against at least one of the provided trusted public keys.
-    /// Unsigned or tampered tokens are rejected with `InvalidSignature`.
-    ///
-    /// This is the recommended method for production use. The unverified
-    /// `apply_token()` should only be used in tests.
-    ///
-    /// # Arguments
-    ///
-    /// * `token` — The declassification token to apply.
-    /// * `trusted_keys` — Ed25519 public keys (32 bytes each) that may
-    ///   have signed this token. Supports key rotation by accepting
-    ///   multiple keys.
-    /// * `now` — Current unix timestamp for expiry checking.
-    #[cfg(feature = "crypto")]
-    pub fn apply_token_verified(
+    /// Signature check + [`Self::apply_signed`], at graph level — what this
+    /// method was before [`Self::apply_verified`] moved the signature check into
+    /// the kernel's mint. Test-only since 2026-09-27: production verifies once,
+    /// in `Kernel::verify_declassification`, and spends the witness here; this
+    /// keeps the #731 signature tests exercising the SAME apply the production
+    /// path runs.
+    #[cfg(all(test, feature = "crypto"))]
+    pub(crate) fn apply_token_verified(
         &mut self,
         token: &portcullis_core::declassify::DeclassificationToken,
         trusted_keys: &[&[u8]],
         now: u64,
     ) -> portcullis_core::declassify::TokenApplyResult {
-        use portcullis_core::declassify::TokenApplyResult;
-
-        // Verify signature FIRST — before any other checks
         if crate::token_sign::verify_token_any_key(token, trusted_keys).is_err() {
-            return TokenApplyResult::InvalidSignature;
+            return portcullis_core::declassify::TokenApplyResult::InvalidSignature;
         }
+        self.apply_signed(token, token.valid_until, now)
+    }
+
+    /// Value binding, then the deadline, then [`Self::record_token_scope`] — the
+    /// part of a signed apply that depends on this graph. `valid_until` is the
+    /// deadline the caller's evidence carries (the witness's, on the production
+    /// path), read here and nowhere else on that path.
+    #[cfg(feature = "crypto")]
+    fn apply_signed(
+        &mut self,
+        token: &portcullis_core::declassify::DeclassificationToken,
+        valid_until: u64,
+        now: u64,
+    ) -> portcullis_core::declassify::TokenApplyResult {
+        use portcullis_core::declassify::TokenApplyResult;
 
         // ── Value binding (Phase 3): a signed release names the SPECIFIC value ──
         //
@@ -1524,12 +1855,13 @@ impl FlowGraph {
         // the identity fixed by the signature no longer matches what was ingested.
         //
         // Fail-CLOSED and NON-BURNING: every refusal below returns before
-        // `apply_token`, so it neither records a `DeclassScope` nor spends the
-        // one-shot ledger (the token stays usable once a legitimate value is in
-        // place — `runD` semantics). This gate lives on the verified (production)
-        // path; the unsigned `apply_token` remains the primitive tests use to
-        // exercise sink-scope and one-shot in isolation. It mirrors the extracted
-        // decision core `extracted::declassify::value_authorized`.
+        // `record_token_scope`, so it neither records a `DeclassScope` nor spends
+        // the one-shot ledger (the token stays usable once a legitimate value is
+        // in place — `runD` semantics). This gate lives on the verified
+        // (production) path; the test-only unsigned `apply_token` remains the
+        // primitive tests use to exercise sink-scope and one-shot in isolation.
+        // It mirrors the extracted decision core
+        // `extracted::declassify::value_authorized`.
         //
         // A non-existent node keeps returning `NodeNotFound` (checked first),
         // which ALSO closes the mint-before-exist vector: no node ⇒ no recorded
@@ -1548,8 +1880,11 @@ impl FlowGraph {
             return TokenApplyResult::ContentMismatch;
         }
 
-        // Delegate to the existing sink-scope / one-shot apply logic.
-        self.apply_token(token, now)
+        // The deadline the evidence carries, then the scope itself.
+        if now > valid_until {
+            return TokenApplyResult::Expired { valid_until, now };
+        }
+        self.record_token_scope(token)
     }
 
     // ── Shared governed-release enforcement (Phase 4) ─────────────────────────
@@ -1733,14 +2068,23 @@ impl FlowGraph {
         if self.get(node_id).is_none() {
             return false;
         }
-        let inserted = self.quarantined.insert(node_id);
-        // GC: cap the quarantined set to prevent unbounded growth.
-        while self.quarantined.len() > MAX_QUARANTINED_NODES {
-            if let Some(&oldest) = self.quarantined.iter().next() {
-                self.quarantined.remove(&oldest);
-            }
-        }
-        inserted
+        // No cap. The eviction that used to live here (SECURITY_TODO #18) took
+        // the SMALLEST NodeId — the most ancestral, the one whose removal
+        // un-taints the most future descendants — with no tombstone and no
+        // audit record, ten lines above `release_quarantine`, which demands a
+        // principal and a reason for exactly this act.
+        //
+        // It was also ineffective: `quarantined` has three insertion sites
+        // (`observe`, `insert_action`, here) and only this one ran the cap, so
+        // the ceiling it claimed to enforce was never a bound.
+        //
+        // The sibling `denied` set caps with a TOMBSTONE (#480) — it removes
+        // the node so it cannot be referenced as a parent, which is fail-closed.
+        // There is no equivalent for quarantine: taint must persist to be
+        // inherited, so a bound here can only ever discard security state. If
+        // one is genuinely needed, the shape is `IdempotencyLedger`'s
+        // refuse-not-evict (`nucleus-node/src/broker_perform.rs`), not this.
+        self.quarantined.insert(node_id)
     }
 
     /// Release quarantine from a specific node with authorization.
@@ -1987,6 +2331,22 @@ impl Default for FlowGraph {
     }
 }
 
+#[path = "flow_graph_authority.rs"]
+mod authority;
+pub use authority::ActionParents;
+
 #[cfg(test)]
 #[path = "flow_graph_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "flow_graph_walk.rs"]
+mod walk;
+
+#[cfg(test)]
+#[path = "flow_graph_quarantine_tests.rs"]
+mod quarantine_tests;
+
+#[cfg(test)]
+#[path = "flow_graph_authority_tests.rs"]
+mod authority_tests;

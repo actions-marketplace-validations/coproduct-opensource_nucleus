@@ -1,0 +1,162 @@
+# The required status-check contexts on `main` — the in-repo copy of what
+# branch protection enforces, read by `cargo xtask ci-spec check`.
+#
+# Until 2026-09-05 this set lived only in GitHub's database, so nothing in
+# the tree could ask "does every required context have exactly one producer,
+# reported in the merge queue, that cannot be skipped?". Now it can.
+#
+# PINNED is the population pin and may only GROW. Removing a context is an
+# owner decision: lower the pin in the same change and record why, dated,
+# here. (The north-star ledger's two-direction convention.)
+#
+# `cargo xtask ci-spec live-parity` compares this file with the live branch
+# protection; a mismatch is a red on the schedule, never a silent re-sync.
+#
+# 2026-09-09, 50 → 51: `Scoped Aeneas (Rust → Lean 4) — routing decision`. The
+# scope check moved out of the expensive job into its own job on the CHEAP pool,
+# so `runs-on` for the expensive one can be a function of the answer and the
+# build pool is entered only when there is something to build. It ran 24s after
+# waiting 442s for a slot (merge-group 60fa8483) and 18s after 792s (a37d21fa) —
+# the critical path in both.
+#
+# It has to be REQUIRED, and `cargo xtask ci-spec check` is what said so: a
+# required job that `needs:` a NON-required one is skipped when the upstream
+# fails, and a skipped required check counts as passed, so a red routing job
+# would VACATE the gate instead of blocking it. CI-I3-NEEDS. The pin grows,
+# which is the allowed direction; the cost is one gate-pool context to stop
+# holding a build-pool slot while deciding.
+# 2026-09-09, owner decision, 50 → 47: `deny (advisories)`, `deny (bans)`,
+# `deny (licenses)` and `deny (sources)` become the single context `deny`. The
+# four were a matrix sharding ONE command (`cargo deny check advisories bans
+# licenses sources`) across four jobs, each paying its own checkout, toolchain
+# setup and pool slot. Nothing about what is enforced changes — `cargo deny
+# check` with several categories reports each and still exits non-zero if any
+# fails — so this removes three CONTEXTS, not three checks. The reason it is
+# worth doing is in ci/merge-queue.toml: a single group's required contexts
+# already saturate the pool, so four slots for one gate is four slots another
+# gate waits for.
+#
+# 2026-09-10, merge of the two above: they compose rather than conflict. From 50,
+# main's deny fold removed three contexts (-> 47) and this branch's routing
+# decision adds one (-> 48). Neither number alone is right on the merge; 51 was
+# computed against a 50-context main that no longer exists.
+# 2026-09-17, owner decision (the hard cut to gatehouse, fail closed), 48 -> 47: `Rustfmt` and
+# `Clippy` leave, `gatehouse/required` joins. The two GitHub jobs are replaced by the gatehouse
+# plan's `fmt` and `clippy` gates, which run the same commands (clippy: the all-features workspace
+# run AND the crate-scoped portcullis run) inside a protected Firecracker microVM on gatehouse's
+# builder; each run's receipt is signed at NodeAttested and verified before the required context
+# can go green. `gatehouse/required` is produced by the coproduct-gatehouse GitHub App (4853870),
+# not a workflow, so it carries `@app`: the producer and merge-group invariants cannot be decided
+# from the tree for it, and live parity instead holds branch protection to that app id. It also
+# requires the plan's `ci-spec` and `test` gates (`test` replaced `test-core` + `test-audit` on
+# 2026-09-28: one build of the workspace instead of two); `Tests` stays required here because it
+# additionally runs the SDK tests (node, python) that the gate image does not carry.
+# 2026-09-20: 47 -> 38. The SECOND SUBTRACTION of the 2026-09-17 cutover, nine lines late.
+#
+# `ci/gatehouse-replacements.txt` records eleven contexts retiring to the gatehouse `text-gates`
+# gate, and says what retiring one costs: "a line out of ci/required-checks.txt and a rule out of
+# the GitHub ruleset". The ruleset subtraction happened; this one did not, so for weeks
+# `live-parity` reported nine CI-LP-MISSING and the gate that reports it was itself not required.
+#
+# Read from this side alone the drift looks like GitHub having lost nine required contexts, and
+# that is how it was first read today -- the nine were ADDED to branch protection, taking it to
+# 47, before `gatehouse-replacements.txt` turned up and said they had been retired on purpose.
+# Branch protection has been returned to the 38 it held; this is the file that was wrong.
+#
+# The nine still RUN -- ci.yml's `text-gates` job and its relays are untouched -- and they still
+# gate a merge, through `gatehouse/required`, which is context 14 here. What changed in September
+# is which context carries them, not whether anything does.
+# 2026-10-02, owner decision, 38 -> 41: `exemplar metrics ratchet`, `Dylint passes (one pod)` and
+# `the C2 podlist probe is served a lineage-scoped listing on a real guest (x86_64)` become
+# required. All three merged red on main the same day while advisory, and that is not a local
+# cost: `Gates must fail on their own subject` (required) re-runs EVERY gate on the clean tree
+# before perturbing it, so one advisory red on main failed every later merge group until somebody
+# fixed it. An advisory gate that the gate of gates baselines is required in effect -- just at
+# the wrong moment, on everybody else's PR. Requiring it moves the red to the PR that caused it.
+#
+# What each needed (all decided by `cargo xtask ci-spec check`):
+#   exemplar  -- `merge_group:` added, the pull_request path filter dropped (cheap job; one copy
+#                of the path list beats a twin), and a timeout (CI-I7).
+#   Dylint    -- `merge_group:` added, plus dylint-separation-noop.yml with the real `paths`
+#                as its `paths-ignore`, verbatim (CI-I1), and `ready_for_review` (it skips drafts).
+#   podlist   -- nothing: it already had `merge_group:`, a scope step (CI-I5) and an exact-name
+#                noop twin, podlist-probe-noop.yml. It was simply never added here.
+# 2026-10-08, 41 -> 42: `a real nucleus pod boots and is enforced (x86_64)` becomes required (eval
+# cell M2, ADR 0013: the escape lane is the live boot, and an advisory boot is one nobody is held
+# to). It could not join as it stood. Its pull-request producer was a path-filtered real job plus
+# quickstart-boot-noop.yml, and a PR touching one boot path and one other file fires BOTH: #3329
+# (nucleus-node + Cargo.lock) carried a 17-minute boot and a 2-second no-op success under this one
+# name. So the twin is deleted, the workflow runs unfiltered, and every job's first step asks
+# `ci-scope` (crates/ci-scope, ci/scope/quickstart-boot.paths) whether the event touched what it
+# reads -- one producer on pull_request, merge_group and push alike, skipped only on an observed,
+# non-empty, out-of-scope diff. ci-spec's CI-I5-SCOPE-* rules hold that shape. Branch protection
+# gains the context after merge (owner toggle); `live-parity` reports the gap until then.
+# 2026-12-10: restore the native hosted checks and retire the Gatehouse App.
+# PINNED = 55
+
+# --- restored GitHub Actions checks ---
+Rustfmt
+Clippy
+Ed25519 verify_strict gate (M-3)
+Sandbox trusted-base gate
+Fail-closed verifier gate
+Mediation backstop gate (North Star)
+The North Star status table cannot outrun its wiring
+Extracted predicates have live call sites (C8)
+The task compiler is offline by construction
+No-unwitnessed-ingest gate (InputsAuthorized)
+cfg(kani) divergences are inventoried and ratcheted
+Sealed-home integrity gate (North Star)
+Governor trusted-key set is not workload-writable
+CI configuration is sound (CI-1)
+
+# --- ci.yml -------------------------------------------------------------
+Detect changed crates
+Tests
+Fuzz
+OWASP LLM Security Gauntlet
+test-helpers is not reachable from a shipping build
+Every lean_lib is type-checked by something
+Declassify sink scope is enforced
+Declassification is value-bound, single-use, and live
+C1 inbound fences are enforced
+The node records pod lineage on the live path (C2)
+Gates must fail on their own subject
+The CI assurance ledger cannot outrun its wiring
+Policy-kernel model↔Rust parity (K4)
+musl type-check (nucleus-node, nucleus-tool-proxy)
+
+# --- coverage-matrix.yml ------------------------------------------------
+Detect Changed Crates
+Code Coverage (llvm-cov)
+Mutation Testing
+Proof Count Ratchet
+
+# --- single-producer, unfiltered ----------------------------------------
+audit
+deny
+cargo hack --each-feature
+MSRV floor (workspace rust-version)
+zizmor (high+ gate)
+Manifest Guards
+Scan PodSpecs
+Analyze
+exemplar metrics ratchet
+
+# --- twin-paired (real + -noop) ----------------------------------------
+lake build CiSpec (pipeline + merge-queue theorems)
+Scoped Aeneas (Rust → Lean 4) + parity tests
+Scoped Aeneas (Rust → Lean 4) — routing decision
+Scoped Aeneas OIDC→SPIFFE (Rust → Lean 4) + parity tests
+lake build Ck (monotonicity-gate soundness proofs)
+charon+aeneas drift + lake build (extracted-core soundness)
+lake build Nucleus (econ proofs + golden seal)
+lake build Nucleus (rubric scoring proofs)
+version ceiling + wasm closure
+Kani
+Kani (constitutional kernel)
+Dylint passes (one pod)
+the C2 podlist probe is served a lineage-scoped listing on a real guest (x86_64)
+
+# --- scope-decided (one unfiltered producer; `ci-scope` decides per event) --
+a real nucleus pod boots and is enforced (x86_64)

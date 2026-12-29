@@ -46,7 +46,7 @@ pub mod frame {
     /// layer that knows whether it is writing to a socket or a buffer.
     #[must_use]
     pub fn sign(key: &[u8], payload: &str) -> String {
-        use hmac::{digest::KeyInit, Hmac, Mac};
+        use hmac::{Hmac, Mac, digest::KeyInit};
         use sha2::Sha256;
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
             // HMAC accepts a key of any length, so this cannot fail for any
@@ -86,7 +86,7 @@ pub mod frame {
     /// much of a guessed signature was right, and a guest can retry freely.
     #[must_use]
     pub fn is_authentic(frame: &str, key: Option<&[u8]>) -> bool {
-        use hmac::{digest::KeyInit, Hmac, Mac};
+        use hmac::{Hmac, Mac, digest::KeyInit};
         use sha2::Sha256;
 
         let Some(key) = key else {
@@ -232,6 +232,125 @@ pub struct PerformReply {
     pub body: Vec<u8>,
 }
 
+pub mod egress;
+pub mod extracted;
+pub mod stream;
+
+pub use egress::{EffectTable, EgressMethod, EgressOperation, UpstreamKind};
+
+/// A request that the HOST perform a call whose body and reply are STREAMED.
+///
+/// # Why a third type, not a bigger [`PerformRequest`]
+///
+/// A perform frame carries its whole body inside one signed JSON line, and the
+/// host bounds that line (256 KiB) because it must buffer it before it can
+/// verify it. A model call's prompt is routinely larger, and its reply arrives
+/// over minutes as server-sent events. Raising the bound would make the host
+/// buffer whatever the guest sends; this type instead opens a stream whose body
+/// follows as bounded chunks ([`stream`]), each one charged to the pod's egress
+/// balance before the host forwards it.
+///
+/// # Which ask this is, by shape
+///
+/// Unknown fields are refused, so a [`PerformRequest`] (which has `body` and
+/// `idempotency_key`) never reads as this, and this (which has neither) never
+/// reads as a perform, because a perform requires both. A
+/// [`TaskRequestEnvelope`] refuses this type's extra fields. So the three asks
+/// are told apart by the types, whatever order a host tries them in.
+///
+/// # No idempotency key, and why that is honest
+///
+/// Each OPEN names one connection. The host stages its upload and can pause
+/// that original request for approval, but never re-executes an upstream call
+/// for a reconnecting guest. A guest retry opens a fresh stream. `nonce`
+/// refuses replayed OPEN frames; it is not remote-effect idempotency.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamRequest {
+    /// Additional guest-side deferral. The host must obtain action-bound review
+    /// even when its own policy would allow this effect autonomously.
+    #[serde(default)]
+    pub require_approval: bool,
+    /// Optional host-side pause for operator approval. Zero preserves immediate
+    /// refusal; the host caps a nonzero request at `stream::MAX_APPROVAL_WAIT_SECONDS`.
+    /// Keep the upload half open after END while waiting: EOF cancels the pause.
+    #[serde(default, skip_serializing_if = "zero_approval_wait")]
+    pub approval_wait_seconds: u64,
+    /// The operation, as the policy layer names it.
+    pub operation: String,
+    /// The configured upstream this targets, by name. NOT a URL.
+    pub target: String,
+    /// Free-text rationale. Auditable evidence, never an authorisation input.
+    pub justification: String,
+    /// Unique per stream. The host refuses one it has already seen.
+    pub nonce: String,
+    /// The HTTP method the host performs. Required and closed (ADR 0007 B-3):
+    /// see [`EgressMethod`]. An open without one (what a 2.3.x tool-proxy
+    /// writes) is refused: the change is breaking, and the node and CLI pin a
+    /// guest release that writes it (`GuestCapability::EgressMethodAndQuery`).
+    pub method: EgressMethod,
+    /// Path beneath the upstream's configured base.
+    pub path: String,
+    /// The query, without its `?`, held to the one rule guest and host share
+    /// (`nucleus_spec::workload_egress::check_query`). `None` sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// The body's media type, forwarded as `content-type` on a method that
+    /// carries a body. Guest-chosen, so the host counts it as upload bytes like
+    /// the path.
+    pub content_type: String,
+    /// Request headers the guest PROPOSES, lower-case name to value.
+    ///
+    /// A proposal, not an instruction: the host forwards only names the
+    /// operator's registry allows for this upstream, and never one that could
+    /// carry what the host injects
+    /// (`nucleus_spec::workload_egress::guest_may_propose_header`). What it
+    /// drops it counts in the call's audit record.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+fn zero_approval_wait(seconds: &u64) -> bool {
+    *seconds == 0
+}
+
+/// The host's first answer on a stream: refused, or the upstream's status.
+///
+/// Sent once, after the request body has been read to its end (or refused part
+/// way), so a refusal for exhausting the pod's egress balance mid-upload is
+/// always a head the guest can read, named, rather than a dropped connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamHead {
+    /// Whether the host authorised and performed the call.
+    pub granted: bool,
+    /// Why. Coarse for a policy refusal; NAMED for an egress-balance or size
+    /// refusal, whose counts are the guest's own traffic.
+    pub reason: String,
+    /// Upstream HTTP status, when the call was made.
+    #[serde(default)]
+    pub status: u16,
+    /// Upstream `content-type`, when the call was made and it sent one.
+    #[serde(default)]
+    pub content_type: String,
+}
+
+/// The host's last word on a stream whose head was granted.
+///
+/// A granted head says the upstream answered; this says whether ALL of the
+/// answer was relayed. A reply cut at the per-call ceiling, an upstream that
+/// failed part way and a stream that timed out are each `complete: false`
+/// with the reason named, so a truncated reply is never mistaken for a short
+/// one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamEnd {
+    /// Whether the whole upstream reply was relayed.
+    pub complete: bool,
+    /// Why not, when it was not.
+    pub reason: String,
+}
+
 #[cfg(test)]
 mod frame_codec {
     use super::frame;
@@ -331,17 +450,144 @@ mod tests {
     /// counted prose would fire on the very explanation of the property it
     /// checks.
     fn declarations() -> String {
-        let src = include_str!("lib.rs");
-        src.split("#[cfg(test)]")
-            .next()
-            .expect("source before tests")
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with("///") && !t.starts_with("//!") && !t.starts_with("//")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        // Every source file in the crate: the stream framing is wire format
+        // the guest links too, so it is held to the same scan.
+        [
+            include_str!("lib.rs"),
+            include_str!("stream.rs"),
+            include_str!("egress.rs"),
+            include_str!("egress/effects.rs"),
+            include_str!("egress/push_refs.rs"),
+            include_str!("extracted/mod.rs"),
+            include_str!("extracted/admission.rs"),
+            include_str!("extracted/classify.rs"),
+            include_str!("extracted/headers.rs"),
+        ]
+        .iter()
+        .flat_map(|src| {
+            src.split("#[cfg(test)]")
+                .next()
+                .expect("source before tests")
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("///") && !t.starts_with("//!") && !t.starts_with("//")
+                })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    #[test]
+    fn approval_wait_is_explicit_and_legacy_stream_frames_remain_immediate() {
+        let mut request = stream_request();
+        let legacy = serde_json::to_string(&request).unwrap();
+        assert!(!legacy.contains("approval_wait_seconds"));
+        assert_eq!(
+            serde_json::from_str::<StreamRequest>(&legacy)
+                .unwrap()
+                .approval_wait_seconds,
+            0
+        );
+        request.approval_wait_seconds = stream::MAX_APPROVAL_WAIT_SECONDS;
+        let encoded = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StreamRequest>(&encoded)
+                .unwrap()
+                .approval_wait_seconds,
+            stream::MAX_APPROVAL_WAIT_SECONDS
+        );
+        assert!(
+            stream::GUEST_HEAD_WAIT.as_secs()
+                > stream::MAX_APPROVAL_WAIT_SECONDS + stream::UPSTREAM_IDLE.as_secs()
+        );
+    }
+
+    fn stream_request() -> StreamRequest {
+        StreamRequest {
+            require_approval: false,
+            approval_wait_seconds: 0,
+            operation: "WebFetch".into(),
+            target: "model-api".into(),
+            justification: "credentialed egress".into(),
+            nonce: "n-1".into(),
+            method: EgressMethod::Post,
+            path: "/v1/complete".into(),
+            query: None,
+            content_type: "application/json".into(),
+            headers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The method is required: a frame without one is not read as the POST
+    /// every older frame meant (B-3). The query and headers are optional and
+    /// absent from the wire when empty.
+    #[test]
+    fn a_stream_open_must_name_its_method() {
+        let mut json: serde_json::Value = serde_json::to_value(stream_request()).unwrap();
+        assert!(json.get("query").is_none() && json.get("headers").is_none());
+        let mut without = json.clone();
+        without.as_object_mut().unwrap().remove("method");
+        assert!(
+            serde_json::from_value::<StreamRequest>(without).is_err(),
+            "a frame without a method (a 2.3.x open) was accepted"
+        );
+        json["method"] = "PUT".into();
+        assert!(serde_json::from_value::<StreamRequest>(json.clone()).is_err());
+        json["method"] = "GET".into();
+        json["query"] = "service=x".into();
+        json["headers"] = serde_json::json!({"accept": "*/*"});
+        let read: StreamRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(read.method, EgressMethod::Get);
+        assert_eq!(read.query.as_deref(), Some("service=x"));
+        assert_eq!(read.headers["accept"], "*/*");
+    }
+
+    /// **The three asks cannot be read as one another**, whichever order a
+    /// host tries them in. The dangerous confusions are a stream or a query
+    /// read as a perform (an effect nobody asked for), and a perform read as
+    /// a stream (a body the host then waits for that never comes).
+    #[test]
+    fn a_stream_request_is_neither_a_perform_nor_a_query() {
+        let stream = serde_json::to_string(&stream_request()).expect("serialises");
+        assert!(serde_json::from_str::<PerformRequest>(&stream).is_err());
+        assert!(serde_json::from_str::<TaskRequestEnvelope>(&stream).is_err());
+        assert_eq!(
+            serde_json::from_str::<StreamRequest>(&stream).expect("itself"),
+            stream_request()
+        );
+
+        let perform = serde_json::to_string(&PerformRequest {
+            operation: "WebFetch".into(),
+            target: "model-api".into(),
+            justification: "x".into(),
+            idempotency_key: "k".into(),
+            path: "/p".into(),
+            body: b"{}".to_vec(),
+        })
+        .expect("serialises");
+        assert!(serde_json::from_str::<StreamRequest>(&perform).is_err());
+
+        let query = serde_json::to_string(&TaskRequestEnvelope {
+            operation: "WebFetch".into(),
+            target: "model-api".into(),
+            justification: "x".into(),
+        })
+        .expect("serialises");
+        assert!(serde_json::from_str::<StreamRequest>(&query).is_err());
+    }
+
+    /// A head or end the guest cannot fully read is not a grant: unknown
+    /// fields are refused, so a reply shaped for something else fails closed.
+    #[test]
+    fn stream_replies_refuse_shapes_they_do_not_know() {
+        assert!(
+            serde_json::from_str::<StreamHead>(r#"{"granted":true,"reason":"","x":1}"#).is_err()
+        );
+        assert!(serde_json::from_str::<StreamEnd>(r#"{"complete":true}"#).is_err());
+        let head: StreamHead =
+            serde_json::from_str(r#"{"granted":false,"reason":"not permitted"}"#).expect("refusal");
+        assert!(!head.granted);
     }
 
     /// **The structural guarantee.** No type in this crate has a field that

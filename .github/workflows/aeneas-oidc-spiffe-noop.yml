@@ -12,18 +12,29 @@ name: Aeneas OIDC→SPIFFE (scoped extraction + derivation properties)
 on:
   pull_request:
     paths-ignore:
-      - "crates/nucleus-github-oidc/src/extracted/**"
-      - "crates/nucleus-github-oidc/lean/generated/**"
-      - "crates/nucleus-github-oidc/lean/OidcSpiffeProofs.lean"
-      - "crates/nucleus-github-oidc/lean/lakefile.lean"
+      - "crates/nucleus-github-oidc/**"
       - ".github/workflows/aeneas-oidc-spiffe.yml"
+      - ".github/actions/setup-aeneas/action.yml"
+      - "crates/xtask/src/lean_replay/**"
+      - "crates/xtask/src/lean_action_builds.rs"
+
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: aeneas-oidc-spiffe-noop-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   aeneas-oidc-spiffe:
-    name: Scoped Aeneas (Rust → Lean 4) + parity tests
+    # Distinct from the IFC pair's context: two twin pairs sharing one job
+    # name produced two same-named check runs on every PR, so either gate's
+    # result could stand in for the other's (CI-invariant inventory, 2026-09-05).
+    name: Scoped Aeneas OIDC→SPIFFE (Rust → Lean 4) + parity tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

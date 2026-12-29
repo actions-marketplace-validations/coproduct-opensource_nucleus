@@ -30,6 +30,25 @@ pub struct PodSpec {
     /// sets [`ContainmentMode::MicroVM`] once its `SandboxProof` is verified, or
     /// a Tier-1 `--local` run opts into [`ContainmentMode::Unsandboxed`]).
     pub containment: ContainmentMode,
+    /// The operator's opt-in to the bare host tier (the tool-proxy's
+    /// `--unsandboxed`). `Absent` by default: a non-root `Unsandboxed` pod
+    /// then refuses every spawn by name. See [`crate::UnsandboxedOptIn`].
+    pub unsandboxed_opt_in: crate::UnsandboxedOptIn,
+    /// The node operator's waiver of Landlock for a guest kernel that lacks
+    /// it (the tool-proxy's `--workload-without-landlock`, #2696 P3c).
+    /// `Absent` by default: a `MicroVM` pod on such a kernel then refuses
+    /// every spawn by name. See [`crate::LandlockWaiver`].
+    pub landlock_waiver: crate::LandlockWaiver,
+    /// The ceiling on the resource limits of every child this pod's executor
+    /// spawns (#2572). [`crate::RlimitPolicy::node_ceiling`] by default; the
+    /// tool-proxy derives the pod's own from its spec
+    /// ([`crate::RlimitPolicy::for_pod`]), which can only lower it.
+    pub rlimit_policy: crate::RlimitPolicy,
+    /// The syscall classes this pod's children are denied beyond the
+    /// workload denylist (#2907). Derived from [`Self::policy`] with
+    /// [`portcullis::NetworkEgress::Declared`] by default; the tool-proxy
+    /// derives the pod's own from its spec, which names its egress.
+    pub seccomp_policy: portcullis::SeccompPolicy,
     /// Third-party artifacts this pod pulls (images/packages/models/MCP servers).
     /// Each must carry a verified provenance attestation under [`Self::provenance`]
     /// or the pod refuses to spawn (most-paranoid next-bet #3).
@@ -51,12 +70,19 @@ impl PodSpec {
     /// pod that declares no artifacts is admitted; declaring one without a policy
     /// is fail-closed.
     pub fn new(policy: PermissionLattice, work_dir: PathBuf, timeout: Duration) -> Self {
+        let policy = policy.normalize();
+        let seccomp_policy =
+            portcullis::SeccompPolicy::derive(&policy, portcullis::NetworkEgress::Declared);
         Self {
-            policy: policy.normalize(),
+            policy,
             work_dir,
             timeout,
             budget_model: BudgetModel::default(),
             containment: ContainmentMode::Unconfigured,
+            unsandboxed_opt_in: crate::UnsandboxedOptIn::Absent,
+            landlock_waiver: crate::LandlockWaiver::Absent,
+            rlimit_policy: crate::RlimitPolicy::node_ceiling(),
+            seccomp_policy,
             artifacts: Vec::new(),
             attestations: Vec::new(),
             provenance: nucleus_provenance::ProvenancePolicy::Unconfigured,
@@ -67,6 +93,34 @@ impl PodSpec {
     #[must_use]
     pub fn with_containment(mut self, mode: ContainmentMode) -> Self {
         self.containment = mode;
+        self
+    }
+
+    /// Bound this pod's children's resource limits by `policy` (#2572).
+    #[must_use]
+    pub fn with_rlimit_policy(mut self, policy: crate::RlimitPolicy) -> Self {
+        self.rlimit_policy = policy;
+        self
+    }
+
+    /// Deny this pod's children the syscall classes `policy` names (#2907).
+    #[must_use]
+    pub fn with_seccomp_policy(mut self, policy: portcullis::SeccompPolicy) -> Self {
+        self.seccomp_policy = policy;
+        self
+    }
+
+    /// Carry the operator's bare-tier opt-in to this pod's executor.
+    #[must_use]
+    pub fn with_unsandboxed_opt_in(mut self, opt_in: crate::UnsandboxedOptIn) -> Self {
+        self.unsandboxed_opt_in = opt_in;
+        self
+    }
+
+    /// Carry the node operator's Landlock waiver to this pod's executor.
+    #[must_use]
+    pub fn with_landlock_waiver(mut self, waiver: crate::LandlockWaiver) -> Self {
+        self.landlock_waiver = waiver;
         self
     }
 
@@ -130,7 +184,7 @@ impl PodRuntime {
             });
         }
 
-        let sandbox = Sandbox::new(&spec.policy, &spec.work_dir)?;
+        let sandbox = Self::sandbox_for(&spec)?;
         let budget = AtomicBudget::new(&spec.policy.budget);
         let time_guard = MonotonicGuard::new(spec.timeout);
 
@@ -145,11 +199,29 @@ impl PodRuntime {
 
     /// Attach an approver for approval-gated operations.
     pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Result<Self> {
-        let sandbox =
-            Sandbox::new(&self.spec.policy, &self.spec.work_dir)?.with_approver(approver.clone());
+        let sandbox = Self::sandbox_for(&self.spec)?.with_approver(approver.clone());
         self.sandbox = sandbox;
         self.approver = Some(approver);
         Ok(self)
+    }
+
+    /// The pod's sandbox, handing what it creates to the uid its executor's
+    /// children run as — both read off the one decider for `spec.containment`.
+    /// A posture with no confinement — undeclared, or MicroVM under a
+    /// runtime that cannot drop — leaves ownership alone; its executor
+    /// refuses every spawn anyway, with the same error.
+    fn sandbox_for(spec: &PodSpec) -> Result<Sandbox> {
+        let sandbox = Sandbox::new(&spec.policy, &spec.work_dir)?;
+        Ok(
+            match crate::ChildConfinement::for_containment(
+                spec.containment,
+                spec.unsandboxed_opt_in,
+                spec.landlock_waiver,
+            ) {
+                Ok(confinement) => sandbox.owned_for(confinement),
+                Err(_) => sandbox,
+            },
+        )
     }
 
     /// Get the pod policy.
@@ -167,6 +239,21 @@ impl PodRuntime {
         &self.budget
     }
 
+    /// The ceiling on this pod's children's resource limits (#2572).
+    pub fn rlimit_policy(&self) -> crate::RlimitPolicy {
+        self.spec.rlimit_policy
+    }
+
+    /// The syscall classes this pod's children are denied (#2907).
+    pub fn seccomp_policy(&self) -> portcullis::SeccompPolicy {
+        self.spec.seccomp_policy
+    }
+
+    /// The cost model this pod charges executions under.
+    pub fn budget_model(&self) -> BudgetModel {
+        self.spec.budget_model
+    }
+
     /// Get the pod time guard.
     pub fn time_guard(&self) -> &MonotonicGuard {
         &self.time_guard
@@ -177,7 +264,11 @@ impl PodRuntime {
         let mut executor = Executor::new(&self.spec.policy, &self.sandbox, &self.budget)
             .with_time_guard(&self.time_guard)
             .with_budget_model(self.spec.budget_model)
-            .with_containment(self.spec.containment);
+            .with_containment(self.spec.containment)
+            .with_unsandboxed_opt_in(self.spec.unsandboxed_opt_in)
+            .with_landlock_waiver(self.spec.landlock_waiver)
+            .with_rlimit_policy(self.spec.rlimit_policy)
+            .with_seccomp_policy(self.spec.seccomp_policy);
 
         if let Some(ref approver) = self.approver {
             executor = executor.with_approver(approver.clone());
@@ -203,7 +294,7 @@ mod provenance_gate_tests {
 
     fn spec() -> PodSpec {
         PodSpec::new(
-            PermissionLattice::default(),
+            PermissionLattice::supervised(),
             std::env::temp_dir(),
             Duration::from_secs(60),
         )

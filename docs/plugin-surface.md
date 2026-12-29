@@ -12,8 +12,8 @@ exactly where a vendor slots in, and so no vendor is ever hard-coded in the core
 Each axis below is **a trait or enum with ≥1 shipped implementation and room for
 more**. Where a seam is a *trust or isolation* boundary, it carries a
 **clamp**: the kernel never trusts a backend's self-description upward — a weaker
-backend cannot claim a stronger guarantee (e.g. `trust_gate` auto-clamps enforced
-isolation ≥ requested; `not_proven` makes over-reading an attestation unsayable).
+backend cannot claim a stronger guarantee (e.g. the node's `driver::clamp_isolation_to_backend`
+clamps enforced isolation ≥ requested on every pod-create; `not_proven` makes over-reading an attestation unsayable).
 
 ## The eight axes
 
@@ -60,12 +60,17 @@ isolation ≥ requested; `not_proven` makes over-reading an attestation unsayabl
 - **Seam:** `TreeWitness` (co-signs Signed Tree Heads over the Merkle lineage),
   `VerdictSink` / `AuditBackend` (where each kernel decision is recorded).
 - **Shipped:** `Ed25519Witness` (in-process); `Art12Sink` (EU AI Act Article 12
-  hash-chained + HMAC record-keeping); S3 audit sink.
+  hash-chained + Ed25519-signed record-keeping); S3 audit sink.
 - **Pluggable:** **external witnesses** (Rekor / Sigsum / C2SP `tlog-witness`) that
   lift trust off the operator to a witness quorum; SIEM sinks.
 
 ### 6. Transport / discovery / mesh (where the seam lives on the wire)
-- **Seam:** transport kind (`http` | `mcp`), vsock (guest↔host), iroh
+- **Seam:** transport kind (`http` | `mcp`), vsock (guest↔host), peer-verified
+  Unix socket (container pod↔host/agent, `nucleus-tool-proxy --listen-unix`), iroh
+  (dial-by-`EndpointID`, Pkarr/DNS discovery).
+- **Shipped:** vsock workload API, peer-credential Unix-socket transport for the
+  proxy (#2446 step 1; node wiring and clients follow), HTTP/MCP, iroh (the
+  "call SPIFFE agents anywhere" spike).| `mcp`), vsock (guest↔host), iroh
   (dial-by-`EndpointID`, Pkarr/DNS discovery).
 - **Shipped:** vsock workload API, HTTP/MCP, iroh (the "call SPIFFE agents anywhere"
   spike).
@@ -96,7 +101,7 @@ fills each axis.
 Apple Virtualization.framework is the macOS-native isolation substrate. The VZ
 substrate is additive behind two existing seams, and **the enforcement half is
 already wired**: `BackendCapability::APPLE_VZ` is defined and tested in
-`portcullis::enforcement`, and `trust_gate::isolation_backend()` already selects
+`portcullis::enforcement`, and `driver::isolation_backend()` already selects
 it when the node runs the `apple-vz` backend (so `require_isolation` clamps a
 VZ pod's enforced isolation exactly as it does a Firecracker pod's). Its
 attested-mediator key comes from axis 2's Apple/SEP backend.

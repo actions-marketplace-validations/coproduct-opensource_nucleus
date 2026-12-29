@@ -6,7 +6,7 @@ that enforces it on every pull request.
 
 **Verification stack:**
 - **Lean 4** kernel-checked proofs via Aeneas extraction (types + theorems)
-- **Kani BMC** bounded model checking of Rust implementations (114 harnesses repo-wide: portcullis 64, portcullis-core 31, ck-kernel 17, +2)
+- **Kani BMC** bounded model checking of Rust implementations (121 harnesses repo-wide: portcullis 71, portcullis-core 26, ck-kernel 17, nucleus-ifc-kernel 6, nucleus-econ-kernels 1)
 - **Rust type system** structural enforcement via sealed types and phantom tags
 
 For why the enforcement boundary is proved rather than tested — and how that
@@ -148,6 +148,19 @@ deputy. The check itself is a runtime comparison, but it can no longer be
 *skipped*: effect methods take an owned `Authority`, so reaching the effect
 requires surrendering one.
 
+**Which obligations a bundle carries depends on its pair (2026-09-27).**
+`NoAdversarialAncestry` is charged only to `ActionKind::Acting` pairs. The three
+`ActionKind::PureRead` pairs — `ReadFiles`, `GlobSearch` and `GrepSearch` at
+`AuditLogAppend` — mint without it, so a session that has seen adversarial content
+can still read its workspace. The kind is derived from the sealed pair, never
+supplied by the caller, and the scope binding above is unchanged, so a pure-read
+bundle authorizes a pure read and nothing else. Every other obligation applies to
+every pair, and every Acting pair — including `(WriteFiles, AuditLogAppend)`,
+reads persisted to `MemoryPersist`/`CacheWrite`, and all egress — still refuses a
+tainted session. Pinned by `a_pure_read_bundle_pays_only_for_pure_reads` (all 247
+pairs) and `adversarial_ancestry_still_blocks_a_write_to_the_audit_log` in
+`nucleus-ifc-kernel/src/discharge.rs`.
+
 **Proved in:** Compile-fail doc-test on `DischargedBundle`
 (portcullis-core/src/discharge.rs); scope binding by
 `a_read_bundle_will_not_authorize_a_write` and siblings in
@@ -244,8 +257,8 @@ discharge fails (`no_replay_without_a_fresh_discharge`).
   `crates/nucleus-ifc-kernel/src/extracted/mediation.rs` → charon (scoped
   `--start-from`) → aeneas → `generated-mediation/PortcullisCoreMediation/`.
 - Rust↔model parity: exhaustive sweep in `src/extracted/mediation.rs` over every
-  earnable pair (27 of 247 pass `PathAllowed`) against all 247 attempted pairs —
-  6,669 comparisons, the complete domain, so this is an equivalence proof rather
+  earnable pair (29 of 247 pass `PathAllowed`) against all 247 attempted pairs —
+  7,163 comparisons, the complete domain, so this is an equivalence proof rather
   than a sample.
 
 **Axiom set:** `[propext, Classical.choice, Quot.sound]` — no `sorryAx`, and no
@@ -393,8 +406,60 @@ enforcement of IFC constraints.
 |---|---|---|---|
 | IFC semilattice | Lean 4 | 19 theorems | Label algebra, join/meet laws, absorption |
 | Derivation monotonicity | Lean 4 | 9 theorems | Taint propagation, no-cleansing |
-| Capability Heyting algebra | Kani BMC | portcullis-core (31 harnesses) | Meet/join/implies, adjunction |
-| Kernel invariants | Kani BMC | portcullis (64) + ck-kernel (17) harnesses | Exposure, delegation, guards, flow |
+| Capability Heyting algebra | Kani BMC | portcullis-core (25 harnesses) | Meet/join/implies, adjunction |
+| Kernel invariants | Kani BMC | portcullis (66) + ck-kernel (17) harnesses | Exposure, delegation, guards, flow |
 | Discharge sealing | Rust types | 1 compile-fail test | No forging of `DischargedBundle` |
 | Type-level IFC | Rust types | 1 compile-fail test | No `Adversarial` -> `Trusted` flow |
 | Confidentiality downflow | Unit tests | 21 tests | No `Secret` -> `Public` flow |
+
+### 10. JWT-SVID claims decision: no admission without every predicate
+
+**Plain English:** When the control plane authenticates a caller's JWT-SVID,
+it checks the signature and then decides on the claims: not expired (with
+clock-skew leeway), not before its `nbf`, the right audience, a subject under
+the allowed SPIFFE prefix. We machine-check that decision: an `Admit` verdict
+can only come out when all four predicates held, a failed audience or subject
+check never admits, a valid token is never refused by the decision, and the
+error reported is the first failing predicate in the documented order.
+
+**Formal statement (proven, sorry-free, over the Aeneas-extracted
+`decide_claims`):**
+- `admit_sound` — `decide_claims … = ok Admit` implies `aud_ok`, `sub_ok`,
+  `exp + skew` representable and `¬ (exp + skew < now)`, and for `nbf = some n`,
+  `now + skew` representable and `¬ (n > now + skew)`.
+- `aud_mismatch_fails_closed` / `sub_mismatch_fails_closed` — with `aud_ok =
+  false` or `sub_ok = false` the verdict is never `Admit`.
+- `admit_complete` — all predicates holding gives `Admit`.
+- `not_yet_valid_has_nbf` — `NotYetValid` is only raised with `nbf = some _`.
+- `expired_first` / `not_yet_valid_second` / `audience_third` / `subject_last`
+  — the first failing predicate, in production's order, is the verdict.
+
+**Trust chain:** production `verify_jwt_svid` (`nucleus-control-plane-server`
+`auth.rs`) CALLS the extracted core on the live path (`decide_claims`, with
+`has_prefix` on the subject and `bytes_eq` per audience element); the parity
+proptests in `extracted/jwt_svid_claims.rs` check the composed call against the
+pre-refactor clause lifted verbatim → Lean via Aeneas.
+
+**Proved in:**
+- Lean 4: [`lean/JwtSvidClaimsProofs.lean`](../crates/nucleus-github-oidc/lean/JwtSvidClaimsProofs.lean) — the nine theorems above (each `#print axioms` ⊆ `[propext, Classical.choice, Quot.sound]`)
+- Rust parity proptests: [`src/extracted/jwt_svid_claims.rs`](../crates/nucleus-github-oidc/src/extracted/jwt_svid_claims.rs) — `claims_verdict_matches_production`, `claims_verdict_matches_production_near_edges`, `loops_match_std`
+
+**CI gate:** the same `Scoped Aeneas (Rust → Lean 4) + parity tests` job as
+§9 (`aeneas-oidc-spiffe.yml`): re-extracts both slices from Rust, builds the
+theorems against the fresh extraction, requires `#print axioms` evidence, fails
+on `sorryAx` / opaque external axioms.
+
+**What it does NOT prove:**
+- NOT the EdDSA signature check (`ed25519-dalek`, outside the extractable
+  subset).
+- NOT the audience fold: `auds.iter().any(..)` takes `&[&[u8]]`, a nested
+  borrow Aeneas rejects; the fold stays in production and its result enters
+  the theorems as `aud_ok`.
+- NOT `bytes_eq` / `has_prefix` as closed Lean theorems (Aeneas `loop`
+  combinator, the §9 gap); the Rust parity proptests cover them.
+- Overflow: the generated `+` is checked, so the theorems carry
+  representability as a conclusion of soundness and a hypothesis of
+  completeness rather than assuming it.
+
+Design note for the other two verifiers in #2452 (`verify_card`, attestation
+backends): [`docs/design/identity-verifier-extraction.md`](design/identity-verifier-extraction.md).

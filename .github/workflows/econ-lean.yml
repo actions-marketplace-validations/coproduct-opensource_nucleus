@@ -10,18 +10,27 @@ on:
   push:
     branches: ["main"]
     paths:
+      - "ci/scope/econ-lean.paths"
+      - "crates/ci-scope/**"
+      - "scripts/check-lean-external-state.py"
+      - "scripts/lean-axiom-audit.sh"
       - "crates/nucleus-econ-kernels/lean/**"
       - "crates/nucleus-econ-kernels/tests/golden/**"
       - "scripts/gen-golden-lean.sh"
       - ".github/workflows/econ-lean.yml"
+      - "crates/xtask/src/lean_replay/**"
+      - "crates/xtask/src/lean_action_builds.rs"
   pull_request:
-    paths:
-      - "crates/nucleus-econ-kernels/lean/**"
-      - "crates/nucleus-econ-kernels/tests/golden/**"
-      - "scripts/gen-golden-lean.sh"
-      - ".github/workflows/econ-lean.yml"
   merge_group:
   workflow_dispatch:
+
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: econ-lean-real-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -29,36 +38,85 @@ permissions:
 jobs:
   econ-lean:
     name: lake build Nucleus (econ proofs + golden seal)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      # A mixed PR used to start two checks with the same required name.
+      # A missing range or an unreadable diff runs the full proof.
+      - name: Determine proof scope
+        id: relevance
+        env:
+          SCOPE_PATHS: ci/scope/econ-lean.paths
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: cargo run -q --locked -p ci-scope
+
+      # Reuse the previous run's Lake output. Lake decides freshness by content-hash
+      # traces, not mtimes, so an older .lake is sound: what changed rebuilds, the
+      # rest replays. Saved from main only (a merge-group or PR cache is visible to
+      # that ref alone). A miss or a failed restore costs time, never a verdict.
+      - name: Restore Lake build output
+        id: lake-cache
+        if: steps.relevance.outputs.relevant == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "5"
+        with:
+          path: |
+            crates/nucleus-econ-kernels/lean/.lake
+          key: lake-v1-nucleus-econ-kernels-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/nucleus-econ-kernels/lean/lean-toolchain', 'crates/nucleus-econ-kernels/lean/lake-manifest.json', 'crates/nucleus-econ-kernels/lean/lakefile.lean') }}-${{ github.job }}-${{ hashFiles('crates/nucleus-econ-kernels/lean/**/*.lean', '!crates/nucleus-econ-kernels/lean/.lake/**') }}
+          restore-keys: |
+            lake-v1-nucleus-econ-kernels-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/nucleus-econ-kernels/lean/lean-toolchain', 'crates/nucleus-econ-kernels/lean/lake-manifest.json', 'crates/nucleus-econ-kernels/lean/lakefile.lean') }}-${{ github.job }}-
+            lake-v1-nucleus-econ-kernels-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/nucleus-econ-kernels/lean/lean-toolchain', 'crates/nucleus-econ-kernels/lean/lake-manifest.json', 'crates/nucleus-econ-kernels/lean/lakefile.lean') }}-
 
       # Mathlib-free project: install elan directly (the repo's established
       # pattern — see aeneas.yml / aeneas-ifc-scoped.yml) and run `lake build`.
       # No mathlib cache fetch needed; the whole tree builds in seconds.
-      - name: Install elan (Lean toolchain)
-        run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-            | sh -s -- -y --no-modify-path
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean project with cached artifacts
+        if: steps.relevance.outputs.relevant == 'true'
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        env:
+          LEAN_NUM_THREADS: "4"
+        with:
+          lake-package-directory: crates/nucleus-econ-kernels/lean
+          auto-config: "false"
+          build: "true"
+          test: "false"
+          lint: "false"
+          use-mathlib-cache: "false"
+          use-github-cache: "false"
 
-      - name: Cache Lake build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      # Only reached when the build above succeeded, so a failed build never
+      # becomes the next run's starting point.
+      - name: Save Lake build output
+        if: ${{ steps.relevance.outputs.relevant == 'true' && github.ref == 'refs/heads/main' && steps.lake-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             crates/nucleus-econ-kernels/lean/.lake
-            ~/.elan
-          key: lean-econ-${{ runner.os }}-${{ hashFiles('crates/nucleus-econ-kernels/lean/lean-toolchain', 'crates/nucleus-econ-kernels/lean/lakefile.lean') }}
-          restore-keys: |
-            lean-econ-${{ runner.os }}-
-
-      - name: lake build Nucleus (econ proofs + golden seal)
-        working-directory: crates/nucleus-econ-kernels/lean
-        run: lake build
+          key: ${{ steps.lake-cache.outputs.cache-primary-key }}
 
       - name: Ban sorry / native_decide in econ Lean
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
+          # Non-vacuity: this gate is a grep, and a grep over a path that no
+          # longer matches exits non-zero, takes the else branch, and prints the
+          # success line having scanned NOTHING. rubric-lean and ck-policy-lean
+          # carry this floor; this one was missing it (inventory, 2026-09-05).
+          FILES=$(find crates/nucleus-econ-kernels/lean/Nucleus -name '*.lean' | wc -l | tr -d ' ')
+          if [ "$FILES" -lt 1 ]; then
+            echo "::error::no .lean files under crates/nucleus-econ-kernels/lean/Nucleus — the econ sorry-ban scanned nothing."
+            exit 1
+          fi
           # Match the tactic/term forms (`:= sorry`, `:= by sorry`, a lone `sorry`,
           # or `native_decide`) — NOT the word "sorry" in "0 sorry" doc comments.
           if grep -rnE \
@@ -69,7 +127,32 @@ jobs:
           fi
           echo "No sorry / native_decide — econ proofs are complete and kernel-checked."
 
+      - name: Per-theorem axiom audit (every declaration under Nucleus)
+        if: steps.relevance.outputs.relevant == 'true'
+        # Replaces the hand-listed `#print axioms` grep for `sorryAx` (#2567): the
+        # audit walks EVERY declaration the compiled oleans define, allows only
+        # propext / Classical.choice / Quot.sound, tolerates native_decide per
+        # theorem via crates/nucleus-econ-kernels/lean/.axiom-audit-exceptions, guards a positive count
+        # against the sources, and ratchets top-level `axiom` declarations.
+        run: scripts/lean-axiom-audit.sh crates/nucleus-econ-kernels/lean Nucleus
+      - name: The axiom audit goes red on axiom / admit / native_decide fixtures
+        if: steps.relevance.outputs.relevant == 'true'
+        run: scripts/lean-axiom-audit.sh crates/nucleus-econ-kernels/lean --self-test
+      # Second kernel pass (#2592): leanchecker reads back every proven-tier .olean
+      # this job just built and replays its constants through the kernel again —
+      # --fresh (Init included, nothing trusted) on a Mathlib-free tier, from imports
+      # on a Mathlib one. Tier, modules and mode are derived from this workflow's
+      # Lean-action build, the lakefile and the lake manifest; a run that replays
+      # nothing is red, not green.
+      - name: leanchecker replays the proven tier (second kernel pass)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-replay --workflow .github/workflows/econ-lean.yml
+      - name: The replay goes red on a forged proof term (and green on its sound twin)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-replay --self-test crates/nucleus-econ-kernels/lean
+
       - name: Golden-vector sync (regenerate Golden.lean from JSON, assert no drift)
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           bash scripts/gen-golden-lean.sh
           if ! git diff --exit-code crates/nucleus-econ-kernels/lean/Nucleus/Golden.lean; then

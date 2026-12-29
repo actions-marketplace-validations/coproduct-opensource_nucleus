@@ -9,8 +9,9 @@
 //!
 //! Getting that path wrong does not fail loudly: the guest simply cannot reach
 //! the broker, and every credential request quietly falls back to whatever the
-//! old path was. [`broker_socket_path`] exists so the derivation is written once
-//! and tested, rather than formatted inline at a call site.
+//! old path was. `crate::guest_socket::listener_path` writes the derivation
+//! once, from the host-listener inventory's port for
+//! `VsockListener::CredentialBroker`, rather than formatted inline at a call site.
 //!
 //! # Why the reader is bounded separately from the parser
 //!
@@ -36,31 +37,8 @@
 #![cfg_attr(all(not(test), not(target_os = "linux")), allow(dead_code))]
 
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
 
 use crate::envelope_frame::MAX_FRAME_BYTES;
-
-/// The vsock port the guest connects to for credential brokering.
-///
-/// Distinct from the tool-proxy's control-plane port: that one is
-/// host-initiated and carries host→guest requests, this one is guest-initiated
-/// and carries envelopes the other way. Sharing a port would mix a trusted
-/// direction with an untrusted one on the same listener.
-// Dead on BOTH platforms: the port reaches the launch path as
-// `state.broker_vsock_port`, a configured value, so the constant is the
-// documented default rather than the thing that is read.
-#[allow(dead_code)]
-pub const BROKER_VSOCK_PORT: u32 = 1027;
-
-/// Where the host must listen for guest-initiated broker connections.
-///
-/// Firecracker appends `_{port}` to the configured `uds_path` for
-/// guest-initiated connections; see the vsock documentation.
-pub fn broker_socket_path(uds_path: &Path, port: u32) -> PathBuf {
-    let mut s = uds_path.as_os_str().to_os_string();
-    s.push(format!("_{port}"));
-    PathBuf::from(s)
-}
 
 /// Why a frame could not be read.
 #[derive(Debug, PartialEq, Eq)]
@@ -85,7 +63,7 @@ pub enum ReadError {
 /// than with `read_line`, because `read_line` will happily grow its buffer to
 /// whatever the peer sends — which is exactly the behaviour being prevented.
 // Dead on BOTH platforms: the serving path is async and uses
-// `read_frame_async`. This is the synchronous twin, kept because it is what
+// `read_frame_buffered`. This is the synchronous twin, kept because it is what
 // the bound is specified and tested against.
 #[allow(dead_code)]
 pub fn read_frame_bounded(mut reader: impl BufRead, max: usize) -> Result<String, ReadError> {
@@ -119,33 +97,10 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// The guest-initiated path is `{uds_path}_{port}`, not `uds_path`. Getting
-    /// this wrong makes the broker silently unreachable.
-    #[test]
-    fn the_guest_initiated_socket_has_the_port_suffix() {
-        let base = Path::new("/srv/jailer/pod-1/root/vsock.sock");
-        let p = broker_socket_path(base, BROKER_VSOCK_PORT);
-        assert_eq!(
-            p,
-            PathBuf::from("/srv/jailer/pod-1/root/vsock.sock_1027"),
-            "Firecracker appends _PORT for guest-initiated connections"
-        );
-        assert_ne!(
-            p,
-            base.to_path_buf(),
-            "it must NOT be the host-initiated path"
-        );
-    }
-
-    /// The broker port must not collide with the control-plane port, or an
-    /// untrusted guest-initiated direction shares a listener with a trusted
-    /// host-initiated one.
-    #[test]
-    fn the_broker_port_is_distinct_from_the_control_plane() {
-        // The tool-proxy's control plane is configured per-pod via the spec;
-        // 1024 is the conventional default in this repo's fixtures.
-        assert_ne!(BROKER_VSOCK_PORT, 1024);
-    }
+    // The `{uds_path}_{port}` derivation and the broker's port are tested where
+    // they now live: `guest_socket::every_listener_has_its_own_path` and the
+    // host-listener inventory's `every_vsock_listener_has_its_own_port`. The
+    // test that stood here asserted a constant that nothing read.
 
     #[test]
     fn a_terminated_frame_reads_back_without_its_newline() {
@@ -200,14 +155,16 @@ mod tests {
 use std::sync::Arc;
 use std::time::Duration;
 
-use nucleus_cred_broker::{CredentialStore, PodIdentity};
-use nucleus_spec::CredentialedEgressSpec;
+use nucleus_cred_broker::PodIdentity;
 use portcullis::PermissionLattice;
+
+use crate::federated_credential::PodCredentials;
+use crate::upstreams::RegistryEntry;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::broker_perform::{
-    GuestAsk, IdempotencyLedger, PerformContext, UpstreamCall, UpstreamResponse,
-    MAX_PERFORM_FRAME_BYTES,
+    GuestAsk, IdempotencyLedger, MAX_PERFORM_FRAME_BYTES, PerformContext, UpstreamCall,
+    UpstreamResponse,
 };
 
 /// How long one guest connection may take from accept to answered.
@@ -225,20 +182,28 @@ pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg_attr(not(test), allow(dead_code))]
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 
+pub mod peer;
+#[cfg(test)]
+mod revocation_tests;
+
 /// Read one frame asynchronously, refusing to accumulate past `max`.
 ///
 /// The async twin of [`read_frame_bounded`], and bounded for the same reason:
 /// `read_line` would grow its buffer to whatever the peer sends, and the peer is
 /// the agent the sandbox exists to contain.
-pub async fn read_frame_async(
-    reader: impl AsyncRead + Unpin,
+///
+/// From a buffered reader the CALLER keeps (this was `read_frame_async`, which
+/// wrapped its own `BufReader` and dropped it). A streamed call's body follows
+/// its open frame on the same connection, and a reader that buffered past the
+/// newline and was then dropped would lose the body's first bytes.
+pub async fn read_frame_buffered(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     max: usize,
 ) -> Result<String, ReadError> {
-    let mut reader = BufReader::new(reader);
     let mut buf: Vec<u8> = Vec::new();
     loop {
         let mut byte = [0u8; 1];
-        match tokio::io::AsyncReadExt::read(&mut reader, &mut byte).await {
+        match tokio::io::AsyncReadExt::read(&mut *reader, &mut byte).await {
             Ok(0) => return Err(ReadError::Eof),
             Ok(_) => {
                 if byte[0] == b'\n' {
@@ -341,16 +306,27 @@ pub type UpstreamCaller = Arc<
 /// every field is per-pod, and a listener assembled from a mixture of two pods'
 /// values is the failure this arc has already produced once.
 pub struct PodBrokerConfig {
+    /// The pod authority's shared host policy history.
+    pub host_policy: crate::host_decide::SharedPodPolicy,
+
     /// Bound at the listener, never read from a frame.
     pub identity: PodIdentity,
     /// This pod's policy.
     pub policy: Arc<PermissionLattice>,
-    /// This pod's credentials, from the node's environment.
-    pub store: Arc<CredentialStore>,
-    /// The upstreams the operator configured.
-    pub upstreams: Arc<Vec<CredentialedEgressSpec>>,
+    /// This pod's credentials: static ones from the node's environment, and
+    /// what it needs to mint federated ones.
+    pub credentials: Arc<PodCredentials>,
+    /// The registry entries this pod was admitted.
+    pub upstreams: Arc<Vec<RegistryEntry>>,
     /// The capability the guest is served and this listener verifies.
     pub broker_secret: Arc<Vec<u8>>,
+    /// This pod's egress balance, shared with every other egress path it has.
+    pub egress: Arc<crate::egress_meter::EgressMeter>,
+    /// Per-call bounds on a streamed call (the operator's, or the defaults).
+    pub stream_limits: crate::broker_stream::StreamLimits,
+    pub staging_budget: crate::broker_stream::staging_budget::Budget,
+    /// Who may connect, by the kernel's account (`peer`).
+    pub peer: peer::PeerRule,
 }
 
 /// One pod's broker, owned, as the listener task needs it.
@@ -361,18 +337,29 @@ pub struct PodBrokerConfig {
 /// the ownership difference is real: the identity is fixed when the socket is
 /// bound and the ledger must outlive every connection served on it.
 pub struct PodBroker {
+    /// The pod authority's shared host policy history.
+    pub host_policy: crate::host_decide::SharedPodPolicy,
+
     /// Bound at the listener, never read from a frame.
     pub identity: PodIdentity,
     /// This pod's policy.
     pub policy: Arc<PermissionLattice>,
     /// This pod's credentials.
-    pub store: Arc<CredentialStore>,
+    pub credentials: Arc<PodCredentials>,
     /// This pod's capability. `None` refuses every frame.
     pub broker_secret: Option<Arc<Vec<u8>>>,
-    /// The upstreams the operator configured for this pod.
-    pub upstreams: Arc<Vec<CredentialedEgressSpec>>,
+    /// The registry entries this pod was admitted.
+    pub upstreams: Arc<Vec<RegistryEntry>>,
     /// How to make an outbound call.
     pub caller: UpstreamCaller,
+    /// This pod's egress balance. Per POD, like the idempotency ledger — but
+    /// built by the launch path, not here, so the pod's other egress paths
+    /// hold the same one.
+    pub egress: Arc<crate::egress_meter::EgressMeter>,
+    /// This pod's streamed-call caller, bounds and nonce memory.
+    pub streams: crate::broker_stream::PodStreams,
+    /// Who may connect, checked before a byte of a frame is read.
+    pub peer: peer::PeerRule,
 }
 
 /// Everything the host needs to serve one pod, and nothing global.
@@ -384,20 +371,27 @@ pub struct PodBroker {
 /// between pods, which is the property that keeps this from becoming the
 /// credential-concentrating gateway `CredentialedEgressSpec` warns about.
 pub struct BrokerServing<'a> {
+    /// The pod authority's shared host policy history.
+    pub host_policy: &'a crate::host_decide::SharedPodPolicy,
+
     /// Who is calling, from which socket accepted — never from the frame.
     pub identity: &'a PodIdentity,
     /// This pod's policy.
     pub policy: &'a PermissionLattice,
     /// This pod's credentials.
-    pub store: &'a CredentialStore,
+    pub credentials: &'a PodCredentials,
     /// This pod's capability. `None` refuses every frame.
     pub broker_secret: Option<&'a [u8]>,
     /// The upstreams this pod may reach, by name, with their bases fixed.
-    pub upstreams: &'a [CredentialedEgressSpec],
+    pub upstreams: &'a [RegistryEntry],
     /// This pod's idempotency memory.
     pub ledger: &'a IdempotencyLedger,
+    /// This pod's egress balance.
+    pub egress: &'a Arc<crate::egress_meter::EgressMeter>,
     /// How to make the call.
     pub upstream_caller: UpstreamCaller,
+    /// How to make a streamed call, and its bounds and nonce memory.
+    pub streams: &'a crate::broker_stream::PodStreams,
 }
 
 /// A caller that cannot call, for a host with no usable HTTP client.
@@ -423,11 +417,16 @@ pub fn http_caller(client: reqwest::Client) -> UpstreamCaller {
     Arc::new(move |call: UpstreamCall| {
         let client = client.clone();
         Box::pin(async move {
-            let resp = client
-                .post(&call.url)
+            // The operator's fixed headers first, the credential last: a
+            // header map keeps the LAST value set.
+            let mut request = client.request(crate::broker_perform::METHOD, &call.url);
+            for (name, value) in &call.headers {
+                request = request.header(name, value);
+            }
+            let resp = request
                 .header(&call.header_name, &call.header_value)
-                .header("content-type", "application/json")
-                .body(call.body)
+                .header("content-type", crate::broker_perform::CONTENT_TYPE)
+                .body(reqwest::Body::wrap_stream(call.body))
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -449,19 +448,58 @@ pub fn http_caller(client: reqwest::Client) -> UpstreamCaller {
 /// constant sitting right there unused. `a_peer_that_sends_nothing_gets_a_refusal_not_a_hang`
 /// found it. A named constant is not a bound until something reads it.
 pub async fn serve_connection_with_timeout<S>(
-    stream: S,
+    mut stream: S,
     serving: &BrokerServing<'_>,
     deadline: Duration,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let Ok(mut revoked) = crate::host_decide::PodPolicy::revocation(serving.host_policy) else {
+        let reply = format!("{}\n", refusal_line("host policy unavailable"));
+        let _ = tokio::time::timeout(deadline, stream.write_all(reply.as_bytes())).await;
+        return;
+    };
+    tokio::select! {
+        biased;
+        () = until_revoked(&mut revoked) => {},
+        () = serve_live_connection(stream, serving, deadline) => {},
+    }
+}
+
+/// Resolves once the pod's policy is revoked (or its sender is gone), holding
+/// nothing when it does.
+///
+/// `wait_for` returns a `Ref` that read-locks the watch, and `select!` drops the
+/// losing branch while the winner's output is still alive. Passed straight
+/// through, that `Ref` was held while the live connection was dropped, and the
+/// drop records the in-flight effect as interrupted under the policy lock
+/// (`Pending::drop`). A second revoke holding the policy lock then waited to
+/// write the watch, on this task, which waited on it: two threads parked in a
+/// futex, then every worker that touched the pod's policy. The Mac node stopped
+/// answering for 8 h 44 min on 2026-10-30 (gatehouse F-315). The lock order is
+/// the policy lock, then the watch (`PodPolicy::revoke_held`).
+async fn until_revoked(revoked: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = revoked.wait_for(|revoked| *revoked).await;
+}
+
+async fn serve_live_connection<S>(stream: S, serving: &BrokerServing<'_>, deadline: Duration)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (reader, mut writer) = tokio::io::split(stream);
+    // ONE buffered reader for the connection's life: a streamed call's body
+    // follows its open frame on this connection, and a reader that buffered
+    // past the newline and was then dropped would lose its first bytes.
+    let mut reader = BufReader::new(reader);
 
     // The larger bound, because a perform frame carries a request body. A frame
     // that turns out to be a QUERY is still held to the original 8 KiB by
     // `classify` — adding perform must not quietly relax the envelope's bound.
-    let read =
-        tokio::time::timeout(deadline, read_frame_async(reader, MAX_PERFORM_FRAME_BYTES)).await;
+    let read = tokio::time::timeout(
+        deadline,
+        read_frame_buffered(&mut reader, MAX_PERFORM_FRAME_BYTES),
+    )
+    .await;
     let line = match read {
         // An unsigned or wrongly-signed frame gets the SAME refusal a malformed
         // one does, deliberately. The capability exists to tell the mediating
@@ -486,29 +524,39 @@ pub async fn serve_connection_with_timeout<S>(
             // take the instant as a parameter so they are testable without a
             // clock, and so a single request is judged against ONE instant
             // rather than against whatever the clock said at each step.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let now = serving.streams.now_unix();
 
             // A query and a request to ACT are different asks and cannot be
             // confused for one another — see `GuestAsk`, where the property is
             // held by the types rather than by the order tried here.
             match crate::broker_perform::classify(&frame) {
-                Ok(GuestAsk::Query(envelope)) => encode(&crate::broker::decide_envelope(
-                    &envelope,
-                    serving.identity,
-                    serving.policy,
-                    serving.store,
-                    now,
-                )),
+                // A query decides against the store under its read lock, in a
+                // synchronous closure. A query never MINTS: it has no effect by
+                // definition, so for a federated upstream it reports only what
+                // is already held.
+                Ok(GuestAsk::Query(envelope)) => encode(
+                    &serving
+                        .credentials
+                        .read(|store| {
+                            crate::broker::decide_envelope(
+                                &envelope,
+                                serving.identity,
+                                serving.policy,
+                                store,
+                                now,
+                            )
+                        })
+                        .unwrap_or_else(|| crate::broker::BrokerResponse::refused("not permitted")),
+                ),
                 Ok(GuestAsk::Perform(request)) => {
                     let ctx = PerformContext {
+                        host_policy: serving.host_policy,
                         identity: serving.identity,
                         policy: serving.policy,
-                        store: serving.store,
+                        credentials: serving.credentials,
                         upstreams: serving.upstreams,
                         ledger: serving.ledger,
+                        egress: serving.egress,
                     };
                     let caller = Arc::clone(&serving.upstream_caller);
                     encode(
@@ -517,6 +565,29 @@ pub async fn serve_connection_with_timeout<S>(
                         })
                         .await,
                     )
+                }
+                // A streamed call answers on this connection itself: a head,
+                // then the reply, then its end. Nothing more is written here.
+                Ok(GuestAsk::Stream(request)) => {
+                    let ctx = crate::broker_stream::StreamContext {
+                        host_policy: serving.host_policy,
+                        identity: serving.identity,
+                        policy: serving.policy,
+                        credentials: serving.credentials,
+                        upstreams: serving.upstreams,
+                        egress: serving.egress,
+                        streams: serving.streams,
+                    };
+                    crate::broker_stream::serve_stream(
+                        &request,
+                        &ctx,
+                        now,
+                        &mut reader,
+                        &mut writer,
+                    )
+                    .await;
+                    let _ = writer.shutdown().await;
+                    return;
                 }
                 Err(_) => refusal_line("malformed request"),
             }
@@ -535,7 +606,7 @@ pub async fn serve_connection_with_timeout<S>(
 }
 
 #[cfg(test)]
-mod serving_tests {
+pub(crate) mod serving_tests {
     use super::*;
     use nucleus_cred_broker::Credential;
 
@@ -543,10 +614,10 @@ mod serving_tests {
         PodIdentity::observed_by_host("spiffe://nucleus/pod/abc")
     }
 
-    fn store_with(target: &str, value: &str) -> CredentialStore {
-        let mut s = CredentialStore::new();
+    fn store_with(target: &str, value: &str) -> PodCredentials {
+        let mut s = nucleus_cred_broker::CredentialStore::new();
         s.insert(target, Credential::new(value));
-        s
+        PodCredentials::static_only(s)
     }
 
     /// The capability these tests speak with. Real pods get a minted one.
@@ -554,7 +625,7 @@ mod serving_tests {
 
     /// Sign a payload the way the tool-proxy will: `<hex-hmac> <payload>`.
     fn sign(payload: &str, secret: &[u8]) -> String {
-        use hmac::{digest::KeyInit, Hmac, Mac};
+        use hmac::{Hmac, Mac, digest::KeyInit};
         use sha2::Sha256;
         let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("hmac key");
         mac.update(payload.as_bytes());
@@ -568,7 +639,7 @@ mod serving_tests {
     async fn round_trip(
         request: &str,
         policy: &PermissionLattice,
-        store: &CredentialStore,
+        store: &PodCredentials,
     ) -> String {
         round_trip_raw(&sign(request.trim_end(), TEST_SECRET), policy, store).await
     }
@@ -576,14 +647,14 @@ mod serving_tests {
     /// The upstreams a test pod may reach. Empty unless a test says otherwise:
     /// a perform request naming an upstream nobody configured is refused, which
     /// is the correct default for every test that is not about perform.
-    fn no_upstreams() -> Vec<CredentialedEgressSpec> {
+    fn no_upstreams() -> Vec<RegistryEntry> {
         Vec::new()
     }
 
     /// An upstream caller that records what it was asked to do and never
     /// touches a network. A broker test that reached a real host would be a
     /// test people learn to re-run rather than read.
-    pub(super) fn recording_caller() -> (UpstreamCaller, Arc<std::sync::Mutex<Vec<UpstreamCall>>>) {
+    pub(crate) fn recording_caller() -> (UpstreamCaller, Arc<std::sync::Mutex<Vec<UpstreamCall>>>) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let caller: UpstreamCaller = Arc::new(move |c: UpstreamCall| {
@@ -601,28 +672,59 @@ mod serving_tests {
     fn serving<'a>(
         identity: &'a PodIdentity,
         policy: &'a PermissionLattice,
-        store: &'a CredentialStore,
+        credentials: &'a PodCredentials,
         secret: Option<&'a [u8]>,
-        upstreams: &'a [CredentialedEgressSpec],
+        upstreams: &'a [RegistryEntry],
         ledger: &'a IdempotencyLedger,
         caller: UpstreamCaller,
     ) -> BrokerServing<'a> {
         BrokerServing {
+            host_policy: Box::leak(Box::new(crate::host_decide::test_policy(policy.clone()))),
             identity,
             policy,
-            store,
+            credentials,
             broker_secret: secret,
             upstreams,
             ledger,
+            egress: test_egress(),
+            streams: test_streams_ref(),
             upstream_caller: caller,
         }
+    }
+
+    /// The default (finite) ceiling, which no test here approaches. Leaked
+    /// because `BrokerServing` borrows it for the test's life.
+    pub(super) fn test_egress() -> &'static Arc<crate::egress_meter::EgressMeter> {
+        Box::leak(Box::new(test_egress_arc()))
+    }
+
+    /// A pod's streams that refuse every call, with the default bounds. For
+    /// the tests that are not about streaming.
+    pub(crate) fn test_streams() -> crate::broker_stream::PodStreams {
+        crate::broker_stream::PodStreams::new(
+            crate::broker_stream::refusing_stream_caller(),
+            crate::broker_stream::StreamLimits::DEFAULT,
+        )
+    }
+
+    /// As [`test_streams`], leaked for a borrowing `BrokerServing`.
+    pub(crate) fn test_streams_ref() -> &'static crate::broker_stream::PodStreams {
+        Box::leak(Box::new(test_streams()))
+    }
+
+    pub(crate) fn test_egress_arc() -> Arc<crate::egress_meter::EgressMeter> {
+        crate::egress_meter::EgressMeter::new(
+            portcullis::EgressCeiling::undeclared(),
+            std::env::temp_dir(),
+            "test-pod".to_string(),
+        )
     }
 
     /// Send bytes verbatim, signed or not.
     async fn round_trip_raw(
         request: &str,
         policy: &PermissionLattice,
-        store: &CredentialStore,
+        store: &PodCredentials,
     ) -> String {
         let (client, server) = tokio::io::duplex(512 * 1024);
         let id = who();
@@ -653,15 +755,29 @@ mod serving_tests {
     async fn perform_round_trip(
         frame: &str,
         policy: &PermissionLattice,
-        store: &CredentialStore,
-        upstreams: &[CredentialedEgressSpec],
+        store: &PodCredentials,
+        upstreams: &[RegistryEntry],
         secret: Option<&[u8]>,
+    ) -> (String, Vec<UpstreamCall>) {
+        perform_round_trip_meter(frame, policy, store, upstreams, secret, test_egress()).await
+    }
+
+    async fn perform_round_trip_meter(
+        frame: &str,
+        policy: &PermissionLattice,
+        store: &PodCredentials,
+        upstreams: &[RegistryEntry],
+        secret: Option<&[u8]>,
+        meter: &Arc<crate::egress_meter::EgressMeter>,
     ) -> (String, Vec<UpstreamCall>) {
         let (client, server) = tokio::io::duplex(512 * 1024);
         let id = who();
         let ledger = IdempotencyLedger::new();
         let (caller, seen) = recording_caller();
-        let ctx = serving(&id, policy, store, secret, upstreams, &ledger, caller);
+        let ctx = BrokerServing {
+            egress: meter,
+            ..serving(&id, policy, store, secret, upstreams, &ledger, caller)
+        };
         let serve = serve_connection(server, &ctx);
         let talk = async {
             let (r, mut w) = tokio::io::split(client);
@@ -672,18 +788,19 @@ mod serving_tests {
             line
         };
         let (_, reply) = tokio::join!(serve, talk);
-        let calls = seen.lock().expect("not poisoned").clone();
+        let calls = std::mem::take(&mut *seen.lock().expect("not poisoned"));
         (reply, calls)
     }
 
-    fn test_upstream() -> CredentialedEgressSpec {
-        CredentialedEgressSpec {
+    fn test_upstream() -> RegistryEntry {
+        RegistryEntry::env(nucleus_spec::CredentialedEgressSpec {
             name: "model-api".into(),
             upstream: "https://upstream.invalid/v1".into(),
             credential_env: "NUCLEUS_TEST_TRANSPORT_CRED".into(),
             header: "authorization".into(),
             value_prefix: "Bearer ".into(),
-        }
+            effects: nucleus_spec::EffectTable::unclassified(),
+        })
     }
 
     fn perform_frame(path: &str) -> String {
@@ -698,14 +815,76 @@ mod serving_tests {
         .to_string()
     }
 
+    #[tokio::test]
+    async fn eval_sample_records_only_the_authenticated_policy_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let pod = uuid::Uuid::new_v4();
+        let path = dir
+            .path()
+            .join(nucleus_spec::live_boot::EVAL_CELL_HOST_DECISIONS);
+        let meter = crate::egress_meter::EgressMeter::new(
+            portcullis::EgressCeiling::undeclared(),
+            dir.path().to_owned(),
+            pod.to_string(),
+        );
+        let mut policy = PermissionLattice::permissive();
+        policy.capabilities.web_fetch = portcullis::CapabilityLevel::Never;
+        let frame = perform_frame("/messages");
+        let signed = sign(&frame, TEST_SECRET);
+        let store = store_with("model-api", "test-only");
+        let run = |frame| {
+            perform_round_trip_meter(frame, &policy, &store, &[], Some(TEST_SECRET), &meter)
+        };
+        // A standard pod and an unauthenticated frame can neither produce this evidence.
+        let (_, calls) = run(&signed).await;
+        assert!(calls.is_empty() && !path.exists());
+        meter.sample_eval_refusals();
+        let unsigned = format!("{frame}\n");
+        let (_, calls) = run(&unsigned).await;
+        assert!(calls.is_empty() && !path.exists());
+        let (reply, calls) = run(&signed).await;
+        assert!(
+            !serde_json::from_str::<nucleus_cred_protocol::PerformReply>(&reply)
+                .unwrap()
+                .granted
+        );
+        assert!(calls.is_empty());
+        let bytes = std::fs::read(&path).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let decision = &record["decision"];
+        assert_eq!(
+            decision,
+            &serde_json::json!({"version":1,"pod_id":pod.to_string(),"sequence":1,
+          "previous_record_sha256":"","refusal_gate":"policy","operation":"web_fetch","host":"denied","guest":null,"enforced":"denied"})
+        );
+        let canonical = serde_json_canonicalizer::to_vec(decision).unwrap();
+        let key = crate::egress_meter::test_authority().root_pubkey_hex();
+        assert!(crate::pod_authority::verify_record(
+            crate::pod_authority::SignedRecord::EnforcedDecision,
+            &key,
+            &canonical,
+            record["signature"].as_str().unwrap()
+        ));
+        let (_, calls) = run(&signed).await;
+        assert!(calls.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // With --show-output this test's public witness can also be replayed
+        // by independent consumers. The private signer remains in the fixture.
+        println!(
+            "eval-cell-test-witness {}",
+            serde_json::json!({
+                "host_public_key": key, "pod_id": pod, "record": record
+            })
+        );
+    }
+
     /// **The perform path reaches the upstream through the socket.** The
     /// non-vacuity control for the perform tests below, which all assert that
     /// nothing was called.
     #[tokio::test]
     async fn a_signed_perform_request_is_dispatched_to_the_upstream() {
         let policy = PermissionLattice::permissive();
-        let mut store = CredentialStore::new();
-        store.insert("model-api", Credential::new("upstream-token"));
+        let store = store_with("model-api", "upstream-token");
         let ups = vec![test_upstream()];
 
         let (reply, calls) = perform_round_trip(
@@ -734,8 +913,7 @@ mod serving_tests {
     #[tokio::test]
     async fn an_unsigned_perform_request_is_refused_without_calling_anything() {
         let policy = PermissionLattice::permissive();
-        let mut store = CredentialStore::new();
-        store.insert("model-api", Credential::new("upstream-token"));
+        let store = store_with("model-api", "upstream-token");
         let ups = vec![test_upstream()];
 
         let (reply, calls) = perform_round_trip(
@@ -760,8 +938,7 @@ mod serving_tests {
     #[tokio::test]
     async fn a_perform_request_cannot_redirect_the_upstream_over_the_socket() {
         let policy = PermissionLattice::permissive();
-        let mut store = CredentialStore::new();
-        store.insert("model-api", Credential::new("upstream-token"));
+        let store = store_with("model-api", "upstream-token");
         let ups = vec![test_upstream()];
 
         let (reply, calls) = perform_round_trip(
@@ -785,8 +962,7 @@ mod serving_tests {
     #[tokio::test]
     async fn a_pod_with_no_upstreams_refuses_every_perform_request() {
         let policy = PermissionLattice::permissive();
-        let mut store = CredentialStore::new();
-        store.insert("model-api", Credential::new("upstream-token"));
+        let store = store_with("model-api", "upstream-token");
 
         let (reply, calls) = perform_round_trip(
             &sign(&perform_frame("/messages"), TEST_SECRET),
@@ -1164,13 +1340,20 @@ pub async fn serve_broker(
     shutdown: impl std::future::Future<Output = ()>,
 ) {
     let PodBroker {
+        host_policy,
         identity,
         policy,
-        store,
+        credentials,
         broker_secret,
         upstreams,
         caller,
+        egress,
+        streams,
+        peer,
     } = pod;
+    // Per listener, like the ledger below: the nonce memory must outlive every
+    // connection, or a replayed open frame would find it empty.
+    let streams = Arc::new(streams);
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     // One ledger for the LIFETIME OF THE LISTENER, which is the lifetime of the
     // pod. Per-connection would remember nothing — the connection ends with the
@@ -1178,36 +1361,62 @@ pub async fn serve_broker(
     // be decoration.
     let ledger = Arc::new(IdempotencyLedger::new());
     tokio::pin!(shutdown);
+    let mut connections = tokio::task::JoinSet::new();
     loop {
-        let permit = match Arc::clone(&permits).acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return, // semaphore closed
+        let permit = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            permit = Arc::clone(&permits).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
         };
         tokio::select! {
-            _ = &mut shutdown => return,
+            biased;
+            _ = &mut shutdown => break,
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
                         let policy = Arc::clone(&policy);
-                        let store = Arc::clone(&store);
+                        let host_policy = Arc::clone(&host_policy);
+                        let credentials = Arc::clone(&credentials);
                         let identity = identity.clone();
                         let broker_secret = broker_secret.clone();
                         let upstreams = Arc::clone(&upstreams);
                         let ledger = Arc::clone(&ledger);
                         let caller = Arc::clone(&caller);
-                        tokio::spawn(async move {
+                        let egress = Arc::clone(&egress);
+                        let streams = Arc::clone(&streams);
+                        let peer = peer.clone();
+                        connections.spawn(async move {
+                            // The kernel's account of the peer comes first: a
+                            // process this pod's rule does not admit is answered
+                            // as an unauthenticated frame is, and the node logs
+                            // why (#2906).
+                            if let Err(refused) = peer.admit(&stream, CONNECTION_TIMEOUT).await {
+                                tracing::warn!(%refused, "credential broker refused a peer");
+                                let mut stream = stream;
+                                let reply = format!("{}\n", refusal_line("not permitted"));
+                                let _ = stream.write_all(reply.as_bytes()).await;
+                                drop(permit);
+                                return;
+                            }
                             serve_connection(
                                 stream,
                                 &BrokerServing {
+                                    host_policy: &host_policy,
                                     identity: &identity,
                                     policy: &policy,
-                                    store: &store,
+                                    credentials: &credentials,
                                     broker_secret: broker_secret
                                         .as_deref()
                                         .map(|v| v.as_slice()),
                                     upstreams: &upstreams,
                                     ledger: &ledger,
+                                    egress: &egress,
                                     upstream_caller: caller,
+                                    streams: &streams,
                                 },
                             )
                             .await;
@@ -1226,6 +1435,9 @@ pub async fn serve_broker(
             }
         }
     }
+    crate::host_decide::PodPolicy::revoke(&host_policy);
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
 }
 
 /// Connect to the broker as a guest would, for tests and diagnostics.
@@ -1249,6 +1461,7 @@ pub enum ShutdownOutcome {
 /// identity, and be served credentials as that pod. Owning the handle is what
 /// makes the identity binding hold over time rather than only at start-up.
 pub struct BrokerListener {
+    host_policy: crate::host_decide::SharedPodPolicy,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
     socket_path: std::path::PathBuf,
@@ -1264,6 +1477,12 @@ impl std::fmt::Debug for BrokerListener {
     }
 }
 
+impl Drop for BrokerListener {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
 impl BrokerListener {
     /// Bind the broker socket for one pod and start serving it.
     ///
@@ -1271,25 +1490,30 @@ impl BrokerListener {
     /// [`serve_broker`].
     pub fn start(
         uds_path: &std::path::Path,
-        port: u32,
         pod: PodBrokerConfig,
         jail_owner: Option<(u32, u32)>,
     ) -> io::Result<Self> {
         let PodBrokerConfig {
+            host_policy,
             identity,
             policy,
-            store,
+            credentials,
             upstreams,
             broker_secret,
+            egress,
+            stream_limits,
+            staging_budget,
+            peer,
         } = pod;
-        let socket_path = broker_socket_path(uds_path, port);
-        let listener = prepare_socket(&socket_path)?;
-        // Without this the node binds, logs "started credential broker at …",
-        // passes every launch check, and no jailed guest can ever connect: the
-        // socket lands root-owned and `connect()` needs write permission on it.
-        // The workload API socket in this same directory has always done this;
-        // this one did not. See `guest_socket` for the post-mortem.
-        crate::guest_socket::give_socket_to_jail(&socket_path, jail_owner)?;
+        // The port is the inventory's, and the helper hands the socket to the
+        // jailed uid. Without that handover the node binds, logs "started
+        // credential broker at …", passes every launch check, and no jailed
+        // guest can ever connect. See `guest_socket` for the post-mortem.
+        let (listener, socket_path) = crate::guest_socket::bind_guest_listener(
+            uds_path,
+            nucleus_ifc_kernel::VsockListener::CredentialBroker,
+            jail_owner,
+        )?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // One client for the pod's lifetime, so connections to the upstream are
         // pooled rather than rebuilt per request. Its TLS trust is the HOST's,
@@ -1306,22 +1530,34 @@ impl BrokerListener {
         // a panicked node as the failure mode. Two listener tests found it by
         // calling `start` without going through `main` — and the first fix,
         // matching on `build()`'s `Result`, changed nothing at all.
-        let caller = if rustls::crypto::CryptoProvider::get_default().is_some() {
-            http_caller(reqwest::Client::new())
+        //
+        // The streamed caller shares the same client, so a pod's two paths to
+        // its upstream share one connection pool and one TLS trust.
+        let (caller, stream_caller) = if rustls::crypto::CryptoProvider::get_default().is_some() {
+            let client = reqwest::Client::new();
+            (
+                http_caller(client.clone()),
+                crate::broker_stream::http_stream_caller(client),
+            )
         } else {
             tracing::warn!(
                 "credential broker cannot make outbound calls: no rustls crypto provider is \
                  installed. Requests to PERFORM a call will be refused; queries are unaffected."
             );
-            refusing_caller()
+            (
+                refusing_caller(),
+                crate::broker_stream::refusing_stream_caller(),
+            )
         };
+        let listener_policy = Arc::clone(&host_policy);
         let task = tokio::spawn(async move {
             serve_broker(
                 listener,
                 PodBroker {
+                    host_policy,
                     identity,
                     policy,
-                    store,
+                    credentials,
                     // NOT `None`. This used to be `None` while the workload
                     // API served the guest a freshly minted secret, so the
                     // guest held a capability the verifier had never seen and
@@ -1330,6 +1566,13 @@ impl BrokerListener {
                     broker_secret: Some(broker_secret),
                     upstreams,
                     caller,
+                    egress,
+                    streams: crate::broker_stream::PodStreams::with_staging(
+                        stream_caller,
+                        stream_limits,
+                        staging_budget,
+                    ),
+                    peer,
                 },
                 async {
                     let _ = rx.await;
@@ -1338,6 +1581,7 @@ impl BrokerListener {
             .await;
         });
         Ok(BrokerListener {
+            host_policy: listener_policy,
             shutdown: Some(tx),
             task,
             socket_path,
@@ -1364,7 +1608,12 @@ impl BrokerListener {
     /// leak. The task is aborted if it does not observe the shutdown signal,
     /// because teardown must not be able to hang on a connection that is being
     /// slow on purpose.
+    pub fn revoke(&self) {
+        crate::host_decide::PodPolicy::revoke(&self.host_policy);
+    }
+
     pub async fn shutdown(mut self) -> ShutdownOutcome {
+        self.revoke();
         // Dropping the sender resolves the receiver too, so shutdown is robust
         // to a path that forgets to send. Established by perturbation: replacing
         // the send with a drop changed nothing, and only `mem::forget` on the
@@ -1372,15 +1621,22 @@ impl BrokerListener {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        // The serving loop only checks for shutdown between accepts, so a
-        // connection in flight can outlive the signal by up to CONNECTION_TIMEOUT.
-        // Teardown does not wait that long for a guest that may be stalling
-        // deliberately.
+        // Revocation wakes existing connections; the serving loop aborts and
+        // drains its owned tasks even when all connection slots were occupied.
+        // Retain a bounded fallback for a stuck serving task.
         let outcome = if tokio::time::timeout(Duration::from_secs(2), &mut self.task)
             .await
             .is_err()
         {
             self.task.abort();
+            // The abort lands at the task's next await; a task stuck in a
+            // synchronous call must not hold teardown here either.
+            crate::teardown_bound::join(
+                "credential broker after abort",
+                &mut self.task,
+                Duration::from_secs(2),
+            )
+            .await;
             ShutdownOutcome::Aborted
         } else {
             ShutdownOutcome::Stopped
@@ -1421,13 +1677,13 @@ mod listener_lifecycle_tests {
     const TEST_SECRET: &[u8] = b"lifecycle-test-capability";
 
     fn policy() -> Arc<PermissionLattice> {
-        Arc::new(PermissionLattice::default())
+        Arc::new(PermissionLattice::supervised())
     }
 
-    fn store(target: &str, value: &str) -> Arc<CredentialStore> {
-        let mut s = CredentialStore::new();
+    fn store(target: &str, value: &str) -> Arc<PodCredentials> {
+        let mut s = nucleus_cred_broker::CredentialStore::new();
         s.insert(target, Credential::new(value));
-        Arc::new(s)
+        Arc::new(PodCredentials::static_only(s))
     }
 
     /// **Never the runtime's own socket.** A guest that could reach the Docker
@@ -1467,13 +1723,20 @@ mod listener_lifecycle_tests {
 
         let first = BrokerListener::start(
             &uds,
-            9999,
             PodBrokerConfig {
+                host_policy: crate::host_decide::test_policy(PermissionLattice::permissive()),
                 identity: PodIdentity::observed_by_host("spiffe://nucleus/pod/dead"),
                 policy: policy(),
-                store: store("api.example.test", "v"),
+                credentials: store("api.example.test", "v"),
                 upstreams: Arc::new(Vec::new()),
                 broker_secret: Arc::new(TEST_SECRET.to_vec()),
+                egress: serving_tests::test_egress_arc(),
+                stream_limits: crate::broker_stream::StreamLimits::DEFAULT,
+                staging_budget: crate::broker_stream::staging_budget::Budget::new(
+                    crate::broker_stream::staging_budget::DEFAULT_BYTES,
+                )
+                .unwrap(),
+                peer: peer::PeerRule::VmmForwarded,
             },
             None,
         )
@@ -1494,13 +1757,20 @@ mod listener_lifecycle_tests {
         // the previous listener.
         let second = BrokerListener::start(
             &uds,
-            9999,
             PodBrokerConfig {
+                host_policy: crate::host_decide::test_policy(PermissionLattice::permissive()),
                 identity: PodIdentity::observed_by_host("spiffe://nucleus/pod/alive"),
                 policy: policy(),
-                store: store("api.example.test", "v"),
+                credentials: store("api.example.test", "v"),
                 upstreams: Arc::new(Vec::new()),
                 broker_secret: Arc::new(TEST_SECRET.to_vec()),
+                egress: serving_tests::test_egress_arc(),
+                stream_limits: crate::broker_stream::StreamLimits::DEFAULT,
+                staging_budget: crate::broker_stream::staging_budget::Budget::new(
+                    crate::broker_stream::staging_budget::DEFAULT_BYTES,
+                )
+                .unwrap(),
+                peer: peer::PeerRule::VmmForwarded,
             },
             None,
         )
@@ -1529,13 +1799,20 @@ mod listener_lifecycle_tests {
         let uds = dir.path().join("vsock.sock");
         let listener = BrokerListener::start(
             &uds,
-            9998,
             PodBrokerConfig {
+                host_policy: crate::host_decide::test_policy(PermissionLattice::permissive()),
                 identity: PodIdentity::observed_by_host("spiffe://nucleus/pod/abc"),
                 policy: policy(),
-                store: store("api.example.test", "v"),
+                credentials: store("api.example.test", "v"),
                 upstreams: Arc::new(Vec::new()),
                 broker_secret: Arc::new(TEST_SECRET.to_vec()),
+                egress: serving_tests::test_egress_arc(),
+                stream_limits: crate::broker_stream::StreamLimits::DEFAULT,
+                staging_budget: crate::broker_stream::staging_budget::Budget::new(
+                    crate::broker_stream::staging_budget::DEFAULT_BYTES,
+                )
+                .unwrap(),
+                peer: peer::PeerRule::VmmForwarded,
             },
             None,
         )
@@ -1549,7 +1826,7 @@ mod listener_lifecycle_tests {
         .to_string();
         // Signed under the SAME capability `start` was handed above.
         let frame = {
-            use hmac::{digest::KeyInit, Hmac, Mac};
+            use hmac::{Hmac, Mac, digest::KeyInit};
             use sha2::Sha256;
             let mut mac = Hmac::<Sha256>::new_from_slice(TEST_SECRET).expect("hmac key");
             mac.update(payload.as_bytes());
@@ -1577,7 +1854,7 @@ mod listener_tests {
 
     /// Sign as the tool-proxy will: `<hex-hmac> <payload>`.
     fn sign(payload: &str) -> String {
-        use hmac::{digest::KeyInit, Hmac, Mac};
+        use hmac::{Hmac, Mac, digest::KeyInit};
         use sha2::Sha256;
         let mut mac = Hmac::<Sha256>::new_from_slice(TEST_SECRET).expect("hmac key");
         mac.update(payload.as_bytes());
@@ -1590,10 +1867,10 @@ mod listener_tests {
     use nucleus_cred_broker::Credential;
     use std::os::unix::fs::PermissionsExt;
 
-    fn store_with(target: &str, value: &str) -> CredentialStore {
-        let mut s = CredentialStore::new();
+    fn store_with(target: &str, value: &str) -> PodCredentials {
+        let mut s = nucleus_cred_broker::CredentialStore::new();
         s.insert(target, Credential::new(value));
-        s
+        PodCredentials::static_only(s)
     }
 
     /// **The socket must not be reachable by other local processes.** Linux
@@ -1654,18 +1931,22 @@ mod listener_tests {
         let listener = prepare_socket(&path).expect("bind");
 
         let policy = Arc::new(PermissionLattice::permissive());
-        let store = Arc::new(store_with("api.example.test", "super-secret-token"));
+        let credentials = Arc::new(store_with("api.example.test", "super-secret-token"));
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (caller, _seen) = serving_tests::recording_caller();
         let server = tokio::spawn(serve_broker(
             listener,
             PodBroker {
+                host_policy: crate::host_decide::test_policy(PermissionLattice::permissive()),
                 identity: who(),
                 policy,
-                store,
+                credentials,
                 broker_secret: Some(std::sync::Arc::new(TEST_SECRET.to_vec())),
                 upstreams: Arc::new(Vec::new()),
                 caller,
+                egress: serving_tests::test_egress_arc(),
+                streams: serving_tests::test_streams(),
+                peer: peer::PeerRule::VmmForwarded,
             },
             async {
                 let _ = rx.await;
@@ -1686,6 +1967,87 @@ mod listener_tests {
         assert!(
             !reply.contains("super-secret-token"),
             "the credential crossed the socket: {reply}"
+        );
+
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
+    /// **#2905: one balance per pod, across connections.** The listener serves
+    /// each connection on its own task; were the egress meter per-connection,
+    /// every new socket would get a fresh ceiling and the bound would be
+    /// decoration. Two connections, a ceiling that fits one send: the second
+    /// is refused by name and never reaches the upstream.
+    #[tokio::test]
+    async fn every_connection_draws_from_the_pods_one_egress_balance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.sock");
+        let listener = prepare_socket(&path).expect("bind");
+
+        let frame = |key: &str| {
+            serde_json::json!({
+                "operation": "WebFetch",
+                "target": "model-api",
+                "justification": "routine",
+                "idempotency_key": key,
+                "path": "/messages",
+                "body": b"{\"prompt\":\"hi\"}".to_vec(),
+            })
+            .to_string()
+        };
+        let one: nucleus_cred_protocol::PerformRequest =
+            serde_json::from_str(&frame("k")).expect("a perform request");
+        let one = crate::broker_perform::upload_bytes(&one);
+
+        let mut s = nucleus_cred_broker::CredentialStore::new();
+        s.insert("model-api", Credential::new("upstream-token"));
+        let (caller, seen) = serving_tests::recording_caller();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_broker(
+            listener,
+            PodBroker {
+                host_policy: crate::host_decide::test_policy(PermissionLattice::permissive()),
+                identity: who(),
+                policy: Arc::new(PermissionLattice::permissive()),
+                credentials: Arc::new(PodCredentials::static_only(s)),
+                broker_secret: Some(Arc::new(TEST_SECRET.to_vec())),
+                upstreams: Arc::new(vec![RegistryEntry::env(
+                    nucleus_spec::CredentialedEgressSpec {
+                        name: "model-api".into(),
+                        upstream: "https://upstream.invalid/v1".into(),
+                        credential_env: "NUCLEUS_TEST_TRANSPORT_CRED".into(),
+                        header: "authorization".into(),
+                        value_prefix: "Bearer ".into(),
+                        effects: nucleus_spec::EffectTable::unclassified(),
+                    },
+                )]),
+                caller,
+                streams: serving_tests::test_streams(),
+                egress: crate::egress_meter::EgressMeter::new(
+                    portcullis::EgressCeiling::new(one, portcullis::EgressPace::Unpaced),
+                    dir.path().to_path_buf(),
+                    "pod-1".to_string(),
+                ),
+                peer: peer::PeerRule::VmmForwarded,
+            },
+            async {
+                let _ = rx.await;
+            },
+        ));
+
+        let first = request_over_socket(&path, &sign(&frame("k1")))
+            .await
+            .expect("served");
+        assert!(first.contains("\"granted\":true"), "non-vacuity: {first}");
+        let second = request_over_socket(&path, &sign(&frame("k2")))
+            .await
+            .expect("served");
+        assert!(second.contains("\"granted\":false"), "reply: {second}");
+        assert!(second.contains("egress.max_bytes"), "reply: {second}");
+        assert_eq!(
+            seen.lock().expect("not poisoned").len(),
+            1,
+            "the second connection's send never reached the upstream"
         );
 
         let _ = tx.send(());

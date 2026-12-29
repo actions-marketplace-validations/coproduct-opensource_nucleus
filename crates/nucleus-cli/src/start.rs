@@ -1,45 +1,68 @@
-//! Start command - start nucleus-node in Lima VM
-//!
-//! Ensures the Lima VM is running and starts nucleus-node service.
+//! Start the selected installation; retain Lima behavior when Lima is selected.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Args;
+use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-/// Start nucleus-node in the Lima VM
+/// Start the selected Apple or Lima installation
 #[derive(Args, Debug)]
 pub struct StartArgs {
-    /// Lima VM name
-    #[arg(long, default_value = "nucleus")]
-    pub vm_name: String,
+    /// Explicitly select a Lima VM (otherwise use saved host; Lima default: nucleus)
+    #[arg(long)]
+    pub vm_name: Option<String>,
+
+    /// Select an Apple host from JSON instead of the saved installation
+    #[arg(long, conflicts_with = "vm_name")]
+    pub apple_host_config: Option<std::path::PathBuf>,
 
     /// Skip health check after starting
     #[arg(long)]
     pub no_wait: bool,
 
-    /// Health check timeout in seconds
-    #[arg(long, default_value = "60")]
-    pub timeout: u32,
+    /// Lima health check timeout in seconds (default: 60)
+    #[arg(long)]
+    pub timeout: Option<u32>,
 
     /// Start the Lima VM if it's not running
     #[arg(long, default_value = "true")]
     pub auto_start_vm: bool,
 }
 
+impl StartArgs {
+    fn vm_name(&self) -> &str {
+        self.vm_name
+            .as_deref()
+            .unwrap_or(crate::microvm_host::operator::DEFAULT_LIMA_NAME)
+    }
+}
+
 /// Execute the start command
-pub async fn execute(args: StartArgs) -> Result<()> {
+pub async fn execute(args: StartArgs, config_path: &str) -> Result<()> {
+    let config = crate::config::Config::load(config_path)?;
+    if let Some(path) = crate::microvm_host::operator::selection(
+        args.apple_host_config.as_deref(),
+        args.vm_name.is_some(),
+        config.node.apple_host_config.as_deref(),
+    ) {
+        anyhow::ensure!(
+            !args.no_wait && args.timeout.is_none() && args.auto_start_vm,
+            "Apple host start uses its host JSON readiness settings; Lima start flags do not apply"
+        );
+        return crate::microvm_host::operator::start(path).await;
+    }
     println!("Starting Nucleus...\n");
 
     // Step 1: Ensure Lima VM is running
     ensure_lima_vm_running(&args)?;
 
     // Step 2: Check if nucleus-node binary exists in VM
-    ensure_nucleus_node_available(&args.vm_name)?;
+    ensure_nucleus_node_available(args.vm_name())?;
 
     // Step 3: Start nucleus-node service
-    start_nucleus_node_service(&args.vm_name)?;
+    start_nucleus_node_service(args.vm_name())?;
 
     // Step 4: Wait for health check
     if !args.no_wait {
@@ -53,37 +76,47 @@ pub async fn execute(args: StartArgs) -> Result<()> {
 }
 
 fn ensure_lima_vm_running(args: &StartArgs) -> Result<()> {
-    let status = get_lima_vm_status(&args.vm_name)?;
+    let status = get_lima_vm_status(args.vm_name())?;
 
     match status.as_str() {
-        "Running" => {
-            println!("Lima VM '{}' is running", args.vm_name);
-            Ok(())
-        }
+        "Running" => match crate::lima_boot::diagnose(args.vm_name()) {
+            crate::lima_boot::BootDiagnosis::Reachable => {
+                println!("Lima VM '{}' is running", args.vm_name());
+                Ok(())
+            }
+            // Lima's "Running" includes a guest stopped at a boot prompt; every
+            // step after this one would fail on `limactl shell` without saying why.
+            unreachable => bail!(
+                "Lima VM '{}' is running but unreachable: {}\n{}",
+                args.vm_name(),
+                unreachable.summary(),
+                unreachable.remedy(args.vm_name())
+            ),
+        },
         "Stopped" => {
             if args.auto_start_vm {
-                println!("Starting Lima VM '{}'...", args.vm_name);
-                start_lima_vm(&args.vm_name)?;
-                println!("Lima VM '{}' started", args.vm_name);
+                println!("Starting Lima VM '{}'...", args.vm_name());
+                start_lima_vm(args.vm_name())?;
+                println!("Lima VM '{}' started", args.vm_name());
                 Ok(())
             } else {
                 bail!(
                     "Lima VM '{}' is stopped. Start it with: limactl start {}",
-                    args.vm_name,
-                    args.vm_name
+                    args.vm_name(),
+                    args.vm_name()
                 );
             }
         }
         "" => {
             bail!(
                 "Lima VM '{}' does not exist. Run: nucleus setup",
-                args.vm_name
+                args.vm_name()
             );
         }
         other => {
             bail!(
                 "Lima VM '{}' is in unexpected state: {}. Check: limactl list",
-                args.vm_name,
+                args.vm_name(),
                 other
             );
         }
@@ -114,7 +147,13 @@ fn start_lima_vm(name: &str) -> Result<()> {
         .context("Failed to start Lima VM")?;
 
     if !status.success() {
-        bail!("Failed to start Lima VM '{}'", name);
+        let diagnosis = crate::lima_boot::diagnose(name);
+        bail!(
+            "Failed to start Lima VM '{}': {}\n{}",
+            name,
+            diagnosis.summary(),
+            diagnosis.remedy(name)
+        );
     }
     Ok(())
 }
@@ -148,7 +187,7 @@ fn ensure_nucleus_node_available(vm_name: &str) -> Result<()> {
     }
 
     // A node binary with no environment file cannot start: the node requires
-    // three secrets at startup and exits immediately without them. Checking here
+    // its tool-proxy secrets at startup and exits immediately without them. Checking here
     // turns a systemd restart loop into one sentence.
     let env_present = Command::new("limactl")
         .args([
@@ -166,7 +205,7 @@ fn ensure_nucleus_node_available(vm_name: &str) -> Result<()> {
     if !env_present {
         bail!(
             "nucleus-node is installed in '{vm_name}' but {} is missing.\n\
-             The node requires three HMAC secrets at startup and will exit without them.\n\
+             The node requires its tool-proxy secrets at startup and will exit without them.\n\
              Write it with: nucleus setup",
             crate::provision::NODE_ENV_PATH
         );
@@ -239,45 +278,92 @@ fn start_nucleus_node_service(vm_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The node's address, and the health route on it.
+///
+/// The node's HTTP listener requires mTLS unconditionally -- there is no
+/// plaintext mode left to default to (`nucleus node --help`, `--url`). A plain
+/// `GET /health` is therefore not a health check of it; it is a corrupt TLS
+/// record. This probe used to send one every 500 ms for 60 s, the node logged
+/// an `InvalidContentType` handshake failure for each, and the command then
+/// reported the *node* unhealthy and pointed the user at those 120 lines
+/// (#2788). The route is `/v1/health`, not `/health`.
+const NODE_ADDR: &str = "127.0.0.1:8080";
+const HEALTH_URL: &str = "https://127.0.0.1:8080/v1/health";
+
+/// How the probe talks to the node.
+enum Probe {
+    /// A real `GET /v1/health` over mTLS, presenting the identity
+    /// `nucleus setup` provisioned. Proves the node is *serving*.
+    Mtls(Box<reqwest::blocking::Client>),
+    /// No provisioned CLI identity to present, so the strongest honest signal
+    /// left is that the listener accepts a connection. Weaker, but it can
+    /// never report a healthy node unhealthy because of something on this
+    /// side -- which is the failure this probe is being fixed for.
+    Listening,
+}
+
+impl Probe {
+    /// `Ok(true)` when the node answered, `Ok(false)` when it is not ready
+    /// yet. Failures of the probe's own making are not the node's verdict.
+    fn poll(&self) -> Result<bool, String> {
+        match self {
+            Probe::Mtls(client) => match client.get(HEALTH_URL).send() {
+                Ok(response) if response.status().is_success() => Ok(true),
+                Ok(response) => Err(format!("status {}", response.status().as_u16())),
+                Err(_) => Ok(false),
+            },
+            Probe::Listening => {
+                let addr: SocketAddr = NODE_ADDR
+                    .parse()
+                    .expect("NODE_ADDR is a literal socket address");
+                Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok())
+            }
+        }
+    }
+}
+
 fn wait_for_health_check(args: &StartArgs) -> Result<()> {
     println!("Waiting for nucleus-node to be ready...");
 
-    let endpoint = "http://127.0.0.1:8080/health";
-    let timeout = Duration::from_secs(args.timeout as u64);
+    let probe = match crate::provision::mtls_blocking_client_from_provisioned_identity() {
+        Ok(client) => Probe::Mtls(Box::new(client)),
+        Err(_) => {
+            println!(
+                "  (no provisioned CLI identity found -- checking that the node's\n   \
+                 listener is accepting connections. For an authenticated check,\n   \
+                 run `nucleus setup`, then `nucleus node health`.)"
+            );
+            Probe::Listening
+        }
+    };
+
+    let timeout_seconds = args.timeout.unwrap_or(60);
+    let timeout = Duration::from_secs(u64::from(timeout_seconds));
     let start = std::time::Instant::now();
     let poll_interval = Duration::from_millis(500);
-
-    // Create agent with timeout
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .build();
-    let agent: ureq::Agent = config.into();
 
     loop {
         if start.elapsed() > timeout {
             bail!(
-                "Health check timed out after {} seconds. Check: limactl shell {} -- journalctl -u nucleus-node",
-                args.timeout,
-                args.vm_name
+                "nucleus-node did not become ready within {} seconds.\n  \
+                 Check the node: limactl shell {} -- journalctl -u nucleus-node\n  \
+                 Check it directly: nucleus node health",
+                timeout_seconds,
+                args.vm_name()
             );
         }
 
-        match agent.get(endpoint).call() {
-            Ok(response) if response.status().as_u16() == 200 => {
+        match probe.poll() {
+            Ok(true) => {
                 println!("\nnucleus-node is ready!");
                 return Ok(());
             }
-            Ok(response) => {
-                // Non-200 response, keep waiting
-                eprintln!(
-                    "  Health check returned status {}, retrying...",
-                    response.status().as_u16()
-                );
-            }
-            Err(_) => {
-                // Connection failed, keep waiting
+            Ok(false) => {
                 print!(".");
                 std::io::Write::flush(&mut std::io::stdout()).ok();
+            }
+            Err(detail) => {
+                eprintln!("  Health check returned {detail}, retrying...");
             }
         }
 
@@ -285,24 +371,36 @@ fn wait_for_health_check(args: &StartArgs) -> Result<()> {
     }
 }
 
+/// The banner printed on success.
+///
+/// Built as a string so it can be asserted on: every line here used to name
+/// something a user could not reach -- `http://` on an mTLS-only listener, a
+/// metrics port nothing in `nucleus-node` binds, and a `curl` that could only
+/// ever produce the same handshake failure the health probe did (#2788).
+fn success_message() -> String {
+    let mut out = String::new();
+    out.push_str("\nNucleus is running!\n");
+    out.push_str("===================\n\n");
+    out.push_str("Endpoints:\n");
+    out.push_str(&format!(
+        "  HTTP API: https://{NODE_ADDR}  (mTLS -- a client certificate is required)\n"
+    ));
+    out.push_str("  gRPC:     https://127.0.0.1:9180\n\n");
+    out.push_str("Commands:\n");
+    out.push_str("  nucleus run \"Your task here\"    # Run a task\n");
+    out.push_str("  nucleus node health             # Ask the node how it is\n");
+    out.push_str("  nucleus node pods               # List pods\n");
+    out.push_str("  nucleus stop                    # Stop nucleus\n");
+    out.push_str("  nucleus doctor                  # Check status\n\n");
+    out.push_str("API Example:\n");
+    out.push_str(
+        "  nucleus node health             # a raw curl needs the provisioned client cert\n\n",
+    );
+    out
+}
+
 fn print_success_message() {
-    println!();
-    println!("Nucleus is running!");
-    println!("===================");
-    println!();
-    println!("Endpoints:");
-    println!("  HTTP API: http://127.0.0.1:8080");
-    println!("  Metrics:  http://127.0.0.1:9080");
-    println!("  gRPC:     http://127.0.0.1:9180");
-    println!();
-    println!("Commands:");
-    println!("  nucleus run \"Your task here\"    # Run a task");
-    println!("  nucleus stop                    # Stop nucleus");
-    println!("  nucleus doctor                  # Check status");
-    println!();
-    println!("API Example:");
-    println!("  curl http://127.0.0.1:8080/v1/pods");
-    println!();
+    print!("{}", success_message());
 }
 
 #[cfg(test)]
@@ -311,14 +409,68 @@ mod tests {
 
     #[test]
     fn test_default_args() {
-        let args = StartArgs {
-            vm_name: "nucleus".to_string(),
-            no_wait: false,
-            timeout: 60,
-            auto_start_vm: true,
-        };
-        assert_eq!(args.vm_name, "nucleus");
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Parse {
+            #[command(flatten)]
+            args: StartArgs,
+        }
+        let args = Parse::try_parse_from(["start"]).unwrap().args;
+        assert_eq!(args.vm_name(), "nucleus");
+        assert!(args.vm_name.is_none() && args.apple_host_config.is_none());
         assert!(!args.no_wait);
         assert!(args.auto_start_vm);
+        assert!(
+            Parse::try_parse_from([
+                "start",
+                "--apple-host-config",
+                "host.json",
+                "--vm-name",
+                "other"
+            ])
+            .is_err()
+        );
+    }
+
+    /// The probe must speak the protocol the node speaks. It sent plaintext
+    /// `GET /health` to an mTLS-only listener, so it timed out on every
+    /// healthy node (#2788).
+    #[test]
+    fn the_health_probe_addresses_the_listener_the_node_actually_has() {
+        assert!(
+            HEALTH_URL.starts_with("https://"),
+            "the node's listener requires mTLS; a plaintext probe is a corrupt \
+             TLS record, not a health check: {HEALTH_URL}"
+        );
+        assert!(
+            HEALTH_URL.ends_with("/v1/health"),
+            "the health route is /v1/health, not /health: {HEALTH_URL}"
+        );
+        assert!(
+            NODE_ADDR.parse::<SocketAddr>().is_ok(),
+            "the listening probe parses this as a socket address: {NODE_ADDR}"
+        );
+    }
+
+    /// Every endpoint the banner names must be one a user can reach.
+    #[test]
+    fn the_banner_advertises_nothing_unreachable() {
+        let banner = success_message();
+        assert!(
+            !banner.contains("http://"),
+            "no plaintext endpoint is served; banner was:\n{banner}"
+        );
+        assert!(
+            !banner.contains("9080"),
+            "nothing in nucleus-node binds 9080; banner was:\n{banner}"
+        );
+        assert!(
+            !banner.contains("curl http"),
+            "a bare curl cannot complete the mTLS handshake; banner was:\n{banner}"
+        );
+        assert!(
+            banner.contains("nucleus node health"),
+            "the banner should name a command that works; banner was:\n{banner}"
+        );
     }
 }

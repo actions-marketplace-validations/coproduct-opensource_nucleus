@@ -13,6 +13,15 @@
 //!    Checked UNCONDITIONALLY — never gated on any flag, because a gated check
 //!    could itself be disarmed one level up, letting the coup recur.
 
+// ADR 0007 B-3/E-2: a wildcard arm over an enum silently absorbs variants added
+// later, which is how a sum type loses a case without anyone reading the diff.
+// Denied here rather than workspace-wide because the workspace baseline is ~200
+// sites; this crate measured ZERO on 2026-09-11, so the deny costs no cleanup
+// and only forbids a regression. A crate-level attribute rather than a
+// `[lints.clippy]` table because cargo rejects that alongside the
+// `[lints] workspace = true` these crates already carry.
+#![deny(clippy::wildcard_enum_match_arm)]
+
 /// Aeneas-extractable, self-contained CORE mirror of the monotonicity gate's
 /// verdict (integer/bool/array-only — no `BTreeSet`/`String`/generics). Charon +
 /// Aeneas translate this module to Lean (`lean-aeneas/generated/`) for the
@@ -21,9 +30,9 @@
 /// module docs for the honesty-tier separation and TCB caveat.
 pub mod extracted;
 
+use ck_types::ConstitutionalInvariant;
 use ck_types::manifest::PolicyManifest;
 use ck_types::witness::PolicyDiffReport;
-use ck_types::ConstitutionalInvariant;
 
 /// Result of checking an ordinary amendment for constitutional compliance.
 #[derive(Debug, Clone)]
@@ -197,10 +206,11 @@ mod tests {
         child.capabilities.network_allow.insert("evil.com".into());
         let v = check_monotonicity(&parent, &child);
         assert!(!v.passed);
-        assert!(v
-            .diff
-            .violated_invariants
-            .contains(&ConstitutionalInvariant::CapabilityNonEscalation));
+        assert!(
+            v.diff
+                .violated_invariants
+                .contains(&ConstitutionalInvariant::CapabilityNonEscalation)
+        );
         assert!(v.diff.capability_escalations[0].contains("evil.com"));
     }
 
@@ -214,10 +224,11 @@ mod tests {
             .insert("exfiltrate.io".into());
         let v = check_monotonicity(&parent, &child);
         assert!(!v.passed);
-        assert!(v
-            .diff
-            .violated_invariants
-            .contains(&ConstitutionalInvariant::IoConfinement));
+        assert!(
+            v.diff
+                .violated_invariants
+                .contains(&ConstitutionalInvariant::IoConfinement)
+        );
         // Detailed escalation report should mention the specific domain
         assert!(
             v.diff
@@ -236,10 +247,11 @@ mod tests {
         child.budget_bounds.max_dollar_spend_millicents = 999_999;
         let v = check_monotonicity(&parent, &child);
         assert!(!v.passed);
-        assert!(v
-            .diff
-            .violated_invariants
-            .contains(&ConstitutionalInvariant::ResourceBoundedness));
+        assert!(
+            v.diff
+                .violated_invariants
+                .contains(&ConstitutionalInvariant::ResourceBoundedness)
+        );
     }
 
     #[test]
@@ -252,10 +264,11 @@ mod tests {
             .remove("kani_pass");
         let v = check_monotonicity(&parent, &child);
         assert!(!v.passed);
-        assert!(v
-            .diff
-            .violated_invariants
-            .contains(&ConstitutionalInvariant::GovernanceMonotonicity));
+        assert!(
+            v.diff
+                .violated_invariants
+                .contains(&ConstitutionalInvariant::GovernanceMonotonicity)
+        );
         assert!(v.diff.proof_requirement_drops[0].contains("kani_pass"));
     }
 
@@ -312,15 +325,17 @@ mod tests {
             "COUP: disarming amendment must now be REJECTED, got passed=true: {:?}",
             v.diff
         );
-        assert!(v
-            .diff
-            .violated_invariants
-            .contains(&ConstitutionalInvariant::AmendmentRulesMonotonicity));
-        assert!(v
-            .diff
-            .amendment_rule_weakenings
-            .iter()
-            .any(|w| w.contains("require_monotone_capabilities")));
+        assert!(
+            v.diff
+                .violated_invariants
+                .contains(&ConstitutionalInvariant::AmendmentRulesMonotonicity)
+        );
+        assert!(
+            v.diff
+                .amendment_rule_weakenings
+                .iter()
+                .any(|w| w.contains("require_monotone_capabilities"))
+        );
     }
 
     #[test]
@@ -341,10 +356,11 @@ mod tests {
                 "disarming {disarm} flag must be rejected: {:?}",
                 v.diff
             );
-            assert!(v
-                .diff
-                .violated_invariants
-                .contains(&ConstitutionalInvariant::AmendmentRulesMonotonicity));
+            assert!(
+                v.diff
+                    .violated_invariants
+                    .contains(&ConstitutionalInvariant::AmendmentRulesMonotonicity)
+            );
         }
     }
 
@@ -365,10 +381,11 @@ mod tests {
             "anti-coup is unconditional: weakening io must be caught regardless of cap flag: {:?}",
             v.diff
         );
-        assert!(v
-            .diff
-            .violated_invariants
-            .contains(&ConstitutionalInvariant::AmendmentRulesMonotonicity));
+        assert!(
+            v.diff
+                .violated_invariants
+                .contains(&ConstitutionalInvariant::AmendmentRulesMonotonicity)
+        );
     }
 
     #[test]

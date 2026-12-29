@@ -15,6 +15,8 @@
 //! - SPIFFE URI matching the requested identity
 //! - Trust domain membership
 
+#[cfg(test)]
+mod default_tests;
 mod self_signed;
 #[cfg(feature = "spire")]
 mod spire;
@@ -22,16 +24,32 @@ mod spire;
 pub use self_signed::SelfSignedCa;
 #[cfg(feature = "spire")]
 pub use spire::{
-    auto_detect_ca, auto_detect_ca_strict, SpireCaClient, DEFAULT_SPIRE_SOCKET, SPIFFE_ENDPOINT_ENV,
+    DEFAULT_SPIRE_SOCKET, SPIFFE_ENDPOINT_ENV, SpireCaClient, auto_detect_ca, auto_detect_ca_strict,
 };
 
+use crate::Result;
 use crate::attestation::LaunchAttestation;
 use crate::certificate::WorkloadCertificate;
 use crate::identity::Identity;
-use crate::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// What a measured launch's leaf states, beyond the SPIFFE ID: the measurement,
+/// and the two optional bindings.
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredClaims<'a> {
+    /// The launch measurement (OID `.1.1`).
+    pub attestation: &'a LaunchAttestation,
+    /// `SHA-256` of the pod's mediation key (OID `.1.4`).
+    pub mediator_key_sha256: Option<&'a [u8; 32]>,
+    /// `SHA-256` of the TPM launch-quote document taken over this leaf's key
+    /// and measurement (OID `.1.7`, ADR 0016 D2).
+    pub launch_quote_sha256: Option<&'a [u8; 32]>,
+    /// The isolation profile the launch was admitted under (OID `.1.8`, ADR
+    /// 0016 D4), so a relying party at the handshake knows an eval cell.
+    pub isolation_profile: crate::attestation::SvidProfile,
+}
 
 /// A Certificate Authority client that can sign CSRs.
 ///
@@ -102,19 +120,42 @@ pub trait CaClient: Send + Sync {
     ///
     /// # Default Implementation
     ///
-    /// By default, this falls back to `sign_csr()` without the attestation extension.
-    /// Implementations should override this to properly embed attestation.
+    /// Refuses, naming why. It used to fall back to `sign_csr()` and drop the
+    /// attestation, so a CA that never opted in issued a PLAIN certificate where a
+    /// measured launch was asked for, and the caller could not tell. A launch the
+    /// CA cannot attest is now an error the caller must handle; nothing signs a
+    /// weaker certificate in its place (ADR 0007 B, ADR 0016 D5).
     async fn sign_attested_csr(
         &self,
-        csr: &str,
-        private_key: &str,
+        _csr: &str,
+        _private_key: &str,
         identity: &Identity,
-        ttl: Duration,
+        _ttl: Duration,
         _attestation: &LaunchAttestation,
     ) -> Result<WorkloadCertificate> {
-        // Default: ignore attestation, just sign normally
-        // Implementations should override to embed attestation as X.509 extension
-        self.sign_csr(csr, private_key, identity, ttl).await
+        Err(cannot_embed(identity, "a launch attestation"))
+    }
+
+    /// Signs a CSR for a launch the tier cannot measure: the leaf carries the
+    /// unmeasured-launch extension (OID `.1.6`) naming `tier`, so the absence of
+    /// a measurement is stated, and a verifier that requires one refuses it by
+    /// name rather than reading a plain certificate as "no check was asked for".
+    ///
+    /// # Default Implementation
+    ///
+    /// Refuses: a CA that cannot state the tier issues nothing for a launch.
+    async fn sign_unmeasured_csr(
+        &self,
+        _csr: &str,
+        _private_key: &str,
+        identity: &Identity,
+        _ttl: Duration,
+        tier: crate::attestation::UnmeasuredTier,
+    ) -> Result<WorkloadCertificate> {
+        Err(cannot_embed(
+            identity,
+            &format!("an unmeasured-launch statement (`{}`)", tier.as_str()),
+        ))
     }
 
     /// Signs a CSR with both launch attestation and permission fingerprint.
@@ -129,18 +170,18 @@ pub trait CaClient: Send + Sync {
     ///
     /// # Default Implementation
     ///
-    /// Falls back to `sign_attested_csr()` (ignoring the fingerprint).
+    /// Refuses. It used to fall back to `sign_attested_csr()` and drop the
+    /// fingerprint, a weaker certificate than the one asked for.
     async fn sign_fused_csr(
         &self,
-        csr: &str,
-        private_key: &str,
+        _csr: &str,
+        _private_key: &str,
         identity: &Identity,
-        ttl: Duration,
-        attestation: &LaunchAttestation,
+        _ttl: Duration,
+        _attestation: &LaunchAttestation,
         _permission_fingerprint: &[u8; 32],
     ) -> Result<WorkloadCertificate> {
-        self.sign_attested_csr(csr, private_key, identity, ttl, attestation)
-            .await
+        Err(cannot_embed(identity, "a permission fingerprint"))
     }
 
     /// Signs a CSR with launch attestation AND a mediator-key binding (OID .1.4).
@@ -153,20 +194,71 @@ pub trait CaClient: Send + Sync {
     ///
     /// # Default Implementation
     ///
-    /// Falls back to `sign_attested_csr()` (ignoring the binding), so a CA that
-    /// does not embed nucleus extensions degrades to a plain attested cert rather
-    /// than failing.
+    /// Refuses. It used to fall back to `sign_attested_csr()` and drop the
+    /// binding, a weaker certificate than the one asked for.
     async fn sign_attested_and_bound_csr(
+        &self,
+        _csr: &str,
+        _private_key: &str,
+        identity: &Identity,
+        _ttl: Duration,
+        _attestation: &LaunchAttestation,
+        _mediator_pubkey_sha256: &[u8; 32],
+    ) -> Result<WorkloadCertificate> {
+        Err(cannot_embed(identity, "a mediator-key binding"))
+    }
+
+    /// Signs a CSR for a measured launch, stating every claim in `claims`.
+    ///
+    /// The one entry point the secret manager signs a measured launch through.
+    ///
+    /// # Default Implementation
+    ///
+    /// The claims a CA states through the older methods go through them; a
+    /// launch-quote digest, which none of them can state, is refused, never
+    /// dropped: a leaf without it would read as a launch rooted in the CA alone
+    /// when the node asked for its TPM's word. An eval-cell profile is refused
+    /// for the same reason: without `.1.8` a relying party would hold the cell's
+    /// handshake to the standard rule. A standard profile is stated by the
+    /// extension's absence, which every relying party reads as standard.
+    async fn sign_measured_csr(
         &self,
         csr: &str,
         private_key: &str,
         identity: &Identity,
         ttl: Duration,
-        attestation: &LaunchAttestation,
-        _mediator_pubkey_sha256: &[u8; 32],
+        claims: &MeasuredClaims<'_>,
     ) -> Result<WorkloadCertificate> {
-        self.sign_attested_csr(csr, private_key, identity, ttl, attestation)
-            .await
+        let MeasuredClaims {
+            attestation,
+            mediator_key_sha256,
+            launch_quote_sha256,
+            isolation_profile,
+        } = *claims;
+        match isolation_profile {
+            crate::attestation::SvidProfile::Standard => {}
+            crate::attestation::SvidProfile::EvalCell => {
+                return Err(cannot_embed(identity, "an eval-cell isolation profile"));
+            }
+        }
+        match (mediator_key_sha256, launch_quote_sha256) {
+            (None, None) => {
+                self.sign_attested_csr(csr, private_key, identity, ttl, attestation)
+                    .await
+            }
+            (Some(binding), None) => {
+                self.sign_attested_and_bound_csr(
+                    csr,
+                    private_key,
+                    identity,
+                    ttl,
+                    attestation,
+                    binding,
+                )
+                .await
+            }
+            (_, Some(_)) => Err(cannot_embed(identity, "a launch-quote digest")),
+        }
     }
 
     /// Signs a CSR and returns only the certificate chain (not the private key).
@@ -196,6 +288,39 @@ pub trait CaClient: Send + Sync {
     /// PEM-encoded certificate chain (leaf cert + intermediates).
     async fn sign_csr_only(&self, csr: &str, identity: &Identity, ttl: Duration) -> Result<String>;
 
+    /// Sign a CSR for an identity in ANOTHER trust domain — a federated caller
+    /// whose tenant is its own trust domain (ADR 0001), vouched for by this CA
+    /// on the strength of a token the node validated.
+    ///
+    /// # Why this is not `sign_csr_only` with the check removed
+    ///
+    /// `sign_csr_only` refusing a foreign trust domain is what stops a caller of
+    /// it minting an identity in someone else's namespace, and it has callers
+    /// that rely on that. This is the one deliberate exception, and it is
+    /// disjoint from it: it REFUSES this CA's own trust domain, so no federated
+    /// exchange can ever yield a node-domain identity (an operator or a pod),
+    /// whatever the binding says.
+    ///
+    /// The CSR is read by [`crate::spiffe_uri_from_csr_der`]: its signature must
+    /// verify, and it must request exactly one name, the SPIFFE URI of
+    /// `identity`.
+    ///
+    /// # Default Implementation
+    ///
+    /// Refuses. A CA that has not opted in (SPIRE, which cannot sign an external
+    /// CSR at all) fails closed rather than inheriting a permissive default.
+    async fn sign_csr_for_foreign_trust_domain(
+        &self,
+        _csr: &str,
+        identity: &Identity,
+        _ttl: Duration,
+    ) -> Result<String> {
+        Err(crate::Error::NotSupported(format!(
+            "this CA does not issue identities outside its trust domain ({})",
+            identity.trust_domain()
+        )))
+    }
+
     /// Returns the trust bundle (root CA certificates) for this CA.
     fn trust_bundle(&self) -> &crate::certificate::TrustBundle;
 
@@ -213,6 +338,15 @@ pub trait CaClient: Send + Sync {
 /// runs. This matters: if the defaults were inherited here, an `Arc<dyn CaClient>`
 /// wrapping a `SelfSignedCa` would silently drop the attestation extension and serve
 /// a plain cert. The `attested_svid_is_served_*` round-trip test guards against that.
+/// The refusal every extension-carrying default returns: the CA cannot embed
+/// `what`, and no plain certificate is issued in its place.
+fn cannot_embed(identity: &Identity, what: &str) -> crate::Error {
+    crate::Error::NotSupported(format!(
+        "this CA cannot embed {what} in a certificate for {identity}; a plain certificate is \
+         never issued in its place"
+    ))
+}
+
 #[async_trait]
 impl CaClient for Arc<dyn CaClient> {
     async fn sign_csr(
@@ -235,6 +369,19 @@ impl CaClient for Arc<dyn CaClient> {
     ) -> Result<WorkloadCertificate> {
         (**self)
             .sign_attested_csr(csr, private_key, identity, ttl, attestation)
+            .await
+    }
+
+    async fn sign_unmeasured_csr(
+        &self,
+        csr: &str,
+        private_key: &str,
+        identity: &Identity,
+        ttl: Duration,
+        tier: crate::attestation::UnmeasuredTier,
+    ) -> Result<WorkloadCertificate> {
+        (**self)
+            .sign_unmeasured_csr(csr, private_key, identity, ttl, tier)
             .await
     }
 
@@ -280,8 +427,32 @@ impl CaClient for Arc<dyn CaClient> {
             .await
     }
 
+    async fn sign_measured_csr(
+        &self,
+        csr: &str,
+        private_key: &str,
+        identity: &Identity,
+        ttl: Duration,
+        claims: &MeasuredClaims<'_>,
+    ) -> Result<WorkloadCertificate> {
+        (**self)
+            .sign_measured_csr(csr, private_key, identity, ttl, claims)
+            .await
+    }
+
     async fn sign_csr_only(&self, csr: &str, identity: &Identity, ttl: Duration) -> Result<String> {
         (**self).sign_csr_only(csr, identity, ttl).await
+    }
+
+    async fn sign_csr_for_foreign_trust_domain(
+        &self,
+        csr: &str,
+        identity: &Identity,
+        ttl: Duration,
+    ) -> Result<String> {
+        (**self)
+            .sign_csr_for_foreign_trust_domain(csr, identity, ttl)
+            .await
     }
 
     fn trust_bundle(&self) -> &crate::certificate::TrustBundle {

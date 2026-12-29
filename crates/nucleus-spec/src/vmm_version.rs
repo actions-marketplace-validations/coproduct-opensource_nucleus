@@ -60,17 +60,28 @@ impl fmt::Display for VmmVersion {
 
 /// The Firecracker release `nucleus setup` installs.
 ///
-/// 1.16.1 (2026-07-02) is the first release carrying the CVE-2026-5747 fix on
-/// the current branch, and is also the build the jailer argv in
-/// `nucleus-node::firecracker_config` was validated against — before this the
-/// pin was 1.14.1 while the argv comments cited testing against 1.16.1.
-pub const PINNED: VmmVersion = VmmVersion::new(1, 16, 1);
+/// 1.17.0 (2026-09) adds opt-in virtio-blk discard for writable `Sync` IO
+/// engine drives through the `discard` drive field. That is the only reason to
+/// move: below it the device never advertises `VIRTIO_BLK_F_DISCARD`, the guest
+/// sets `discard_max_bytes` to 0, and every discard the guest filesystem issues
+/// is dropped before reaching the host — so a sparse image only ever ratchets
+/// up, and `fstrim` in a pod returns nothing to the builder's disk.
+///
+/// Carries the CVE-2026-5747 fix, as 1.16.1 did. Moving the pin does not move
+/// [`FLOOR`]: an acceptable version was never required to be the pinned one, so
+/// a host still on 1.16.1 keeps launching pods rather than being locked out by
+/// this change.
+///
+/// 1.16.1 (2026-07-02) was the previous pin: the first release carrying the
+/// CVE-2026-5747 fix on that branch, and the build the jailer argv in
+/// `nucleus-node::firecracker_config` was validated against.
+pub const PINNED: VmmVersion = VmmVersion::new(1, 17, 0);
 
 /// [`PINNED`] as a string, for building release download URLs.
 ///
 /// A separate literal because `Display` is not `const`. It cannot drift from
 /// `PINNED` — `pinned_str_matches_pinned` compares them.
-pub const PINNED_STR: &str = "1.16.1";
+pub const PINNED_STR: &str = "1.17.0";
 
 /// The oldest release nucleus will launch a microVM on.
 ///
@@ -88,7 +99,16 @@ pub const KNOWN_VULNERABLE: &[VmmVersion] = &[VmmVersion::new(1, 15, 0)];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmmVerdict {
     /// At or above the floor and not denylisted.
-    Acceptable,
+    Acceptable {
+        /// What was found.
+        ///
+        /// Carried, not discarded, and every other variant already did. A caller that needs to
+        /// know which VMM is actually running would otherwise have to re-execute `--version` or
+        /// assume [`PINNED`] — and assuming is how three provisioners came to pin three different
+        /// Firecracker builds on 2026-07-29 with nothing noticing. An acceptable version is not
+        /// necessarily the pinned one; that is the entire meaning of having a floor.
+        found: VmmVersion,
+    },
     /// Older than [`FLOOR`].
     BelowFloor {
         /// What was found.
@@ -111,14 +131,27 @@ pub enum VmmVerdict {
 impl VmmVerdict {
     /// Whether a microVM may be launched on this build.
     pub fn is_acceptable(&self) -> bool {
-        matches!(self, VmmVerdict::Acceptable)
+        matches!(self, VmmVerdict::Acceptable { .. })
+    }
+
+    /// The version that was actually observed, when the output was parseable at all.
+    ///
+    /// `None` only for [`VmmVerdict::Unparseable`], where there is genuinely no version to
+    /// report — which is why this is an `Option` rather than a default.
+    pub const fn found(&self) -> Option<VmmVersion> {
+        match self {
+            Self::Acceptable { found }
+            | Self::BelowFloor { found, .. }
+            | Self::KnownVulnerable { found } => Some(*found),
+            Self::Unparseable { .. } => None,
+        }
     }
 }
 
 impl fmt::Display for VmmVerdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VmmVerdict::Acceptable => write!(f, "acceptable"),
+            VmmVerdict::Acceptable { found } => write!(f, "acceptable ({found})"),
             VmmVerdict::BelowFloor { found, floor } => write!(
                 f,
                 "Firecracker {found} is below the required floor {floor} — it carries known \
@@ -208,20 +241,53 @@ pub fn judge_version(found: VmmVersion) -> VmmVerdict {
     if KNOWN_VULNERABLE.contains(&found) {
         return VmmVerdict::KnownVulnerable { found };
     }
-    VmmVerdict::Acceptable
+    VmmVerdict::Acceptable { found }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// An acceptable verdict reports WHICH build it accepted.
+    ///
+    /// The floor exists precisely so that more than one version is acceptable, so "acceptable"
+    /// alone does not identify the VMM. A snapshot is only restorable by the build that wrote it,
+    /// and a caller that had to fall back to [`PINNED`] here would name the wrong one on any node
+    /// legitimately running something else.
+    #[test]
+    fn an_acceptable_verdict_still_says_which_version() {
+        let above_floor = VmmVersion::new(1, 14, 4);
+        assert_ne!(above_floor, PINNED, "the point is a non-pinned acceptable");
+        let verdict = judge_version(above_floor);
+        assert!(verdict.is_acceptable());
+        assert_eq!(
+            verdict.found(),
+            Some(above_floor),
+            "the observed version must survive the judgement that accepted it"
+        );
+        // Only genuinely unreadable output has no version to report.
+        assert_eq!(judge("not a version at all").found(), None);
+        assert_eq!(
+            judge_version(VmmVersion::new(1, 0, 0)).found(),
+            Some(VmmVersion::new(1, 0, 0)),
+            "a refusal names the build it refused"
+        );
+    }
+
     #[test]
     fn parses_the_shapes_firecracker_actually_prints() {
-        assert_eq!(parse_version("Firecracker v1.16.1"), Some(PINNED));
+        // Written against `PINNED_STR` rather than a copy of it: these assert that the SHAPES
+        // firecracker prints parse, and hard-coding the pinned number made two of them fail for
+        // the pin moving, which is not what they are about. The fixed literals below keep the
+        // parser honest -- if it echoed `PINNED` regardless of input they would catch it.
+        assert_eq!(
+            parse_version(&format!("Firecracker v{PINNED_STR}")),
+            Some(PINNED)
+        );
         assert_eq!(parse_version("v1.14.4"), Some(VmmVersion::new(1, 14, 4)));
         assert_eq!(parse_version("1.15.0"), Some(VmmVersion::new(1, 15, 0)));
         assert_eq!(
-            parse_version("Firecracker v1.16.1-dev\nbuild 123"),
+            parse_version(&format!("Firecracker v{PINNED_STR}-dev\nbuild 123")),
             Some(PINNED)
         );
     }
@@ -297,6 +363,9 @@ mod tests {
     fn refusals_name_the_version_and_the_remedy() {
         let msg = judge_version(VmmVersion::new(1, 14, 1)).to_string();
         assert!(msg.contains("1.14.1"), "must name what was found: {msg}");
-        assert!(msg.contains("1.16.1"), "must name the remedy: {msg}");
+        assert!(
+            msg.contains(PINNED_STR),
+            "must name the remedy, which is whatever is pinned now: {msg}"
+        );
     }
 }

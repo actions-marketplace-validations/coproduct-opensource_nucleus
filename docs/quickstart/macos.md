@@ -1,5 +1,16 @@
 # macOS Quickstart (Tier 2 — real microVM isolation)
 
+For the current source-built workflow on M3-or-newer Macs with macOS 26 and
+Apple Container 1.4.1 or newer, follow the [Apple Container guide](apple-container.md).
+It covers local image/kernel assembly, `setup --apple-host-config host.json`,
+signed workload verification and workspace/evidence operations. Setup saves that
+host selection, so later `verify --tier2`, `node` and `run` commands use it.
+
+The release-artifact installation below uses Lima. Without a saved Apple host
+selection, `nucleus setup` retains that path.
+
+## Lima installation
+
 One command takes an Apple Silicon Mac from nothing to a booted nucleus pod:
 
 ```bash
@@ -19,7 +30,7 @@ nucleus setup
 > forbidden one refused with `kind=kernel_denied`, and no PID-1 panic.
 >
 > `v2.1.0` is the first release whose rootfs carries a CA bundle — everything up
-> to 2.0.2 panics as PID 1, and `GUEST_RELEASE_FLOOR` refuses to install those.
+> to 2.0.2 panics as PID 1, and `tier2_artifacts::GuestCapability` refuses to install those.
 > Earlier revisions of this page told you to build from a clone instead, because
 > at the time no published release could boot a pod.
 >
@@ -27,9 +38,9 @@ nucleus setup
 > identity-proving pod, with `gh attestation verify` passing on every downloaded
 > artifact. `--artifacts local` uses this working tree's build instead.
 >
-> If your Mac has installed nucleus before, setup pauses once at "Setting up
-> secrets" on a macOS Keychain dialog and waits until you answer it — a changed
-> binary is not on the existing items' ACL. See
+> If your Mac has installed nucleus before, setup may pause once at "Removing
+> retired secrets" on a macOS Keychain dialog and wait until you answer it — a
+> changed binary is not on the existing items' ACL. See
 > [Troubleshooting](#troubleshooting).
 
 ---
@@ -65,17 +76,21 @@ name. If the probe says available, Tier 2 works, whatever else the output guesse
    Firecracker + jailer, the guest kernel (SHA-256 verified against a constant
    compiled into the binary), the nucleus rootfs, `nucleus-node`, and the Linux
    `nucleus` CLI.
-3. Generates three HMAC secrets in the macOS Keychain and writes them to a
-   root-owned `0600` `/etc/nucleus/node.env` in the VM, along with a systemd unit
-   that reads it.
+3. Writes a root-owned `0600` `/etc/nucleus/node.env` in the VM, along with a
+   systemd unit that reads it. Setup stores no shared secret: the node and the
+   CLI authenticate with mTLS identities. Any HMAC secret an earlier release left
+   in the Keychain (`proxy-auth-secret`, `approval-secret`, `node-auth-secret`)
+   has no reader, so setup deletes it, and `nucleus doctor` warns while one is
+   still there.
 4. Boots a real pod and verifies it (below).
 
 The VM template names **no** artifact versions or URLs. Those live in one place
 in the code, so the template cannot drift from what the node enforces — which is
 how the published template came to pin a kernel URL that returns HTTP 404.
 
-> **Keychain prompt.** The first run of a new or rebuilt `nucleus` binary makes
-> macOS ask permission to read the secrets it stored. Setup waits at that dialog.
+> **Keychain prompt.** On a Mac where an earlier release stored secrets, the first
+> run of a new or rebuilt `nucleus` binary makes macOS ask permission to touch
+> them while setup removes them. Setup waits at that dialog.
 > It prints a line before touching the Keychain so a pause there is explicable.
 
 ## The proof: `nucleus verify --tier2`
@@ -140,11 +155,21 @@ the tool-proxy directly — the same enforcement path, no vendor in it.
 
 Releases at or below **2.0.2 cannot boot**: their rootfs contains no CA bundle
 anywhere, and on such a rootfs the tool-proxy's drand client fails and, as PID 1,
-takes the guest kernel with it. `tier2_artifacts::GUEST_RELEASE_FLOOR` refuses
-them rather than installing a pod that cannot start.
+takes the guest kernel with it. `tier2_artifacts::GuestCapability` refuses
+them rather than installing a pod that cannot start. v2.2.0 is refused too: its
+guest predates the egress attestation (#2365), the SVID on tmpfs (#2379), the
+workload door (#3031), the in-guest MCP bridge (#3135), and streaming
+egress (#3178). So is v2.3.0: its tool-proxy's egress stream opens name no
+method (#3210).
 
-The pinned release is **`2.1.0`**, the first build carrying the CA bundle,
-the `ip netns exec` separator fix and the workload-API socket chown. Each
+The pinned release is **`2.7.0`**, the first build whose guest meets every
+`GuestCapability`. v2.6.0 still serves every pod; its tool-proxy filters the workload's
+syscalls with the denylist alone (#2907), MACs its audit log rather than
+signing it (#3293), and still grants authority on the shared-secret tier
+(#2446). v2.5.0 still serves every pod; its workload runs without Landlock
+(#2696 P3c), and the node reports that pod's workload filesystem as not
+confined. v2.4.0 still serves every pod except a run whose upstream
+declares an effect table (#3229). Each
 downloaded asset is checked against the release API digest and, when `gh` is on
 PATH, against its Sigstore build provenance — the output says which of the two
 happened rather than implying both.
@@ -155,8 +180,8 @@ happened rather than implying both.
 |---|---|---|
 | `no /dev/kvm` in the VM | chip older than M3, or macOS older than 15 | no fix on that hardware; use a Linux host with KVM |
 | `no /dev/vhost-vsock` | the host vsock module is not loaded | `sudo modprobe vhost_vsock` — the guest fetches its SVID and task token over vsock, so without it a pod fails at device setup |
-| setup pauses with no output after "Setting up secrets" | macOS Keychain dialog awaiting an answer | answer it; it recurs when the binary changes |
-| `nucleus-node did not become healthy` | a missing secret — the node exits at startup without all three | `nucleus setup` rewrites `/etc/nucleus/node.env`; the error quotes the node's own log |
+| setup pauses with no output after "Removing retired secrets" | macOS Keychain dialog awaiting an answer | answer it; it recurs when the binary changes |
+| `nucleus-node did not become healthy` | the node refused its configuration — for example a retired shared-secret flag left in `node.env` | `nucleus setup` rewrites `/etc/nucleus/node.env`; the error quotes the node's own log |
 | `pinned guest release ... is not published yet` | `GUEST_RELEASE` points past the newest release | `nucleus setup --artifacts local` |
 | `ip netns exec ... failed` | fixed — iproute2 execs a `--` separator as the command | update; regression-guarded in `net.rs` |
 | pod created but `Connection reset by peer` in the guest log | fixed — the workload API socket was root-owned while Firecracker runs jailed | update; the node now chowns it to the jailer uid |

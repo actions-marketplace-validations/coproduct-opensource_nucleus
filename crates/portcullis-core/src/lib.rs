@@ -75,7 +75,9 @@
 //!   proof verifies algebraic structure of the type. Together they provide
 //!   complementary assurance.
 
+pub mod act;
 pub mod agent_message;
+pub mod argv;
 #[cfg(feature = "artifact")]
 pub mod artifact;
 pub mod attenuation;
@@ -84,14 +86,10 @@ pub mod attestation;
 pub mod autonomy;
 pub mod bilattice;
 pub mod builtin_checks;
-#[cfg(feature = "artifact")]
-pub mod c2pa_assertions;
-#[cfg(feature = "c2pa-manifest")]
-pub mod c2pa_manifest;
-#[cfg(feature = "c2pa-manifest")]
-pub mod c2pa_signer;
+pub mod canonical;
 pub mod capability_traits;
 pub mod category;
+pub mod certchain;
 pub mod combinators;
 pub mod compartment;
 #[cfg(feature = "serde")]
@@ -144,8 +142,6 @@ pub mod wasm_sandbox;
 pub mod wire;
 #[cfg(feature = "envelope")]
 pub mod witness;
-#[cfg(feature = "zkvm")]
-pub mod zkvm_receipt;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // IFC admission core — re-exported from `nucleus-ifc-kernel` (MVK M3)
@@ -400,7 +396,7 @@ mod kani_ifc_label_proofs {
     /// **L11 — Lattice order is consistent with join.**
     ///
     /// Verifies the core lattice identity: a ≤ b ⟺ a ⊔ b = b,
-    /// restricted to the non-freshness dimensions (conf, integ, auth, prov).
+    /// restricted to the non-freshness dimensions (conf, integ, auth, prov, derivation).
     #[kani::proof]
     #[kani::solver(cadical)]
     fn proof_ifc_leq_consistent_with_join() {
@@ -432,6 +428,7 @@ mod kani_ifc_label_proofs {
             assert_eq!(join_ab.integrity, b.integrity);
             assert_eq!(join_ab.authority, b.authority);
             assert_eq!(join_ab.provenance.bits(), b.provenance.bits());
+            assert_eq!(join_ab.derivation, b.derivation);
         }
 
         // a ⊔ b = b → a ≤ b
@@ -439,6 +436,7 @@ mod kani_ifc_label_proofs {
             && join_ab.integrity == b.integrity
             && join_ab.authority == b.authority
             && join_ab.provenance.bits() == b.provenance.bits()
+            && join_ab.derivation == b.derivation
         {
             assert!(a.leq(b));
         }
@@ -945,7 +943,12 @@ mod tests {
             SinkClass::AuditLogAppend.required_authority(),
             AuthorityLevel::NoAuthority
         );
-        // All write/exec sinks require Suggestive
+        // All write/exec sinks require Suggestive — including the git-publish
+        // trio. #24 briefly raised those three to Directive when it merged the
+        // duplicate tables at the pointwise-strictest value; `flow_red_team`
+        // showed that denies Deterministic and HumanPromoted data at a verified
+        // sink, which is what such a sink exists to accept. The merge stands;
+        // the value was reverted.
         for sink in SinkClass::ALL {
             if sink != SinkClass::SecretRead && sink != SinkClass::AuditLogAppend {
                 assert_eq!(

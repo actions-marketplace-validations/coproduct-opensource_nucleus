@@ -19,92 +19,34 @@ targets = [
 version = 2
 # See https://github.com/RustSec/advisory-db
 ignore = [
-  # rsa Marvin Attack — no fix available upstream.
-  # Transitive via c2pa-rs. Not exploitable: we use c2pa for content
-  # credential assertions, not RSA key operations.
-  "RUSTSEC-2023-0071",
-
-  # tracing-subscriber ANSI escape — transitive via risc0-zkvm → ark-relations.
-  # Feature-gated behind `zkvm`, not in default build.
-  "RUSTSEC-2025-0055",
-
-  # rand unsoundness via custom logger calling rand::rng() (Stacked Borrows).
-  # Direct deps bumped to patched versions; only remaining usage is transitive
-  # rand 0.8.5 via rust_decimal/ruint — upstream has not released a patched
-  # version. Not exploitable here: no custom logger in these deps calls rand::rng().
-  "RUSTSEC-2026-0097",
-
-  # lru unsound — use-after-free from lack of panic safety in `LruCache::pop()`.
-  # `unsound` class, not directly exploitable (needs a panic inside pop()).
-  # Transitive via iroh-blobs (→ nucleus-cli) and ratatui-core (→ exposure-playground,
-  # a dev TUI), both pinning lru 0.18 — no patched version reachable without an
-  # upstream bump. Drops when iroh/ratatui move to a fixed lru.
-  "RUSTSEC-2026-0253",
-
-  # rustls-webpki 0.101.x URI name-constraint / wildcard-name vulns (2026-04-14).
-  # Transitive via aws-smithy-http-client 1.1.12 → rustls 0.21 → rustls-webpki 0.101.
-  # AWS SDK fix path: BehaviorVersion v2025_01_17+ (hyper 1.x + rustls 0.23).
-  # Tracked separately; AWS path does not process attacker-controlled certs.
-  "RUSTSEC-2026-0098",
-  "RUSTSEC-2026-0099",
-
-  # rustls-webpki 0.101.7 reachable panic in CRL parsing.
-  # Active dep tree uses rustls-webpki 0.103.13 (already patched, see Cargo.lock).
-  # The 0.101.7 entry is an orphaned lockfile residue from the same
-  # aws-smithy-http-client 1.1.12 / tokio-rustls 0.24.1 chain that
-  # 2026-0098/0099 cover; `cargo tree --invert -p rustls-webpki@0.101.7`
-  # finds no active path. Will drop on next AWS SDK BehaviorVersion bump.
-  "RUSTSEC-2026-0104",
-
-  # wasmtime 43.0.1 panic on oversize table allocation (RUSTSEC-2026-0114).
-  # Behind portcullis-core's `wasm-sandbox` feature, not in any default build.
-  # No untrusted .wasm execution path is wired in production today.
-  # Sunset: bump to wasmtime 44+ (tracked in dependabot PR #1600).
-  "RUSTSEC-2026-0114",
-
-  # bincode 1.x is unmaintained (RUSTSEC-2025-0141) — informational, NOT a
-  # vulnerability. bincode 1.3.3 is pulled TRANSITIVELY via risc0-zkvm 3.0.5 →
-  # portcullis-core (behind the `zkvm` feature, surfaced under deny's
-  # `--all-features` scan); not removable without dropping risc0. Our own code
-  # does NOT depend on it — the nucleus-witness-gossip wire codec uses the
-  # maintained `postcard`. Sunset: drops when risc0-zkvm moves off bincode 1.
-  "RUSTSEC-2025-0141",
-
-  # quick-xml 0.39.4 quadratic runtime on duplicate XML attribute names.
-  # Transitive via plist<-netdev<-netwatch<-iroh; no patched path exists
-  # (plist 1.9.0 pins ^0.39). Exposure is macOS network-interface plist
-  # parsing, not attacker-controlled XML. REVISIT when plist releases >1.9.0.
-  "RUSTSEC-2026-0194",
-
-  # quick-xml 0.39.4 NsReader unbounded namespace-declaration allocation
-  # (RUSTSEC-2026-0195, memory-exhaustion DoS). Same unpatchable chain and
-  # exposure as RUSTSEC-2026-0194 above: transitive via plist 1.9.0 (pins
-  # ^0.39); local macOS plist parsing, not attacker-controlled XML.
-  # REVISIT when plist releases >1.9.0.
-  "RUSTSEC-2026-0195",
-
-  # wasmtime 45.0.3 — "Stores can mix up type indices between engines"
-  # (RUSTSEC-2026-0222, filed 2026-07-31, severity 3.8 LOW). Advisory-DB
-  # refresh, not a tree change. NO FIX EXISTS IN THE 45.x LINE: the patched
-  # ranges (>=24.0.12<25, >=36.0.13<37, >=46.0.2<47, >=47.0.3) skip 45 entirely,
-  # so clearing this needs a MAJOR wasmtime bump coordinated with
-  # portcullis-core's `wasm-sandbox` pin. Exposure is narrow — wasmtime is
-  # optional and reachable only via portcullis-wasi's non-default `host` feature
-  # (`default = []`), so it is absent from every default build and surfaces only
-  # under deny's --all-features scan; the bug also requires mixing Stores across
-  # two distinct Engines, which that host does not do. Same shape as the
-  # RUSTSEC-2026-0114 entry above. REVISIT as its own PR — a major engine bump
-  # does not belong inside unrelated work.
-  "RUSTSEC-2026-0222",
-
-  # rkyv 0.7.46 OOB reads validating Rc/Arc archives (RUSTSEC-2026-0235).
-  # Advisory-DB refresh red on unrelated PRs the same day. Orphan lockfile
-  # residue: backs rust_decimal's optional `rkyv` feature, which nothing
-  # enables — `cargo tree -i rkyv --all-features --target all` finds no path,
-  # so it never compiles (same class as RUSTSEC-2026-0104). Fix line
-  # (rkyv >=0.8.17) unreachable until rust_decimal migrates off 0.7.
-  # REVISIT with rust_decimal updates.
-  "RUSTSEC-2026-0235",
+    # EXPIRES 2027-01-31 (re-check then; drop as soon as age ships on p256 0.14).
+    # crypto-bigint 0.5.5 timing variability; patched only in 0.7.6+. It survives
+    # in the lockfile solely via age 0.12.1 (latest) -> p256 0.13 / hpke 0.12,
+    # used by age for its p256tag recipient. Every nucleus crate that signs or
+    # verifies P-256/P-384 was moved to p256/p384 0.14 (crypto-bigint 0.7) in
+    # this change. nucleus-oidc-provider, the only age user, decrypts with
+    # age::scrypt::Identity only (keystore/file.rs), so no secret ever reaches
+    # crypto-bigint 0.5.
+    { id = "RUSTSEC-2026-0387", reason = "only via age 0.12 p256tag recipients, unused by nucleus (scrypt only); expires 2027-01-31" },
+    # EXPIRES 2027-01-31. chrono unmaintained (RUSTSEC-2026-0543), published
+    # 2026-11-17: an informational advisory, no vulnerability. chrono 0.4.45 is a
+    # direct dependency of the workspace (Cargo.toml [workspace.dependencies],
+    # ck-kernel, ck-types, and more than a dozen nucleus-* crates), so leaving it
+    # needs a migration (to `jiff` or `time`), not a lockfile bump. Mirrors
+    # .cargo/audit.toml.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; direct workspace dependency, migration needed; expires 2027-01-31" },
+    # EXPIRES 2026-12-30 (owner decision 2026-11-30; re-check then). curve25519-dalek
+    # AVX-512 scalar multiplication bug, published 2026-11-29, fixed only in >= 5.1.0.
+    # The 5.x copy is on 5.1.0 (#3580), so this id matches only the 4.1.3 copy, reached
+    # through x25519-dalek 2.0.1 <- age 0.12.1 (latest; nucleus-oidc-provider) and
+    # ed25519-dalek 2.2.0 <- dlc-crypto (delegation_calc; being moved to ed25519-dalek 3).
+    # In 4.1.3 the AVX-512 (IFMA) code is compiled only under cfg(nightly), which its
+    # build.rs sets only when rustc is a nightly (src/backend/mod.rs, vector/mod.rs).
+    # Shipped binaries build on the pinned stable toolchain (rust-toolchain.toml 1.96.1).
+    # Nightly CI jobs (fuzz, kani, aeneas) are not shipped. Weakness: while this stands,
+    # a regression to a vulnerable 5.x would not be caught by this id. Mirrors
+    # .cargo/audit.toml.
+    { id = "RUSTSEC-2026-0620", reason = "only curve25519-dalek 4.1.3 via age 0.12.1 / dlc-crypto; AVX-512 code compiled only on nightly, shipped builds are stable 1.96.1; expires 2026-12-30" },
 ]
 # These are informational; scope to workspace dependencies.
 unmaintained = "workspace"
@@ -130,6 +72,38 @@ wildcards = "warn"
 # manifest.
 deny = [
   { name = "nucleus-cred-broker", wrappers = ["nucleus-node"] },
+  # ONE ed25519 line, enforced rather than merely pinned.
+  #
+  # The workspace pins `ed25519-dalek = "=3.0.0"` precisely so first-party
+  # crates, iroh and the rest converge on one implementation. That pin does not
+  # hold on its own: `multiple-versions = "warn"` above means a second version
+  # is a warning nobody fails on, and the lockfile has quietly carried
+  # ed25519-dalek 2.2.0 alongside 3.0.0 (#1628). A signing library resolved
+  # twice means two implementations of the same primitive in one binary, and the
+  # version pin said otherwise.
+  #
+  # `multiple-versions = true` here makes THIS crate a hard failure while the
+  # global setting stays a warning, so the rule does not turn every unrelated
+  # duplicate in the tree into a blocker.
+  { name = "ed25519-dalek", deny-multiple-versions = true },
+]
+
+# The one duplicate that exists today, listed rather than tolerated silently.
+#
+# ed25519-dalek 2.2.0 reaches this workspace through delegation_calc:
+#
+#     ed25519-dalek 2.2.0 -> dlc-crypto -> dlc-d -> portcullis -> nucleus…
+#
+# Nothing here can fix it: the version lives in delegation_calc's manifest.
+# coproduct-opensource/delegation_calc#148 bumps it to 3 (one line; that repo's
+# whole suite passes), and once it merges the fix here is to move this repo's
+# `rev =` pin forward and DELETE this skip — at which point the deny rule above
+# starts binding for real.
+#
+# Listed with an exact version so a THIRD version, or a different crate arriving
+# at 2.x, is not covered by it and fails immediately.
+skip = [
+  { name = "ed25519-dalek", version = "=2.2.0" },
 ]
 
 [licenses]

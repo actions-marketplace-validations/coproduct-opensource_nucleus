@@ -32,7 +32,21 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use super::memory::DEFAULT_GRACE_WINDOW;
-use super::{rfc7638_kid, JwtKeyStore, KeyStoreError, RotateOutcome, SignedBytes, VerifyKey};
+use super::{
+    JwtKeyStore, KeyStoreError, PublicKey, RotateOutcome, SignedBytes, SigningAlg, VerifyKey,
+    rfc7638_kid,
+};
+
+/// scrypt work factor (`N = 2^18`) the keystore file is written with. age's
+/// own "roughly one second on a modern machine" figure, pinned so the file
+/// is the same on every host and does not encode the writer's CPU speed.
+const SCRYPT_LOG_N: u8 = 18;
+
+/// Largest scrypt work factor an existing keystore file is allowed to ask
+/// for. Files written before the pin carried whatever age calibrated on the
+/// writing host (typically 2^18–2^21); 2^22 accepts all of those while still
+/// refusing a file crafted to burn unbounded memory and time.
+const SCRYPT_MAX_LOG_N: u8 = 22;
 
 /// File-backed, encrypted-at-rest key store.
 /// (#55 LOW-3) Hard cap on the verify-set's grace-window entries. With
@@ -155,8 +169,15 @@ impl FileKeyStore {
             fs::read(path).map_err(|e| KeyStoreError::Backend(format!("read {path:?}: {e}")))?;
         let decryptor = age::Decryptor::new(encrypted.as_slice())
             .map_err(|e| KeyStoreError::Backend(format!("age decryptor: {e}")))?;
-        let identity =
+        let mut identity =
             age::scrypt::Identity::new(age::secrecy::SecretString::from(passphrase.to_string()));
+        // Fixed ceiling instead of age's default (`target + 4`, where `target`
+        // is re-measured against this host's CPU at every open): a file
+        // written by a faster or less-throttled CPU than the one opening it
+        // would otherwise be refused as "excessive work" even with the right
+        // passphrase. The ceiling still bounds the memory and time an
+        // operator-supplied file can demand (2^22: ~4 GiB, seconds).
+        identity.set_max_work_factor(SCRYPT_MAX_LOG_N);
         let mut reader = decryptor
             .decrypt(std::iter::once(&identity as &dyn age::Identity))
             .map_err(|e| KeyStoreError::Backend(format!("age decrypt: {e}")))?;
@@ -184,7 +205,7 @@ impl FileKeyStore {
                 .map_err(|e| KeyStoreError::Backend(format!("vk parse: {e}")))?;
             let entry = Arc::new(VerifyKey {
                 kid: p.kid.clone(),
-                verifying_key: vk,
+                public: PublicKey::Ed25519(vk),
                 not_before: UNIX_EPOCH + Duration::from_secs(p.not_before_unix),
                 not_after: UNIX_EPOCH + Duration::from_secs(p.not_after_unix),
             });
@@ -219,29 +240,42 @@ impl FileKeyStore {
             previous: inner
                 .previous
                 .values()
-                .map(|vk| PersistedVerify {
-                    kid: vk.kid.clone(),
-                    verifying_key_bytes: vk.verifying_key.to_bytes(),
-                    not_before_unix: vk
-                        .not_before
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
-                    not_after_unix: vk
-                        .not_after
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
+                .map(|vk| {
+                    let ed = vk.ed25519().ok_or_else(|| {
+                        KeyStoreError::Backend(format!(
+                            "kid {:?} is not an Ed25519 key; an Ed25519 store cannot persist it",
+                            vk.kid
+                        ))
+                    })?;
+                    Ok(PersistedVerify {
+                        kid: vk.kid.clone(),
+                        verifying_key_bytes: ed.to_bytes(),
+                        not_before_unix: vk
+                            .not_before
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                        not_after_unix: vk
+                            .not_after
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, KeyStoreError>>()?,
             grace_window_secs: grace_window.as_secs(),
         };
 
         let plaintext = serde_json::to_vec(&persisted)
             .map_err(|e| KeyStoreError::Backend(format!("json encode: {e}")))?;
 
-        let recipient =
+        let mut recipient =
             age::scrypt::Recipient::new(age::secrecy::SecretString::from(passphrase.to_string()));
+        // Pinned, not calibrated: `Recipient::new` times scrypt on this host
+        // and picks whatever reaches ~1 s, so the same passphrase yields a
+        // different work factor on every machine (and on the same machine
+        // under CPU throttling), which is what made reopen fail in CI.
+        recipient.set_work_factor(SCRYPT_LOG_N);
         let encryptor =
             age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
                 .map_err(|e| KeyStoreError::Backend(format!("age encryptor: {e}")))?;
@@ -288,7 +322,7 @@ impl FileKeyStore {
     fn active_verify_key(inner: &Inner) -> Arc<VerifyKey> {
         Arc::new(VerifyKey {
             kid: inner.active_kid.clone(),
-            verifying_key: inner.active_signing.verifying_key(),
+            public: PublicKey::Ed25519(inner.active_signing.verifying_key()),
             not_before: inner.active_not_before,
             not_after: SystemTime::now() + Duration::from_secs(365 * 24 * 3600),
         })
@@ -309,12 +343,16 @@ impl FileKeyStore {
 }
 
 impl JwtKeyStore for FileKeyStore {
+    fn alg(&self) -> SigningAlg {
+        SigningAlg::EdDsa
+    }
+
     fn sign(&self, bytes: &[u8]) -> Result<SignedBytes, KeyStoreError> {
         let inner = self.inner.lock().map_err(|_| KeyStoreError::Poisoned)?;
         let sig = inner.active_signing.sign(bytes);
         Ok(SignedBytes {
             kid: inner.active_kid.clone(),
-            alg: "EdDSA",
+            alg: SigningAlg::EdDsa,
             signature: sig.to_bytes().to_vec(),
         })
     }
@@ -379,7 +417,7 @@ impl JwtKeyStore for FileKeyStore {
         // Mutate the snapshot OUTSIDE the lock.
         let old_verify = Arc::new(VerifyKey {
             kid: old_kid.clone(),
-            verifying_key: old_verifying,
+            public: PublicKey::Ed25519(old_verifying),
             not_before: old_not_before,
             not_after: now + self.grace_window,
         });

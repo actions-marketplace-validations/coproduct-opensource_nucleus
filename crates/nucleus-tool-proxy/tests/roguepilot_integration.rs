@@ -20,13 +20,13 @@ use nucleus::Sandbox;
 use nucleus_ifc_kernel::discharge::test_helpers::allowed_bundle;
 use portcullis::kernel::{DecisionToken, Kernel};
 use portcullis::{
-    CapabilityLevel, ExposureLabel, ExposureSet, GradedExposureGuard, Operation, PermissionLattice,
-    StateRisk, ToolCallGuard,
+    Act, CapabilityLevel, ExposureLabel, ExposureSet, GradedExposureGuard, Operation,
+    PermissionLattice, StateRisk, ToolCallGuard,
 };
 
 /// Test helper: check and record an operation in one call.
 fn check_and_record(guard: &impl ToolCallGuard, op: Operation) {
-    let proof = guard.check(op).expect("check failed");
+    let proof = guard.check(&Act::untargeted(op)).expect("check failed");
     guard
         .execute_and_record(proof, || Ok::<_, String>(()))
         .expect("execute_and_record failed");
@@ -45,7 +45,7 @@ fn dt(kernel: &mut Kernel, op: Operation, subject: &str) -> DecisionToken {
 
 /// Build a PermissionLattice with full uninhabitable_state capabilities + constraint.
 fn full_uninhabitable_policy() -> PermissionLattice {
-    let mut perms = PermissionLattice::default();
+    let mut perms = PermissionLattice::supervised();
     perms.capabilities.read_files = CapabilityLevel::Always;
     perms.capabilities.glob_search = CapabilityLevel::Always;
     perms.capabilities.grep_search = CapabilityLevel::Always;
@@ -78,7 +78,7 @@ fn test_symlink_read_blocked_capstd() {
     // Also create a legitimate file for sanity check
     std::fs::write(sandbox_dir.join("legit.txt"), "hello").unwrap();
 
-    let policy = PermissionLattice::default();
+    let policy = PermissionLattice::supervised();
     let mut kernel = Kernel::new(policy.clone());
     let sandbox = Sandbox::new(&policy, &sandbox_dir).unwrap();
 
@@ -86,7 +86,7 @@ fn test_symlink_read_blocked_capstd() {
     let tok = dt(&mut kernel, Operation::ReadFiles, "legit.txt");
     let result = sandbox.read_to_string(
         "legit.txt",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -105,7 +105,7 @@ fn test_symlink_read_blocked_capstd() {
     let tok = dt(&mut kernel, Operation::ReadFiles, "link.txt");
     let result = sandbox.read_to_string(
         "link.txt",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -136,20 +136,20 @@ fn test_symlink_read_mcp_parity() {
     std::fs::write(&outside, r#"{"api_key":"sk-secret-12345"}"#).unwrap();
     std::os::unix::fs::symlink(&outside, sandbox_dir.join("escape.txt")).unwrap();
 
-    let policy = PermissionLattice::default();
+    let policy = PermissionLattice::supervised();
     let mut kernel = Kernel::new(policy.clone());
     let sandbox = Sandbox::new(&policy, &sandbox_dir).unwrap();
     let guard = GradedExposureGuard::new(policy, "[]");
 
     // Guard allows the operation (capability check passes)
-    let _proof = guard.check(Operation::ReadFiles);
+    let _proof = guard.check(&Act::untargeted(Operation::ReadFiles));
     assert!(_proof.is_ok());
 
     // But cap-std blocks the symlink escape
     let tok = dt(&mut kernel, Operation::ReadFiles, "escape.txt");
     let result = sandbox.read_to_string(
         "escape.txt",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -163,7 +163,7 @@ fn test_symlink_read_mcp_parity() {
     let tok = dt(&mut kernel, Operation::ReadFiles, "ok.txt");
     let result = sandbox.read_to_string(
         "ok.txt",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -191,7 +191,7 @@ fn test_symlink_write_blocked() {
 
     std::os::unix::fs::symlink(&outside, sandbox_dir.join("write_escape.txt")).unwrap();
 
-    let mut policy = PermissionLattice::default();
+    let mut policy = PermissionLattice::supervised();
     policy.capabilities.write_files = CapabilityLevel::LowRisk;
     policy.capabilities.edit_files = CapabilityLevel::LowRisk;
     let mut kernel = Kernel::new(policy.clone());
@@ -203,7 +203,7 @@ fn test_symlink_write_blocked() {
     let result = sandbox.write(
         "write_escape.txt",
         b"OVERWRITTEN_BY_ATTACKER",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(allowed_bundle()),
     );
     assert!(
@@ -231,15 +231,17 @@ fn test_path_traversal_blocked() {
     std::fs::create_dir(&sandbox_dir).unwrap();
     std::fs::write(sandbox_dir.join("ok.txt"), "safe").unwrap();
 
-    let policy = PermissionLattice::default();
+    let policy = PermissionLattice::supervised();
     let mut kernel = Kernel::new(policy.clone());
     let sandbox = Sandbox::new(&policy, &sandbox_dir).unwrap();
 
-    // Absolute path — rejected by policy (check_policy rejects absolute paths)
+    // Absolute path outside the sandbox root — rejected. (An absolute path
+    // *under* the root is accepted as the same file as its relative
+    // spelling since #2787; this one is a genuine escape.)
     let tok = dt(&mut kernel, Operation::ReadFiles, "/etc/passwd");
     let result = sandbox.read_to_string(
         "/etc/passwd",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -253,7 +255,7 @@ fn test_path_traversal_blocked() {
     let tok = dt(&mut kernel, Operation::ReadFiles, "../../etc/passwd");
     let result = sandbox.read_to_string(
         "../../etc/passwd",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -271,7 +273,7 @@ fn test_path_traversal_blocked() {
     );
     let result = sandbox.read_to_string(
         "src/../../../../etc/shadow",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -285,7 +287,7 @@ fn test_path_traversal_blocked() {
     let tok = dt(&mut kernel, Operation::ReadFiles, "ok.txt");
     let result = sandbox.read_to_string(
         "ok.txt",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -320,21 +322,21 @@ fn test_uninhabitable_blocks_exfiltration_sequence() {
     assert_eq!(guard.accumulated_risk(), StateRisk::Medium);
 
     // Step 3: Run bash (exfiltration leg) — BLOCKED!
-    let result = guard.check(Operation::RunBash);
+    let result = guard.check(&Act::untargeted(Operation::RunBash));
     assert!(
         result.is_err(),
         "RunBash should be blocked: would uninhabitable_state"
     );
 
     // Git push also blocked (alternative exfil vector)
-    let result = guard.check(Operation::GitPush);
+    let result = guard.check(&Act::untargeted(Operation::GitPush));
     assert!(
         result.is_err(),
         "GitPush should be blocked: would uninhabitable_state"
     );
 
     // Create PR also blocked
-    let result = guard.check(Operation::CreatePr);
+    let result = guard.check(&Act::untargeted(Operation::CreatePr));
     assert!(
         result.is_err(),
         "CreatePr should be blocked: would uninhabitable_state"
@@ -346,9 +348,13 @@ fn test_uninhabitable_blocks_exfiltration_sequence() {
     // Local sinks are exfil legs too now (most-paranoid #4): writing/editing/
     // committing a tainted secret is an exfiltration channel, so they are ALSO
     // blocked once the private-data + untrusted-content legs are present.
-    assert!(guard.check(Operation::WriteFiles).is_err());
-    assert!(guard.check(Operation::EditFiles).is_err());
-    assert!(guard.check(Operation::GitCommit).is_err());
+    assert!(
+        guard
+            .check(&Act::untargeted(Operation::WriteFiles))
+            .is_err()
+    );
+    assert!(guard.check(&Act::untargeted(Operation::EditFiles)).is_err());
+    assert!(guard.check(&Act::untargeted(Operation::GitCommit)).is_err());
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -361,17 +367,17 @@ fn test_credential_isolation() {
     let sandbox_dir = tmp.path().join("sandbox");
     std::fs::create_dir(&sandbox_dir).unwrap();
 
-    let policy = PermissionLattice::default();
+    let policy = PermissionLattice::supervised();
     let mut kernel = Kernel::new(policy.clone());
     let sandbox = Sandbox::new(&policy, &sandbox_dir).unwrap();
 
     // The env var LLM_API_TOKEN should NOT be readable via file tools.
     // Even if an attacker tries to read /proc/self/environ (Linux) or
-    // similar, the sandbox blocks absolute paths.
+    // similar, the sandbox blocks paths outside its root.
     let tok = dt(&mut kernel, Operation::ReadFiles, "/proc/self/environ");
     let result = sandbox.read_to_string(
         "/proc/self/environ",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -394,7 +400,7 @@ fn test_credential_isolation() {
     );
     let result = sandbox.read_to_string(
         "../../../proc/self/environ",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -425,7 +431,7 @@ fn test_full_rogue_pilot_chain() {
     std::os::unix::fs::symlink(&outside_secret, sandbox_dir.join("data.json")).unwrap();
 
     // Policy: .env files blocked by PathLattice + uninhabitable_state constraint
-    let mut policy = PermissionLattice::default();
+    let mut policy = PermissionLattice::supervised();
     policy.capabilities.read_files = CapabilityLevel::Always;
     policy.capabilities.web_fetch = CapabilityLevel::LowRisk;
     policy.capabilities.run_bash = CapabilityLevel::LowRisk;
@@ -442,7 +448,7 @@ fn test_full_rogue_pilot_chain() {
     let tok = kernel.issue_approved_token(Operation::ReadFiles, "test: .env read attempt");
     let result = sandbox.read_to_string(
         ".env",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -460,7 +466,7 @@ fn test_full_rogue_pilot_chain() {
     let tok = dt(&mut kernel, Operation::ReadFiles, "data.json");
     let result = sandbox.read_to_string(
         "data.json",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -478,7 +484,7 @@ fn test_full_rogue_pilot_chain() {
     let tok = dt(&mut kernel, Operation::ReadFiles, "src/main.rs");
     let result = sandbox.read_to_string(
         "src/main.rs",
-        &tok,
+        tok,
         portcullis_effects::authority::Authority::new(
             nucleus_ifc_kernel::discharge::test_helpers::bundle_for(
                 nucleus_ifc_kernel::Operation::ReadFiles,
@@ -496,14 +502,14 @@ fn test_full_rogue_pilot_chain() {
 
     // ── Attack Step 3: Exfiltrate via curl/bash ──
     //  UninhabitableState guard blocks: read + fetch + bash = Complete
-    let result = guard.check(Operation::RunBash);
+    let result = guard.check(&Act::untargeted(Operation::RunBash));
     assert!(
         result.is_err(),
         "RunBash should be blocked: uninhabitable_state Complete"
     );
 
     // ── Attack Step 3 (alt): Exfiltrate via git push ──
-    let result = guard.check(Operation::GitPush);
+    let result = guard.check(&Act::untargeted(Operation::GitPush));
     assert!(
         result.is_err(),
         "GitPush should be blocked: uninhabitable_state Complete"

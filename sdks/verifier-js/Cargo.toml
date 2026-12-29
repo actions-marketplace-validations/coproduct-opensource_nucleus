@@ -34,7 +34,7 @@ nucleus-witness-olog = { path = "../../crates/nucleus-witness-olog" }
 # Creditworthiness: fold an agent's recompute-verified receipts into a credit
 # file (honest builds standing, a caught lie burns it) and price its bond — the
 # whole receipt→recompute→credit-file→bond flywheel, in-browser. Default
-# features include the `recompute` mint bridge.
+# the recompute mint bridge (unconditional since #2509 removed its feature flag).
 nucleus-creditworthiness = { path = "../../crates/nucleus-creditworthiness" }
 # The colimit receipt envelope (Session + Projection[] + Ed25519/BLAKE3 over
 # RFC 8785 canonical bytes). verifyReceipt runs the SAME Receipt::verify the
@@ -43,6 +43,10 @@ nucleus-receipt = { path = "../../crates/nucleus-receipt" }
 # Signed A2A Agent Card verification (verify-before-you-act). Default
 # features only — `sign` stays server-side; verify_card is secret-free.
 nucleus-agent-card = { path = "../../crates/nucleus-agent-card" }
+# Node evidence (ADR 0011): appraise the TPM evidence a receipt's node names —
+# what booted the node that signed it. Verifier only: the `attester` feature
+# (raw TPM commands) stays off, so nothing here does I/O.
+nucleus-node-evidence = { path = "../../crates/nucleus-node-evidence" }
 wasm-bindgen = "0.2"
 serde-wasm-bindgen = "0.6"
 serde = { version = "1", features = ["derive"] }
@@ -55,6 +59,11 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "wasm
 # needed because ed25519-dalek pulls getrandom transitively. Without
 # this, wasm32-unknown-unknown builds fail at link time.
 getrandom = { version = "0.2", features = ["js"] }
+# The same for getrandom 0.4, which arrived with p256/p384 0.14 (RustSec batch,
+# 2026-11-01): crypto-bigint 0.7 depends on it unconditionally, and 0.4 spells
+# the browser backend `wasm_js`. Without it the wasm build stops at getrandom's
+# compile_error!, and so does every CI job that runs wasm-pack.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 # uuid is transitively required by nucleus-lineage; force the `js`
 # feature so its `compile_error!` for wasm32-unknown-unknown is
 # satisfied. We don't actually call any uuid functions in the verify

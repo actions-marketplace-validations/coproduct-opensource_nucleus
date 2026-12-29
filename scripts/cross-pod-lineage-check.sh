@@ -29,8 +29,13 @@ set -uo pipefail
 cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)"
 
 PORT="${NUCLEUS_LINEAGE_TEST_PORT:-8097}"
-URL="http://127.0.0.1:$PORT"
-SECRET="$(printf 'a%.0s' {1..64})"   # 64 hex chars → a usable (non-empty, non-world-known) 32-byte key
+# `https://` since Move B: the node's HTTP listener requires mTLS
+# unconditionally now (crates/nucleus-node/src/http_serve.rs) — there is no
+# plaintext mode, and no anonymous-TLS mode either (the listener's client-cert
+# verifier is `WebPkiClientVerifier`, not `.allow_unauthenticated()`), so even
+# the health-check poll below needs a client cert to complete the handshake.
+URL="https://127.0.0.1:$PORT"
+TRUST_DOMAIN="nucleus.local"   # the node's own --identity-trust-domain default
 WORK="$(mktemp -d)"
 NODE_PID=""
 
@@ -56,14 +61,50 @@ for b in "$NODE" "$CLI" "$TP"; do [[ -x "$b" ]] || { echo "ERROR: missing binary
 TP="$(cd "$(dirname "$TP")" && pwd)/$(basename "$TP")"
 
 # ── Boot the real node (local driver, no KVM) ───────────────────────────────
-"$NODE" --auth-secret "$SECRET" --proxy-auth-secret "$SECRET" --proxy-approval-secret "$SECRET" \
+# The CLI's mTLS identity is the node's to mint (Program C, C2): with
+# --operator-identity-dir the node writes a client certificate for exactly
+# --root-minter-spiffe-id into an operator-only directory at start-up. This
+# check no longer reads the node's CA key (`state/ca/ca-key.pem`) to sign one.
+IDENTITY_DIR="$WORK/operator"
+"$NODE" \
     --listen "127.0.0.1:$PORT" --state-dir "$WORK/state" --driver local --allow-local-driver \
+    --root-minter-spiffe-id "spiffe://$TRUST_DOMAIN/ns/default/sa/test-cli" \
+    --operator-identity-dir "$IDENTITY_DIR" \
     --tool-proxy-path "$TP" >"$WORK/node.log" 2>&1 &
 NODE_PID=$!
 
+ca_ready=0
+for _ in $(seq 1 40); do
+    if [[ -f "$IDENTITY_DIR/cert.pem" && -f "$IDENTITY_DIR/key.pem" && -f "$IDENTITY_DIR/trust-bundle.pem" ]]; then
+        ca_ready=1; break
+    fi
+    sleep 0.25
+done
+if [[ "$ca_ready" -ne 1 ]]; then
+    echo "ERROR: node never wrote the operator identity under $IDENTITY_DIR"; tail -20 "$WORK/node.log"; exit 1
+fi
+
+# The CLI's identity is under `ns/default/sa/*` — an ORCHESTRATOR prefix
+# (crates/nucleus-node/src/auth.rs's `AuthorizationPolicy::default`), which
+# is what pod create/list/cancel actually require. `ns/system/sa/cli`
+# (nucleus-cli's own Tier2Host-provisioned-identity convention) is NOT
+# authorized for pod management — only for whatever an operator's own
+# long-lived credential is meant for elsewhere; using it here would mint a
+# cert that connects fine over mTLS and then gets 403'd on every call.
+# The SAME identity is passed to the node as --root-minter-spiffe-id above:
+# since pod_authority, exactly one identity may create a pod from a bare
+# (certificate-less) policy, and every other caller must prove authority.
+
+N() {
+    "$CLI" node --url "$URL" \
+        --tls-cert "$IDENTITY_DIR/cert.pem" --tls-key "$IDENTITY_DIR/key.pem" \
+        --trust-bundle "$IDENTITY_DIR/trust-bundle.pem" \
+        "$@" 2>/dev/null | grep -viE "Starting nucleus|config_path"
+}
+
 ready=0
 for _ in $(seq 1 40); do
-    if [[ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/health" 2>/dev/null)" == "200" ]]; then
+    if N health >/dev/null 2>&1; then
         ready=1; break
     fi
     sleep 0.25
@@ -71,8 +112,6 @@ done
 if [[ "$ready" -ne 1 ]]; then
     echo "ERROR: node did not become healthy on $URL"; tail -20 "$WORK/node.log"; exit 1
 fi
-
-N() { "$CLI" node --url "$URL" --auth-secret "$SECRET" "$@" 2>/dev/null | grep -viE "Starting nucleus|config_path"; }
 
 # A minimal, no-network pod spec (local driver).
 spec() {

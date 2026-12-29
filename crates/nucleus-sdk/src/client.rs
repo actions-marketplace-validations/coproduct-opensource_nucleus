@@ -5,11 +5,11 @@
 
 use std::sync::Arc;
 
+use crate::Error;
 use crate::auth::{AuthStrategy, MtlsConfig};
 use crate::intent::{Intent, IntentProfile, IntentSession};
 use crate::node::NodeClient;
 use crate::proxy::ProxyClient;
-use crate::Error;
 
 /// Unified facade for nucleus services.
 ///
@@ -116,6 +116,7 @@ impl Nucleus {
             cgroup: None,
             audit_sink: None,
             credentials: None,
+            requires_decision: Vec::new(),
         });
 
         let result = node.create_pod(&spec).await?;
@@ -208,9 +209,10 @@ mod tests {
             Err(e) => e,
             Ok(_) => unreachable!(),
         };
-        assert!(err
-            .to_string()
-            .contains("at least one of proxy_url or node_url"));
+        assert!(
+            err.to_string()
+                .contains("at least one of proxy_url or node_url")
+        );
     }
 
     #[test]
@@ -267,7 +269,7 @@ mod tests {
             .proxy_url("http://localhost:8080")
             .build()
             .unwrap();
-        let proxy = nucleus.proxy_at("http://other:9090");
+        let proxy = nucleus.proxy_at("https://other:9090");
         assert!(proxy.is_ok());
     }
 }

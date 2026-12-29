@@ -72,6 +72,11 @@ impl Obligations {
         self.approvals.insert(op);
     }
 
+    /// Remove an operation from the set. Returns whether it was present.
+    pub fn remove(&mut self, op: Operation) -> bool {
+        self.approvals.remove(&op)
+    }
+
     /// Get the number of obligations.
     pub fn len(&self) -> usize {
         self.approvals.len()
@@ -269,7 +274,7 @@ impl IncompatibilityConstraint {
             || caps.create_pr >= CapabilityLevel::LowRisk
             || caps.run_bash >= CapabilityLevel::LowRisk;
 
-        let count = has_private_access as u8 + has_untrusted as u8 + has_exfil as u8;
+        let count = u8::from(has_private_access) + u8::from(has_untrusted) + u8::from(has_exfil);
         match count {
             0 => StateRisk::Safe,
             1 => StateRisk::Low,
@@ -347,6 +352,47 @@ impl CapabilityLattice {
             Operation::ManagePods => self.manage_pods,
             Operation::SpawnAgent => self.spawn_agent,
         }
+    }
+
+    /// Every core operation whose level is above `Never`, in declaration order.
+    pub fn permitted_operations(&self) -> Vec<Operation> {
+        Operation::ALL
+            .into_iter()
+            .filter(|&op| self.level_for(op) > CapabilityLevel::Never)
+            .collect()
+    }
+
+    /// The field [`Self::level_for`] reads, for writing.
+    pub fn level_mut(&mut self, op: Operation) -> &mut CapabilityLevel {
+        match op {
+            Operation::ReadFiles => &mut self.read_files,
+            Operation::WriteFiles => &mut self.write_files,
+            Operation::EditFiles => &mut self.edit_files,
+            Operation::RunBash => &mut self.run_bash,
+            Operation::GlobSearch => &mut self.glob_search,
+            Operation::GrepSearch => &mut self.grep_search,
+            Operation::WebSearch => &mut self.web_search,
+            Operation::WebFetch => &mut self.web_fetch,
+            Operation::GitCommit => &mut self.git_commit,
+            Operation::GitPush => &mut self.git_push,
+            Operation::CreatePr => &mut self.create_pr,
+            Operation::ManagePods => &mut self.manage_pods,
+            Operation::SpawnAgent => &mut self.spawn_agent,
+        }
+    }
+
+    /// Bound a core operation by both request-effective and verified authority.
+    /// Rechecking the verified ceiling keeps this safe even if an effective
+    /// capability is accidentally widened by a future market transformation.
+    pub fn request_ceiling(
+        &self,
+        op: Operation,
+        effective: &Self,
+        verified: &Self,
+    ) -> CapabilityLevel {
+        self.level_for(op)
+            .min(effective.level_for(op))
+            .min(verified.level_for(op))
     }
 
     /// Get the capability level for an extension operation.
@@ -465,11 +511,10 @@ impl CapabilityLattice {
         // Extension leq check — excluded from Kani (BTreeMap intractable for BMC)
         #[cfg(not(kani))]
         {
-            if !self.extensions.is_empty() || !other.extensions.is_empty() {
-                for key in self.extensions.keys().chain(other.extensions.keys()) {
-                    if self.extension_level(key) > other.extension_level(key) {
-                        return false;
-                    }
+            // Right-only keys always satisfy Never <= other.
+            for (key, &level) in &self.extensions {
+                if level > other.extension_level(key) {
+                    return false;
                 }
             }
         }
@@ -526,6 +571,24 @@ impl CapabilityLattice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_display_preserves_the_operation_name() {
+        let op = ExtensionOperation::new("repository.publish");
+        assert_eq!(op.to_string(), "repository.publish");
+    }
+
+    #[test]
+    fn risk_meet_and_join_follow_the_declared_order() {
+        use StateRisk::{Low, Medium, Safe, Uninhabitable};
+        let levels = [Safe, Low, Medium, Uninhabitable];
+        for (i, a) in levels.iter().enumerate() {
+            for (j, b) in levels.iter().enumerate() {
+                assert_eq!(a.meet(b), levels[i.min(j)]);
+                assert_eq!(a.join(b), levels[i.max(j)]);
+            }
+        }
+    }
 
     #[test]
     fn test_capability_level_ordering() {
@@ -930,6 +993,55 @@ mod tests {
         let mut set = std::collections::BTreeSet::new();
         for op in Operation::ALL {
             assert!(set.insert(op), "duplicate in ALL: {op:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_ceiling_tests {
+    use super::*;
+
+    #[test]
+    fn every_operation_observes_its_request_ceiling() {
+        for op in Operation::ALL {
+            let boot = CapabilityLattice::permissive();
+            let mut narrowed = boot.clone();
+            let field = match op {
+                Operation::ReadFiles => &mut narrowed.read_files,
+                Operation::WriteFiles => &mut narrowed.write_files,
+                Operation::EditFiles => &mut narrowed.edit_files,
+                Operation::RunBash => &mut narrowed.run_bash,
+                Operation::GlobSearch => &mut narrowed.glob_search,
+                Operation::GrepSearch => &mut narrowed.grep_search,
+                Operation::WebSearch => &mut narrowed.web_search,
+                Operation::WebFetch => &mut narrowed.web_fetch,
+                Operation::GitCommit => &mut narrowed.git_commit,
+                Operation::GitPush => &mut narrowed.git_push,
+                Operation::CreatePr => &mut narrowed.create_pr,
+                Operation::ManagePods => &mut narrowed.manage_pods,
+                Operation::SpawnAgent => &mut narrowed.spawn_agent,
+            };
+            *field = CapabilityLevel::Never;
+            assert_eq!(
+                boot.request_ceiling(op, &boot, &boot),
+                CapabilityLevel::Always
+            );
+            assert_eq!(
+                boot.request_ceiling(op, &narrowed, &boot),
+                CapabilityLevel::Never
+            );
+            assert_eq!(
+                boot.request_ceiling(op, &boot, &narrowed),
+                CapabilityLevel::Never
+            );
+            for other in Operation::ALL {
+                if other != op {
+                    assert_eq!(
+                        boot.request_ceiling(other, &narrowed, &boot),
+                        CapabilityLevel::Always
+                    );
+                }
+            }
         }
     }
 }

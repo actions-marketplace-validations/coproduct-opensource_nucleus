@@ -18,16 +18,17 @@
 
 use axum::{
     extract::State,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::app::AppState;
 use crate::error::OidcApiError;
+use crate::keystore::SigningAlg;
 
 /// Wire form of the discovery doc.
 ///
@@ -52,8 +53,8 @@ struct DiscoveryDoc {
     /// (the client/workload presents a JWT-SVID as `client_assertion`).
     token_endpoint_auth_methods_supported: Vec<&'static str>,
     /// Signing algorithms the OP advertises for the `id_token_signing_alg`
-    /// field. We don't issue id_tokens, but advertising EdDSA pins the
-    /// algorithm at the discovery layer — RPs that read this to pick
+    /// field. We don't issue id_tokens, but advertising the key store's one
+    /// algorithm (EdDSA or ES256) pins it at the discovery layer — RPs that read this to pick
     /// a verifying alg get the right answer.
     id_token_signing_alg_values_supported: Vec<&'static str>,
     /// Subject-identifier types. RFC 8414 / OIDC Discovery: "public"
@@ -71,7 +72,7 @@ struct DiscoveryDoc {
     workload_identity_supported: bool,
 }
 
-fn build_doc(issuer_url: &str) -> DiscoveryDoc {
+fn build_doc(issuer_url: &str, alg: SigningAlg) -> DiscoveryDoc {
     let base = issuer_url.trim_end_matches('/');
     DiscoveryDoc {
         issuer: issuer_url.to_string(),
@@ -80,7 +81,8 @@ fn build_doc(issuer_url: &str) -> DiscoveryDoc {
         response_types_supported: vec![],
         grant_types_supported: vec!["urn:ietf:params:oauth:grant-type:token-exchange"],
         token_endpoint_auth_methods_supported: vec!["private_key_jwt"],
-        id_token_signing_alg_values_supported: vec!["EdDSA"],
+        // The store's one algorithm, never a list: T04.
+        id_token_signing_alg_values_supported: vec![alg.jose_name()],
         subject_types_supported: vec!["public"],
         scopes_supported: vec![],
         service_documentation: "https://github.com/coproduct-opensource/nucleus", // vendor-allow: project repo
@@ -108,26 +110,25 @@ pub async fn handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, OidcApiError> {
-    let doc = build_doc(&state.issuer_url);
+    let doc = build_doc(&state.issuer_url, state.keystore.alg());
     let json = serde_json::to_vec(&doc)
         .map_err(|e| OidcApiError::Internal(format!("discovery serialize: {e}")))?;
     let etag = etag_for(&json);
 
-    if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH) {
-        if let Ok(s) = if_none_match.to_str() {
-            if s == etag {
-                let mut response = StatusCode::NOT_MODIFIED.into_response();
-                let h = response.headers_mut();
-                h.insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=300, must-revalidate"),
-                );
-                if let Ok(v) = HeaderValue::from_str(&etag) {
-                    h.insert(header::ETAG, v);
-                }
-                return Ok(response);
-            }
+    if let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
+        && let Ok(s) = if_none_match.to_str()
+        && s == etag
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        let h = response.headers_mut();
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=300, must-revalidate"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, v);
         }
+        return Ok(response);
     }
 
     let mut response = (StatusCode::OK, json).into_response();
@@ -169,10 +170,12 @@ mod tests {
             .unwrap(),
         );
         crate::app::build_app(AppState {
+            outside_issuers: std::sync::Arc::new(crate::outside::OutsideIssuers::empty()),
             keystore: store,
             issuer_url: Arc::from(issuer_url),
             issuer: jwt_issuer,
             jti_cache: Arc::new(nucleus_oidc_core::JtiCache::new()),
+            cert_root_pubkey: None,
             federation: Arc::new(crate::federation::FederationRegistry::empty()),
             bundle_provider: Arc::new(crate::spire::StaticBundleProvider::new()),
         })
@@ -249,9 +252,11 @@ mod tests {
         let resp = get_discovery(app("https://oidc.nucleus.example/")).await;
         let body = body_to_value(resp.into_body()).await;
         let grants = body["grant_types_supported"].as_array().unwrap();
-        assert!(grants
-            .iter()
-            .any(|v| v == "urn:ietf:params:oauth:grant-type:token-exchange"));
+        assert!(
+            grants
+                .iter()
+                .any(|v| v == "urn:ietf:params:oauth:grant-type:token-exchange")
+        );
     }
 
     #[tokio::test]
@@ -353,7 +358,11 @@ mod tests {
     #[test]
     fn workload_identity_extension_uses_urn_namespace() {
         // RFC 7519 §4.3 collision-resistant naming for the extension.
-        let json = serde_json::to_string(&build_doc("https://oidc.nucleus.example/")).unwrap();
+        let json = serde_json::to_string(&build_doc(
+            "https://oidc.nucleus.example/",
+            SigningAlg::EdDsa,
+        ))
+        .unwrap();
         assert!(json.contains("urn:nucleus:workload_identity_supported"));
         assert!(!json.contains("\"workload_identity_supported\""));
     }

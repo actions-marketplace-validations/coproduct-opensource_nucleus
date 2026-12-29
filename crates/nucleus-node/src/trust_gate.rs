@@ -1,48 +1,70 @@
-//! Trust Gate — verifies agent attestations against Coproduct Trust API
-//! and derives permission scoping from reputation brackets.
+//! Execution-receipt reporting to the external trust API.
 //!
-//! Injected into `create_pod_internal()` to scope sandbox permissions
-//! based on the agent's demonstrated reputation. Agents with higher
-//! reputation get broader capabilities; unknown or low-reputation agents
-//! get restricted sandboxes.
+//! **There is no reputation here any more (#2512).** This module used to look
+//! an agent up against the Coproduct Trust API, map a grade to an f64
+//! discount, and record the result on the pod. All of that is deleted. What
+//! remains is receipt reporting: after a pod exits, the node POSTs a signed
+//! execution receipt so the receipt is externally anchored.
 //!
-//! # Flow
+//! # What was deleted, and what had already gone
 //!
-//! ```text
-//! PodSpec arrives
-//!   → extract agent identity from metadata labels
-//!   → call POST trust_api_url/api/trust/verify (if attestation JWT present)
-//!   → or call POST trust_api_url/api/trust/discount (identity lookup)
-//!   → map bracket → bracket_to_profile()
-//!   → TrustProfile::enforce() on requested permissions
-//!   → log enforcement result
-//!   → return scoped PodSpec
-//! ```
+//! #2512 describes `apply_trust_enforcement` as narrowing `spec.spec.policy`
+//! before `PodAuthority::admit` — "the last live economics→authority path".
+//! **That path was already closed**, by #2438 in commit `0aa77e0a`; the
+//! function did not exist when this change was written. What was still here
+//! was the OBSERVATIONAL half: an external HTTP lookup that wrote three
+//! `trust.coproduct.one/*` labels onto the spec and nothing else. It authorised
+//! nothing, and it was a standing invitation to re-wire — a reputation number
+//! already on the spec is one edit away from being read by something that
+//! matters.
+//!
+//! (The label names are not spelled here on purpose.
+//! `test_trust_gate_has_no_authorization_path` greps this file's production
+//! half for them, and a doc comment that quoted them would red the gate. That
+//! is the gate working, not a false positive: the cheapest way to keep a
+//! deleted path deleted is to make its vocabulary unwritable here.)
+//!
+//! So this change removes a hazard, not a live vulnerability, and saying which
+//! is the difference between a fix and a cleanup wearing a fix's label.
+//!
+//! # The keys moved out
+//!
+//! The node's four role-separated signing keys now live in [`crate::keys`].
+//! They were never reputation; they were here because this file was where the
+//! node's `state_dir` handling accreted, and `pod_authority` reaching into a
+//! module named "trust gate" for the certificate root was the clearest sign
+//! the boundary was wrong. Moving them is also what made the deletion above
+//! possible: the file could not go while it held the certificate anchor.
+//!
+//! # What this module does NOT do
+//!
+//! It does not decide, narrow, or influence what any pod may do. Authority is
+//! decided once, from the caller's certificate, in
+//! `pod_authority::PodAuthority::admit`. `test_trust_gate_has_no_authorization_path`
+//! pins that structurally, and is kept even though the reputation path it was
+//! written against is gone — it now guards against the path coming back.
 
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::insecure_mode::EvidenceTier;
+use crate::keys::{
+    NodeKeyCustody, generate_signing_key, load_or_create_signing_key,
+    load_or_create_task_issuer_signing_key,
+};
 use base64::Engine as _;
-use ed25519_dalek::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use ed25519_dalek::{Signer as _, SigningKey};
-use hmac::{digest::KeyInit, Hmac, Mac};
-use nucleus_spec::{PodSpec, PolicySpec};
-use portcullis::enforcement::{require_isolation, BackendCapability};
-use portcullis::{IsolationLattice, PermissionLattice, TrustProfile};
+use hmac::{Hmac, Mac, digest::KeyInit};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::Sha256;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Configuration for the trust gate.
 #[derive(Debug, Clone)]
 pub struct TrustGateConfig {
     /// URL of the Coproduct Trust API (e.g., "https://trust.coproduct.one")
     pub trust_api_url: String,
-    /// Whether to enforce trust profiles (false = log-only mode)
-    pub enforce: bool,
-    /// Default bracket for agents without attestations
-    pub default_bracket: String,
     /// HMAC-SHA256 key for signing X-Nucleus-Signature on receipt POSTs.
     /// Must match TRUST_RECEIPT_SECRET on the trust-service side.
     /// When None, report_receipt() skips signing and the server will reject
@@ -64,18 +86,22 @@ pub struct TrustGateConfig {
     /// into a pod (as `NUCLEUS_TASK_TOKEN_ISSUER`); the private key never leaves
     /// the node.
     pub task_issuer_signing_key: Arc<SigningKey>,
+    /// Which signing domain `executor_signing_key` and `executor_id` are
+    /// (Program C, C0). Under [`EvidenceTier::InsecureSharedUid`] they are
+    /// the node's insecure evidence key and its insecure kid, never the
+    /// executor key: nothing this node signs is evidence a verifier accepts.
+    pub tier: EvidenceTier,
 }
 
 impl Default for TrustGateConfig {
     fn default() -> Self {
         Self {
-            trust_api_url: String::new(),     // Disabled by default
-            enforce: false,                   // Log-only by default
-            default_bracket: "C".to_string(), // Adequate — tenant profile
+            trust_api_url: String::new(), // Disabled by default
             receipt_secret: None,
             executor_signing_key: Arc::new(generate_signing_key()),
             executor_id: format!("nucleus-executor/{}", uuid_hex()),
             task_issuer_signing_key: Arc::new(generate_signing_key()),
+            tier: EvidenceTier::Separated,
         }
     }
 }
@@ -95,135 +121,6 @@ fn uuid_hex() -> String {
     hex::encode(&hasher.finalize()[..8])
 }
 
-/// Filename (under `state_dir`) holding the persisted executor signing key.
-const EXECUTOR_KEY_FILE: &str = "executor_signing_key.der";
-
-/// Filename (under `state_dir`) holding the persisted **task-issuer** signing
-/// key — the root that signs live-path session capability tokens. DISTINCT from
-/// [`EXECUTOR_KEY_FILE`] so the two trust roles never share a key.
-const TASK_ISSUER_KEY_FILE: &str = "task_issuer_signing_key.der";
-
-/// Filename (under `state_dir`) holding the persisted **approval** signing
-/// key — the key whose signatures the guest tool-proxy accepts on
-/// `/v1/approve`, verified against the PUBLIC half delivered as
-/// `nucleus.approval_pubkeys`. DISTINCT from the other two role keys: the
-/// approval authority must not double as the executor's receipt identity or
-/// the task-token root.
-const APPROVAL_SIGNING_KEY_FILE: &str = "approval_signing_key.der";
-
-/// Generate a fresh Ed25519 signing key from the OS CSPRNG.
-///
-/// Samples 32 raw bytes via `rand_core 0.6`'s `fill_bytes` and feeds
-/// `SigningKey::from_bytes` — equivalent to `SigningKey::generate(&mut rng)` but
-/// avoids the cross-version `CryptoRng`/`rand_core` trait-identity mismatch that
-/// breaks `generate` when multiple rand_core majors coexist (dalek 3 tracks a
-/// newer rand_core than the 0.6 we depend on). Mirrors the pattern in
-/// `nucleus-verifier-service::signing::VerifierSigner::random`.
-fn generate_signing_key() -> SigningKey {
-    use rand_core::RngCore as _;
-    let mut seed = [0u8; 32];
-    rand_core::OsRng.fill_bytes(&mut seed);
-    SigningKey::from_bytes(&seed)
-}
-
-/// Load the per-executor Ed25519 signing key from `state_dir`, creating and
-/// persisting a fresh one on first run.
-///
-/// Without persistence, every node restart mints a brand-new identity, which
-/// silently invalidates any prior `register_executor_pubkey` enrollment — the
-/// threat-model claim that registration survives an HMAC compromise is only
-/// true if the executor's signing key is stable across restarts (#1630).
-///
-/// The key is stored as PKCS#8 DER (same encoding as
-/// [`nucleus_lineage::LocalIssuer`]) with `0o400` permissions on Unix. A
-/// missing file is created; a present-but-unreadable file is logged and
-/// replaced rather than crashing the node (fail-open on *availability*, not on
-/// identity — a corrupt key was never a valid enrollment anyway).
-pub fn load_or_create_signing_key(state_dir: &Path) -> SigningKey {
-    load_or_create_key_file(state_dir, EXECUTOR_KEY_FILE, "executor signing key")
-}
-
-/// Load the dedicated **task-issuer** Ed25519 signing key from `state_dir`,
-/// creating and persisting a fresh one on first run.
-///
-/// Uses the identical persistence discipline as
-/// [`load_or_create_signing_key`] (PKCS#8 DER, `0o400`, fail-open on
-/// availability) but a DISTINCT file ([`TASK_ISSUER_KEY_FILE`]). This is the
-/// root that signs live-path session capability tokens; keeping it separate
-/// from the executor key enforces role separation — a compromise or rotation
-/// of one identity does not implicate the other, and the executor key (which
-/// is also the executor's receipt identity) never doubles as a token root.
-pub fn load_or_create_task_issuer_signing_key(state_dir: &Path) -> SigningKey {
-    load_or_create_key_file(state_dir, TASK_ISSUER_KEY_FILE, "task issuer signing key")
-}
-
-/// Load the dedicated **approval** Ed25519 signing key from `state_dir`,
-/// creating and persisting a fresh one on first run.
-///
-/// Same persistence discipline as the other role keys, and persistence
-/// matters MORE here: a running pod verifies approvals against the public key
-/// it booted with, so a node that minted a fresh key on every restart could
-/// no longer approve anything for pods launched before the restart.
-pub fn load_or_create_approval_signing_key(state_dir: &Path) -> SigningKey {
-    load_or_create_key_file(state_dir, APPROVAL_SIGNING_KEY_FILE, "approval signing key")
-}
-
-/// Shared implementation for the persisted per-node Ed25519 keys. `filename` is
-/// the basename under `state_dir`; `label` is used only in log lines.
-fn load_or_create_key_file(state_dir: &Path, filename: &str, label: &str) -> SigningKey {
-    let path = state_dir.join(filename);
-
-    if path.exists() {
-        match std::fs::read(&path) {
-            Ok(bytes) => match SigningKey::from_pkcs8_der(&bytes) {
-                Ok(key) => {
-                    debug!(path = %path.display(), "loaded persisted {label}");
-                    return key;
-                }
-                Err(e) => warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "{label} file is unreadable; regenerating"
-                ),
-            },
-            Err(e) => warn!(
-                path = %path.display(),
-                error = %e,
-                "failed to read {label} file; regenerating"
-            ),
-        }
-    }
-
-    let key = generate_signing_key();
-    match key.to_pkcs8_der() {
-        Ok(der) => {
-            if let Err(e) = write_key_file(&path, der.as_bytes()) {
-                warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "failed to persist {label}; identity will not survive restart"
-                );
-            } else {
-                info!(path = %path.display(), "generated and persisted new {label}");
-            }
-        }
-        Err(e) => warn!(error = %e, "failed to PKCS#8-encode {label}; not persisting"),
-    }
-    key
-}
-
-/// Write `bytes` to `path`, restricting permissions to owner-read-only (`0o400`)
-/// on Unix so the private key is not world/group readable.
-fn write_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
-    }
-    Ok(())
-}
-
 /// Derive a stable executor id from the persistent public key, so the id no
 /// longer changes on every restart (closes #1636). Used only when
 /// `TRUST_EXECUTOR_ID` is unset.
@@ -236,34 +133,67 @@ fn executor_id_from_key(key: &SigningKey) -> String {
 
 impl TrustGateConfig {
     /// Create from environment variables, persisting the per-executor signing
-    /// key under `state_dir` so the executor's identity survives restarts.
-    pub fn from_env(state_dir: &Path) -> Self {
+    /// key under `state_dir` so the executor's identity survives restarts,
+    /// held at rest as `custody` says (A2).
+    ///
+    /// # Errors
+    /// The executor or task-issuer key cannot be unsealed or sealed
+    /// (`keys::load_or_create_role_key`).
+    pub fn from_env(
+        state_dir: &Path,
+        custody: &NodeKeyCustody,
+        tier: EvidenceTier,
+    ) -> Result<Self, String> {
+        match tier {
+            EvidenceTier::Separated | EvidenceTier::SeparatedLocal => {
+                Self::separated_from_env(state_dir, custody, tier)
+            }
+            // The executor key is never created, and no trust-API variable is
+            // read: a node in insecure mode refuses to start with any of them
+            // set (`insecure_mode::refuse_trusted_authorities`).
+            EvidenceTier::InsecureSharedUid => {
+                let key = crate::keys::load_or_create_insecure_evidence_key(state_dir);
+                Ok(Self {
+                    trust_api_url: String::new(),
+                    receipt_secret: None,
+                    executor_id: crate::insecure_mode::insecure_kid(&key),
+                    executor_signing_key: Arc::new(key),
+                    task_issuer_signing_key: Arc::new(load_or_create_task_issuer_signing_key(
+                        state_dir, custody,
+                    )?),
+                    tier,
+                })
+            }
+        }
+    }
+
+    fn separated_from_env(
+        state_dir: &Path,
+        custody: &NodeKeyCustody,
+        tier: EvidenceTier,
+    ) -> Result<Self, String> {
         let receipt_secret = std::env::var("TRUST_RECEIPT_SECRET")
             .ok()
             .and_then(|s| base64::prelude::BASE64_STANDARD.decode(&s).ok())
             .map(Arc::new);
 
-        let executor_signing_key = load_or_create_signing_key(state_dir);
+        let executor_signing_key = load_or_create_signing_key(state_dir, custody)?;
         // Role-separated key that signs live-path session capability tokens.
-        let task_issuer_signing_key = load_or_create_task_issuer_signing_key(state_dir);
+        let task_issuer_signing_key = load_or_create_task_issuer_signing_key(state_dir, custody)?;
 
         // Prefer an explicit id; otherwise derive a stable one from the
         // persistent key (not a fresh uuid per process — #1636).
         let executor_id = std::env::var("TRUST_EXECUTOR_ID")
             .unwrap_or_else(|_| executor_id_from_key(&executor_signing_key));
 
-        Self {
+        Ok(Self {
             trust_api_url: std::env::var("TRUST_API_URL").unwrap_or_default(),
-            enforce: std::env::var("TRUST_GATE_ENFORCE")
-                .map(|v| v == "true" || v == "1")
-                .unwrap_or(false),
-            default_bracket: std::env::var("TRUST_DEFAULT_BRACKET")
-                .unwrap_or_else(|_| "C".to_string()),
             receipt_secret,
             executor_signing_key: Arc::new(executor_signing_key),
             executor_id,
             task_issuer_signing_key: Arc::new(task_issuer_signing_key),
-        }
+            tier,
+        })
     }
 
     /// Whether the trust gate is enabled.
@@ -271,427 +201,6 @@ impl TrustGateConfig {
         !self.trust_api_url.is_empty()
     }
 }
-
-/// Result of trust verification for a pod.
-#[derive(Debug, Clone, Serialize)]
-pub struct TrustVerification {
-    /// Agent identity used for lookup
-    pub agent_identity: String,
-    /// Attestation bracket (A-F)
-    pub bracket: String,
-    /// Trust profile name derived from bracket
-    pub profile_name: String,
-    /// Whether permissions were actually restricted
-    pub was_restricted: bool,
-    /// Whether enforcement is active (vs log-only)
-    pub enforced: bool,
-    /// Continuous reputation score in [0.0, 1.0] when available from the
-    /// discount endpoint. Preserves full precision of the discount_factor
-    /// rather than double-discretizing through bracket → score bracket mapping.
-    /// Falls back to bracket-derived discrete values in apply_trust_enforcement
-    /// when None (e.g., when score was derived from an attestation JWT).
-    pub continuous_score: Option<f64>,
-}
-
-/// Response from the trust API discount endpoint.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct DiscountResponse {
-    discount_factor: f64,
-    reputation_context: ReputationContext,
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct ReputationContext {
-    execution_score: f64,
-    reviewer_score: f64,
-    total_completions: u64,
-    total_reviews: u64,
-}
-
-/// Response from the trust API verify endpoint.
-#[derive(Debug, Deserialize)]
-struct VerifyResponse {
-    verified: bool,
-    brackets: Option<Brackets>,
-    error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Brackets {
-    overall: String,
-}
-
-/// Verify an agent's trust status and return the appropriate TrustProfile.
-///
-/// If the trust API is unreachable or returns an error, falls back to
-/// the default bracket (never blocks execution due to trust API failure).
-#[tracing::instrument(skip_all, fields(boot.stage = "trust_gate.verify"))]
-pub async fn verify_agent_trust(
-    config: &TrustGateConfig,
-    spec: &PodSpec,
-    http_client: &reqwest::Client,
-) -> TrustVerification {
-    // Extract agent identity from pod metadata
-    let agent_identity = extract_agent_identity(spec);
-
-    // Check for attestation JWT in metadata labels
-    let attestation_jwt = spec
-        .metadata
-        .labels
-        .get("trust.coproduct.one/attestation")
-        .cloned();
-
-    let mut continuous_score: Option<f64> = None;
-
-    let bracket = if let Some(jwt) = attestation_jwt {
-        // Verify the attestation JWT
-        match verify_attestation(config, &jwt, http_client).await {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(
-                    agent = %agent_identity,
-                    error = %e,
-                    "Trust gate: attestation verification failed, using default"
-                );
-                config.default_bracket.clone()
-            }
-        }
-    } else {
-        // No attestation — look up by identity. Returns (bracket, continuous_score)
-        // so the continuous discount_factor is preserved without double-discretization.
-        match lookup_reputation(config, &agent_identity, http_client).await {
-            Ok((b, score)) => {
-                continuous_score = Some(score);
-                b
-            }
-            Err(e) => {
-                debug!(
-                    agent = %agent_identity,
-                    error = %e,
-                    "Trust gate: reputation lookup failed, using default"
-                );
-                config.default_bracket.clone()
-            }
-        }
-    };
-
-    let profile_name = bracket_to_profile(&bracket).to_string();
-
-    info!(
-        agent = %agent_identity,
-        bracket = %bracket,
-        profile = %profile_name,
-        continuous_score = ?continuous_score,
-        enforce = config.enforce,
-        "Trust gate: agent verified"
-    );
-
-    TrustVerification {
-        agent_identity,
-        bracket,
-        profile_name,
-        was_restricted: false, // Updated after apply_trust_enforcement() is called
-        enforced: config.enforce,
-        continuous_score,
-    }
-}
-
-/// Apply the trust profile to a PodSpec, scoping permissions.
-///
-/// Computes a `TrustProfile` from the continuous reputation score via
-/// `TrustProfile::from_reputation_score()`, then calls `profile.enforce()` to
-/// actually restrict the PodSpec's capability lattice before it is submitted to
-/// the runtime. In enforce mode the PodSpec policy is replaced with an inline
-/// lattice containing the enforced capabilities/isolation/obligations.
-/// In log-only mode the restriction is computed and logged but not applied.
-pub fn apply_trust_enforcement(verification: &mut TrustVerification, spec: &mut PodSpec) {
-    // Use the continuous discount-derived score when available — it preserves
-    // the full resolution of the trust API's discount_factor without the
-    // lossy double-discretization of discount_factor → bracket → score.
-    // Fall back to bracket-derived values for attestation-JWT paths.
-    let reputation_score =
-        verification
-            .continuous_score
-            .unwrap_or(match verification.bracket.as_str() {
-                "A" => 0.95,
-                "B" => 0.82,
-                "C" => 0.65,
-                "D" => 0.45,
-                _ => 0.2,
-            });
-
-    // Write metadata labels for downstream observability and auditing.
-    spec.metadata.labels.insert(
-        "trust.coproduct.one/bracket".to_string(),
-        verification.bracket.clone(),
-    );
-    spec.metadata.labels.insert(
-        "trust.coproduct.one/profile".to_string(),
-        verification.profile_name.clone(),
-    );
-    spec.metadata.labels.insert(
-        "trust.coproduct.one/enforced".to_string(),
-        verification.enforced.to_string(),
-    );
-    spec.metadata.labels.insert(
-        "trust.coproduct.one/reputation-score".to_string(),
-        format!("{reputation_score:.4}"),
-    );
-
-    // Resolve the PodSpec's requested policy to get the current capability lattice.
-    let current_lattice = match spec.spec.resolve_policy() {
-        Ok(l) => l,
-        Err(e) => {
-            warn!(
-                agent = %verification.agent_identity,
-                error = %e,
-                "Trust gate: policy resolution failed, skipping enforcement"
-            );
-            return;
-        }
-    };
-
-    // Derive the trust profile from the continuous reputation score.
-    // This uses smooth thresholds and transition zones — no discrete cliffs.
-    let profile = TrustProfile::from_reputation_score(reputation_score);
-
-    // Use the existing minimum_isolation as the baseline; default to localhost
-    // (no pre-existing isolation requirement) so the profile floor can only
-    // strengthen, never weaken, the required isolation.
-    let current_isolation = current_lattice
-        .minimum_isolation
-        .unwrap_or_else(IsolationLattice::localhost);
-
-    // Enforce: capabilities ← meet(current, ceiling)
-    //          isolation   ← join(current, floor)
-    //          obligations ← union(current, mandatory)
-    let enforcement = profile.enforce(
-        &current_lattice.capabilities,
-        &current_isolation,
-        &current_lattice.obligations,
-    );
-
-    verification.was_restricted = enforcement.was_restricted;
-
-    if enforcement.was_restricted {
-        info!(
-            agent = %verification.agent_identity,
-            profile = %enforcement.profile_name,
-            score = reputation_score,
-            enforced = verification.enforced,
-            "Trust gate: sandbox capabilities restricted by reputation profile"
-        );
-    }
-
-    // ── Backend-enforceability gate ──────────────────────────────────────
-    // The trust profile chose a REQUIRED isolation posture (join of the pod's
-    // current isolation with the profile floor). Clamp it to what THIS node's
-    // backend can actually enforce: on Firecracker this is the full lattice (a
-    // no-op); on a host that can't enforce a level (e.g. Apple VZ exposes no
-    // host-side egress allowlist) the posture is strengthened UP — never
-    // weakened — and the gap is recorded. The sandbox is then configured from
-    // the ENFORCED posture, so a pod never runs believing it has a guarantee
-    // the platform doesn't actually deliver.
-    let backend = isolation_backend();
-    let isolation = match require_isolation(enforcement.isolation, backend) {
-        Ok(enforced) => {
-            spec.metadata.labels.insert(
-                "isolation.coproduct.one/requested".to_string(),
-                enforced.requested.to_string(),
-            );
-            spec.metadata.labels.insert(
-                "isolation.coproduct.one/enforced".to_string(),
-                enforced.enforced.to_string(),
-            );
-            spec.metadata.labels.insert(
-                "isolation.coproduct.one/backend".to_string(),
-                backend.name.to_string(),
-            );
-            if enforced.was_strengthened() {
-                warn!(
-                    agent = %verification.agent_identity,
-                    backend = backend.name,
-                    requested = %enforced.requested,
-                    enforced = %enforced.enforced,
-                    "Trust gate: isolation strengthened to the backend-enforceable posture"
-                );
-            }
-            enforced.enforced
-        }
-        Err(err) => {
-            // Unreachable for the built-in backends (their top level is always
-            // enforceable), but a misconfigured custom backend could reach here.
-            // Fail safe: keep the strongest posture available — the requested
-            // one — and surface the error rather than silently under-enforcing.
-            error!(
-                agent = %verification.agent_identity,
-                backend = backend.name,
-                error = %err,
-                "Trust gate: required isolation is unenforceable on this backend"
-            );
-            enforcement.isolation
-        }
-    };
-    let isolation_strengthened = isolation != enforcement.isolation;
-
-    // In enforce mode, apply the scoped policy to the PodSpec so the runtime
-    // sees the narrowed capabilities + the backend-enforceable isolation before
-    // launching the sandbox. Rewrite whenever the profile restricted the pod OR
-    // the backend clamp strengthened the isolation posture.
-    // In log-only mode we've computed the restriction for audit purposes only.
-    if verification.enforced && (enforcement.was_restricted || isolation_strengthened) {
-        let enforced_lattice = PermissionLattice::builder()
-            .description(format!(
-                "trust-scoped by {} (score={:.4})",
-                enforcement.profile_name, reputation_score
-            ))
-            .capabilities(enforcement.capabilities)
-            .obligations(enforcement.obligations)
-            .paths(current_lattice.paths.clone())
-            .budget(current_lattice.budget.clone())
-            .commands(current_lattice.commands.clone())
-            .time(current_lattice.time.clone())
-            .minimum_isolation(isolation)
-            .created_by("trust-gate")
-            .build();
-
-        spec.spec.policy = PolicySpec::Inline {
-            lattice: Box::new(enforced_lattice),
-        };
-    }
-}
-
-/// The isolation backend this node enforces with. Defaults to Firecracker
-/// (Linux/KVM — the full lattice); set `NUCLEUS_ISOLATION_BACKEND=apple-vz` on a
-/// macOS `Virtualization.framework` host so the trust gate clamps un-enforceable
-/// levels (no host egress allowlist, no namespaces tier) UP to what VZ delivers.
-fn isolation_backend() -> &'static BackendCapability {
-    match std::env::var("NUCLEUS_ISOLATION_BACKEND").as_deref() {
-        Ok("apple-vz") => &BackendCapability::APPLE_VZ,
-        _ => &BackendCapability::FIRECRACKER,
-    }
-}
-
-/// Map attestation bracket to portcullis trust profile name.
-///
-/// Used for logging and metadata labels. The actual permission scoping
-/// uses `TrustProfile::from_reputation_score()` for continuous lattice
-/// autonomy (no discrete brackets in enforcement).
-fn bracket_to_profile(bracket: &str) -> &'static str {
-    match bracket.to_uppercase().as_str() {
-        "A" => "operator",
-        "B" | "C" => "tenant",
-        "D" => "untrusted",
-        _ => "airgapped",
-    }
-}
-
-/// Map discount factor to a continuous reputation score.
-///
-/// The trust API's discount_factor is in [0.5, 1.0] where lower = better.
-/// We invert to [0.0, 1.0] where higher = better for portcullis scoring.
-pub fn discount_to_reputation_score(discount_factor: f64) -> f64 {
-    // discount_factor 0.5 → reputation 1.0 (best)
-    // discount_factor 1.0 → reputation 0.0 (worst)
-    ((1.0 - discount_factor) * 2.0).clamp(0.0, 1.0)
-}
-
-/// Extract agent identity from PodSpec metadata.
-fn extract_agent_identity(spec: &PodSpec) -> String {
-    // Priority: explicit SPIFFE label > agent-id label > namespace/name > "anonymous"
-    spec.metadata
-        .labels
-        .get("spiffe.io/identity")
-        .or_else(|| spec.metadata.labels.get("trust.coproduct.one/agent-id"))
-        .cloned()
-        .unwrap_or_else(|| {
-            let ns = spec.metadata.namespace.as_deref().unwrap_or("default");
-            let name = spec.metadata.name.as_deref().unwrap_or("anonymous");
-            format!("{ns}/{name}")
-        })
-}
-
-/// Verify an attestation JWT against the trust API.
-async fn verify_attestation(
-    config: &TrustGateConfig,
-    jwt: &str,
-    client: &reqwest::Client,
-) -> Result<String, String> {
-    let url = format!("{}/api/trust/verify", config.trust_api_url);
-    let resp = client
-        .post(&url)
-        .json(&serde_json::json!({
-            "attestation_jwt": jwt,
-        }))
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| format!("HTTP error: {e}"))?;
-
-    let body: VerifyResponse = resp.json().await.map_err(|e| format!("JSON error: {e}"))?;
-
-    if body.verified {
-        Ok(body
-            .brackets
-            .map(|b| b.overall)
-            .unwrap_or_else(|| config.default_bracket.clone()))
-    } else {
-        Err(body
-            .error
-            .unwrap_or_else(|| "Verification failed".to_string()))
-    }
-}
-
-/// Look up reputation by identity (no attestation JWT available).
-///
-/// Returns `(bracket, continuous_score)` where `continuous_score` is derived
-/// directly from `discount_to_reputation_score(discount_factor)` — preserving
-/// the full continuous resolution of the trust API's discount_factor without
-/// losing precision through a second discretization step.
-async fn lookup_reputation(
-    config: &TrustGateConfig,
-    identity: &str,
-    client: &reqwest::Client,
-) -> Result<(String, f64), String> {
-    let url = format!("{}/api/trust/discount", config.trust_api_url);
-    let resp = client
-        .post(&url)
-        .json(&serde_json::json!({
-            "executor_identity": identity,
-        }))
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| format!("HTTP error: {e}"))?;
-
-    let body: DiscountResponse = resp.json().await.map_err(|e| format!("JSON error: {e}"))?;
-
-    // Preserve the continuous reputation score directly from the discount_factor.
-    // The bracket is used only for logging/labels; enforcement uses the continuous score.
-    let continuous_score = discount_to_reputation_score(body.discount_factor);
-
-    // Map discount factor to bracket for backward-compatible labelling.
-    // discount_factor is in [0.5, 1.0] — lower = better reputation.
-    let bracket = if body.discount_factor <= 0.6 {
-        "A" // Exceptional discount = exceptional reputation
-    } else if body.discount_factor <= 0.75 {
-        "B"
-    } else if body.discount_factor <= 0.9 {
-        "C"
-    } else if body.discount_factor <= 0.98 {
-        "D"
-    } else {
-        "F" // No discount = no reputation
-    };
-
-    Ok((bracket.to_string(), continuous_score))
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// RECEIPT BRIDGE — feed execution results back to trust API
-// ═══════════════════════════════════════════════════════════════════════════
 
 /// Execution receipt data to send to the trust API.
 #[derive(Debug, Serialize)]
@@ -710,12 +219,6 @@ pub struct ReceiptReport {
     pub workspace_hash: String,
     /// Hash of audit log tail (integrity proof)
     pub audit_tail_hash: String,
-    /// Trust bracket that was applied to this execution
-    pub trust_bracket: Option<String>,
-    /// Trust profile that scoped the sandbox
-    pub trust_profile: Option<String>,
-    /// Whether the sandbox was reputation-scoped
-    pub attested_execution: bool,
 
     // ── Verified exposure (from McpMediator, not claims) ──────────
     /// Observed exposure legs during execution.
@@ -751,6 +254,7 @@ pub struct ReceiptReport {
     /// session-complete in secure mode; without it the handler returns 422
     /// when observed_exposure_labels are present.
     pub v1_content_hash: String,
+    pub report_provenance: nucleus_spec::exit_report_auth::ReportProvenance,
 }
 
 // `Art12Attestation` and `art12_attestation_preimage` live in
@@ -759,7 +263,7 @@ pub struct ReceiptReport {
 // renderings that agree today break the first time either side gains a field —
 // and they break by rejecting authentic evidence, which is the worst direction.
 pub use portcullis::art12_record::{
-    art12_attestation_preimage, Art12Attestation, ART12_ATTESTATION_KIND,
+    ART12_ATTESTATION_KIND, Art12Attestation, art12_attestation_preimage,
 };
 
 /// Sign the Article 12 chain head with the executor key.
@@ -771,11 +275,11 @@ pub use portcullis::art12_record::{
 /// honest signature over a possibly dishonest input, which reads exactly like a
 /// trustworthy one.
 ///
-/// When the pod also reported a head, both are carried. They can legitimately
-/// differ in ONE direction: the pod ships each record before appending it
-/// locally, so a pod that dies mid-write leaves the host holding one MORE than
-/// the pod kept. The other direction — the pod claiming more records than the
-/// host received — means records were made and never witnessed, and that is the
+/// When the pod also reported a head, both are carried. The pod ships each
+/// record only after sealing and writing it locally (#3392), so the host holds
+/// a prefix of the pod's log. The host holding MORE than the pod reported is
+/// something no honest pod produces. The pod claiming more records than the
+/// host received means records were made and never witnessed, and that is the
 /// finding this field exists to surface rather than reconcile.
 ///
 /// Falls back to the pod-reported head when the host observed nothing, so a
@@ -968,6 +472,7 @@ pub(crate) fn build_session_complete_body(report: &ReceiptReport) -> serde_json:
         // holding the pod's HMAC secret — which is the whole point.
         "art12_attestation": report.art12_attestation,
         "v1_content_hash": report.v1_content_hash,
+        "report_provenance": report.report_provenance,
     })
 }
 
@@ -994,6 +499,7 @@ pub async fn register_receipt_hash(
     let url = format!("{}/api/trust/receipts/register", config.trust_api_url);
     let body = serde_json::json!({
         "v1_content_hash": report.v1_content_hash,
+        "report_provenance": report.report_provenance,
         "session_id": report.session_id,
         "agent_id": report.agent_id,
     });
@@ -1097,8 +603,6 @@ pub async fn report_receipt(
                 success = report.success,
                 cost = report.cost_usd,
                 tools = report.tool_call_count,
-                bracket = report.trust_bracket.as_deref().unwrap_or("-"),
-                attested = report.attested_execution,
                 "Trust gate: execution receipt reported"
             );
         }
@@ -1128,7 +632,6 @@ pub async fn report_receipt(
                 "audit_tail_hash": report.audit_tail_hash,
                 "tool_call_count": report.tool_call_count,
                 "cost_usd": report.cost_usd,
-                "attested": report.attested_execution,
                 // Verified exposure: from actual sandbox observation, not claims
                 "verified_exposure": {
                     "observed_labels": report.observed_exposure_labels,
@@ -1261,6 +764,7 @@ mod tests {
             art12_chain_head: "head".to_string(),
             art12_records: 5,
             art12_dropped: 0,
+            authority: None,
         }
     }
 
@@ -1310,10 +814,11 @@ mod tests {
             "exec-1",
         );
         let bytes: [u8; 64] = hex::decode(&att.signature).unwrap().try_into().unwrap();
-        assert!(key
-            .verifying_key()
-            .verify(preimage.as_bytes(), &Signature::from_bytes(&bytes))
-            .is_ok());
+        assert!(
+            key.verifying_key()
+                .verify(preimage.as_bytes(), &Signature::from_bytes(&bytes))
+                .is_ok()
+        );
     }
 
     fn observed(head: &str, records: u64) -> crate::art12_collector::ObservedChain {
@@ -1539,9 +1044,6 @@ mod tests {
             tool_call_count: 3,
             workspace_hash: "abc123def456".to_string(),
             audit_tail_hash: "fed654cba321".to_string(),
-            trust_bracket: Some("B".to_string()),
-            trust_profile: Some("tenant".to_string()),
-            attested_execution: true,
             observed_exposure_labels: vec!["NetworkEgress".to_string(), "WriteFiles".to_string()],
             observed_risk_tier: "medium".to_string(),
             uninhabitable_reached: false,
@@ -1550,6 +1052,7 @@ mod tests {
             art12_attestation: None,
             sandbox_identity: "spiffe://nucleus/test-agent".to_string(),
             v1_content_hash: "cafebabe11223344556677889900aabbccddeeff".to_string(),
+            report_provenance: nucleus_spec::exit_report_auth::ReportProvenance::GuestReported,
         }
     }
 
@@ -1693,6 +1196,7 @@ mod tests {
         report.uninhabitable_reached = false;
 
         let body = build_session_complete_body(&report);
+        assert_eq!(body["report_provenance"], "guest_reported");
         // Score: failure(0.20) + medium(0.00) - 0 - 2_labels(0.04) = 0.16
         let score = body["score"].as_f64().unwrap();
         assert!(
@@ -1706,140 +1210,6 @@ mod tests {
     fn test_config_from_env_defaults() {
         let config = TrustGateConfig::default();
         assert!(!config.is_enabled());
-        assert!(!config.enforce);
-        assert_eq!(config.default_bracket, "C");
-    }
-
-    // ── Executor signing-key persistence (#1630) ──────────────────────────
-
-    #[test]
-    fn test_signing_key_persists_across_calls() {
-        // The core property: a "restart" (a second load from the same
-        // state_dir) must yield the SAME executor identity.
-        let dir = tempfile::tempdir().unwrap();
-        let k1 = load_or_create_signing_key(dir.path());
-        let k2 = load_or_create_signing_key(dir.path());
-        assert_eq!(
-            k1.verifying_key().as_bytes(),
-            k2.verifying_key().as_bytes(),
-            "executor signing key must be stable across restarts"
-        );
-        assert!(dir.path().join(EXECUTOR_KEY_FILE).exists());
-    }
-
-    /// Role separation: the task-issuer key must be a DIFFERENT key from the
-    /// executor key in the same state_dir (distinct files), yet each must be
-    /// stable across restarts. Reusing the executor key as the token root would
-    /// conflate the executor identity with the capability-token issuer.
-    #[test]
-    fn test_task_issuer_key_is_distinct_from_executor_and_persists() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let exec = load_or_create_signing_key(dir.path());
-        let issuer = load_or_create_task_issuer_signing_key(dir.path());
-        assert_ne!(
-            exec.verifying_key().as_bytes(),
-            issuer.verifying_key().as_bytes(),
-            "task-issuer key must not equal the executor key (role separation)"
-        );
-
-        // Distinct files on disk.
-        assert!(dir.path().join(EXECUTOR_KEY_FILE).exists());
-        assert!(dir.path().join(TASK_ISSUER_KEY_FILE).exists());
-
-        // Stable across a "restart" (second load from the same dir).
-        let issuer2 = load_or_create_task_issuer_signing_key(dir.path());
-        assert_eq!(
-            issuer.verifying_key().as_bytes(),
-            issuer2.verifying_key().as_bytes(),
-            "task-issuer key must be stable across restarts"
-        );
-    }
-
-    /// `from_env` provisions BOTH keys and they are role-separated.
-    #[test]
-    fn test_from_env_provisions_role_separated_task_issuer_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = TrustGateConfig::from_env(dir.path());
-        assert_ne!(
-            config.executor_signing_key.verifying_key().as_bytes(),
-            config.task_issuer_signing_key.verifying_key().as_bytes(),
-            "from_env must provision a task-issuer key distinct from the executor key"
-        );
-    }
-
-    #[test]
-    fn test_signing_key_distinct_per_state_dir() {
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let ka = load_or_create_signing_key(a.path());
-        let kb = load_or_create_signing_key(b.path());
-        assert_ne!(
-            ka.verifying_key().as_bytes(),
-            kb.verifying_key().as_bytes(),
-            "separate state dirs must have independent identities"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_persisted_key_is_owner_read_only() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        load_or_create_signing_key(dir.path());
-        let mode = std::fs::metadata(dir.path().join(EXECUTOR_KEY_FILE))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o400, "private key must be mode 0400");
-    }
-
-    #[test]
-    fn test_corrupt_key_file_regenerates_without_panic() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(EXECUTOR_KEY_FILE), b"not valid pkcs8 der").unwrap();
-        // Must not panic; must produce a usable, persisted key.
-        let k = load_or_create_signing_key(dir.path());
-        let reloaded = load_or_create_signing_key(dir.path());
-        assert_eq!(
-            k.verifying_key().as_bytes(),
-            reloaded.verifying_key().as_bytes(),
-            "after regeneration the new key must itself persist"
-        );
-    }
-
-    #[test]
-    fn test_executor_id_from_key_is_deterministic_and_keyed() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = load_or_create_signing_key(dir.path());
-        let id1 = executor_id_from_key(&key);
-        let id2 = executor_id_from_key(&key);
-        assert_eq!(id1, id2, "id must be a deterministic function of the key");
-        assert!(id1.starts_with("nucleus-executor/"));
-        // A different key yields a different id.
-        let other = tempfile::tempdir().unwrap();
-        let id_other = executor_id_from_key(&load_or_create_signing_key(other.path()));
-        assert_ne!(id1, id_other);
-    }
-
-    #[test]
-    fn test_discount_to_reputation_score() {
-        // Best discount (0.5) → highest reputation (1.0)
-        assert!((discount_to_reputation_score(0.5) - 1.0).abs() < 0.01);
-        // No discount (1.0) → zero reputation
-        assert!((discount_to_reputation_score(1.0) - 0.0).abs() < 0.01);
-        // Middle discount (0.75) → middle reputation (0.5)
-        assert!((discount_to_reputation_score(0.75) - 0.5).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_bracket_to_profile_mapping() {
-        assert_eq!(bracket_to_profile("A"), "operator");
-        assert_eq!(bracket_to_profile("B"), "tenant");
-        assert_eq!(bracket_to_profile("C"), "tenant");
-        assert_eq!(bracket_to_profile("D"), "untrusted");
-        assert_eq!(bracket_to_profile("F"), "airgapped");
-        assert_eq!(bracket_to_profile("Z"), "airgapped");
     }
 
     #[test]
@@ -1854,9 +1224,10 @@ mod tests {
 
         // Signature must be 64 lowercase hex chars (32 bytes)
         assert_eq!(sig.len(), 64);
-        assert!(sig
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+        assert!(
+            sig.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
+        );
 
         // Re-computing with the same inputs must yield the same signature (deterministic)
         let sig2 = hmac_sha256_hex(secret, body);
@@ -1876,8 +1247,6 @@ mod tests {
         let secret_bytes = b"my-receipt-secret-32-bytes-long!!";
         let config = TrustGateConfig {
             trust_api_url: "https://trust.example.com".to_string(),
-            enforce: true,
-            default_bracket: "C".to_string(),
             receipt_secret: Some(Arc::new(secret_bytes.to_vec())),
             ..Default::default()
         };
@@ -2002,280 +1371,66 @@ mod tests {
         assert!(compute_session_score(&best) <= 1.0);
     }
 
-    /// Verify apply_trust_enforcement writes all expected metadata labels.
     #[test]
-    fn test_apply_trust_enforcement_writes_labels() {
-        use nucleus_spec::{PodSpecInner, PolicySpec};
-        use std::path::PathBuf;
-
-        let spec_inner = PodSpecInner {
-            work_dir: PathBuf::from("/workspace"),
-            timeout_seconds: 3600,
-            policy: PolicySpec::Profile {
-                name: "default".to_string(),
-            },
-            budget_model: None,
-            resources: None,
-            network: None,
-            image: None,
-            credentialed_egress: Vec::new(),
-            workload: None,
-            vsock: None,
-            seccomp: None,
-            cgroup: None,
-            audit_sink: None,
-            credentials: None,
-        };
-        let mut spec = PodSpec::new(spec_inner);
-
-        let mut verification = TrustVerification {
-            agent_identity: "spiffe://nucleus/test".to_string(),
-            bracket: "D".to_string(),
-            profile_name: "untrusted".to_string(),
-            was_restricted: false,
-            enforced: false, // log-only — spec must not be modified
-            continuous_score: None,
-        };
-
-        apply_trust_enforcement(&mut verification, &mut spec);
-
-        assert_eq!(
-            spec.metadata
-                .labels
-                .get("trust.coproduct.one/bracket")
-                .map(String::as_str),
-            Some("D")
-        );
-        assert_eq!(
-            spec.metadata
-                .labels
-                .get("trust.coproduct.one/profile")
-                .map(String::as_str),
-            Some("untrusted")
-        );
-        assert!(
-            spec.metadata
-                .labels
-                .contains_key("trust.coproduct.one/reputation-score"),
-            "reputation-score label must be written"
-        );
-        assert_eq!(
-            spec.metadata
-                .labels
-                .get("trust.coproduct.one/enforced")
-                .map(String::as_str),
-            Some("false")
+    fn test_from_env_provisions_role_separated_task_issuer_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = TrustGateConfig::from_env(
+            dir.path(),
+            &crate::pod_authority::NO_TPM.node_keys,
+            EvidenceTier::Separated,
+        )
+        .unwrap();
+        assert_ne!(
+            config.executor_signing_key.verifying_key().as_bytes(),
+            config.task_issuer_signing_key.verifying_key().as_bytes(),
+            "from_env must provision a task-issuer key distinct from the executor key"
         );
     }
 
-    /// The enforcement gate is wired into the runtime: `apply_trust_enforcement`
-    /// clamps the required isolation through the node's backend and records the
-    /// requested/enforced/backend posture. On the default Firecracker backend
-    /// the full lattice is enforceable, so `enforced == requested`. (Apple-VZ
-    /// strengthening is covered by `portcullis::enforcement`'s unit tests.)
     #[test]
-    fn test_apply_trust_enforcement_records_backend_isolation() {
-        use nucleus_spec::{PodSpecInner, PolicySpec};
-        use std::path::PathBuf;
-
-        let spec_inner = PodSpecInner {
-            work_dir: PathBuf::from("/workspace"),
-            timeout_seconds: 3600,
-            policy: PolicySpec::Profile {
-                name: "default".to_string(),
-            },
-            budget_model: None,
-            resources: None,
-            network: None,
-            image: None,
-            credentialed_egress: Vec::new(),
-            workload: None,
-            vsock: None,
-            seccomp: None,
-            cgroup: None,
-            audit_sink: None,
-            credentials: None,
-        };
-        let mut spec = PodSpec::new(spec_inner);
-        let mut verification = TrustVerification {
-            agent_identity: "spiffe://nucleus/test".to_string(),
-            bracket: "A".to_string(),
-            profile_name: "trusted".to_string(),
-            was_restricted: false,
-            enforced: true,
-            continuous_score: None,
-        };
-
-        apply_trust_enforcement(&mut verification, &mut spec);
-
-        let backend = spec
-            .metadata
-            .labels
-            .get("isolation.coproduct.one/backend")
-            .cloned()
-            .expect("backend label must be written");
-        let requested = spec
-            .metadata
-            .labels
-            .get("isolation.coproduct.one/requested")
-            .cloned();
-        let enforced = spec
-            .metadata
-            .labels
-            .get("isolation.coproduct.one/enforced")
-            .cloned();
-        assert!(
-            requested.is_some() && enforced.is_some(),
-            "requested/enforced isolation labels must be written"
+    fn test_executor_id_from_key_is_deterministic_and_keyed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_signing_key(dir.path(), &crate::pod_authority::NO_TPM.node_keys)
+            .unwrap();
+        let id1 = executor_id_from_key(&key);
+        let id2 = executor_id_from_key(&key);
+        assert_eq!(id1, id2, "id must be a deterministic function of the key");
+        assert!(id1.starts_with("nucleus-executor/"));
+        // A different key yields a different id.
+        let other = tempfile::tempdir().unwrap();
+        let id_other = executor_id_from_key(
+            &load_or_create_signing_key(other.path(), &crate::pod_authority::NO_TPM.node_keys)
+                .unwrap(),
         );
-        // Firecracker (the default, no env override) enforces the full lattice,
-        // so the enforced posture is faithful to the requested one.
-        if backend == "firecracker" {
-            assert_eq!(requested, enforced, "firecracker enforces the full lattice");
+        assert_ne!(id1, id_other);
+    }
+    #[test]
+    fn test_trust_gate_has_no_authorization_path() {
+        let src = include_str!("trust_gate.rs");
+        let production = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the module has a test half");
+        // The first four predate #2512 and guarded the OBSERVATIONAL gate
+        // against regaining an authorization path. The rest are #2512's: the
+        // reputation lookup itself is gone, and these names are how it would
+        // come back. A pin that only forbids the old enforcement would let the
+        // whole lookup return and call itself observational again.
+        for needle in [
+            "spec.spec.policy =",
+            "TrustProfile",
+            "require_isolation",
+            "TRUST_GATE_ENFORCE",
+            "api/trust/discount",
+            "api/trust/verify",
+            "reputation-score",
+            "discount_factor",
+            "bracket",
+        ] {
+            assert!(
+                !production.contains(needle),
+                "trust_gate.rs must not contain {needle:?} outside its tests"
+            );
         }
-    }
-
-    /// Verify apply_trust_enforcement replaces the PodSpec policy in enforce mode
-    /// when the requested capabilities exceed the reputation profile.
-    #[test]
-    fn test_apply_trust_enforcement_scopes_policy_in_enforce_mode() {
-        use nucleus_spec::{PodSpecInner, PolicySpec};
-        use std::path::PathBuf;
-
-        // Start with the permissive "local_dev" profile and a low-reputation agent.
-        // The agent's score (0.45 for bracket D) should restrict write/bash/push.
-        let spec_inner = PodSpecInner {
-            work_dir: PathBuf::from("/workspace"),
-            timeout_seconds: 3600,
-            policy: PolicySpec::Profile {
-                name: "local_dev".to_string(),
-            },
-            budget_model: None,
-            resources: None,
-            network: None,
-            image: None,
-            credentialed_egress: Vec::new(),
-            workload: None,
-            vsock: None,
-            seccomp: None,
-            cgroup: None,
-            audit_sink: None,
-            credentials: None,
-        };
-        let mut spec = PodSpec::new(spec_inner);
-
-        let mut verification = TrustVerification {
-            agent_identity: "spiffe://nucleus/low-trust".to_string(),
-            bracket: "D".to_string(),
-            profile_name: "untrusted".to_string(),
-            was_restricted: false,
-            enforced: true, // enforce mode — policy must be replaced
-            continuous_score: Some(0.45),
-        };
-
-        apply_trust_enforcement(&mut verification, &mut spec);
-
-        // was_restricted should be set because local_dev is more permissive than score 0.45 allows
-        assert!(
-            verification.was_restricted,
-            "low-reputation agent against permissive profile must be restricted"
-        );
-
-        // The policy should now be an inline lattice
-        match &spec.spec.policy {
-            PolicySpec::Inline { lattice } => {
-                // Score 0.45: write_files threshold is 0.5 → Never
-                use portcullis::CapabilityLevel;
-                assert_eq!(
-                    lattice.capabilities.write_files,
-                    CapabilityLevel::Never,
-                    "write_files must be blocked at score 0.45"
-                );
-                // run_bash threshold is 0.6 → Never
-                assert_eq!(
-                    lattice.capabilities.run_bash,
-                    CapabilityLevel::Never,
-                    "run_bash must be blocked at score 0.45"
-                );
-                // read_files is always allowed
-                assert_eq!(
-                    lattice.capabilities.read_files,
-                    CapabilityLevel::Always,
-                    "read_files must always be allowed"
-                );
-            }
-            PolicySpec::Profile { name } => {
-                panic!("policy was not replaced with inline lattice; still Profile({name:?})");
-            }
-        }
-    }
-
-    /// Verify apply_trust_enforcement does NOT modify the policy in log-only mode.
-    #[test]
-    fn test_apply_trust_enforcement_log_only_does_not_modify_policy() {
-        use nucleus_spec::{PodSpecInner, PolicySpec};
-        use std::path::PathBuf;
-
-        let spec_inner = PodSpecInner {
-            work_dir: PathBuf::from("/workspace"),
-            timeout_seconds: 3600,
-            policy: PolicySpec::Profile {
-                name: "fix_issue".to_string(),
-            },
-            budget_model: None,
-            resources: None,
-            network: None,
-            image: None,
-            credentialed_egress: Vec::new(),
-            workload: None,
-            vsock: None,
-            seccomp: None,
-            cgroup: None,
-            audit_sink: None,
-            credentials: None,
-        };
-        let mut spec = PodSpec::new(spec_inner);
-
-        let mut verification = TrustVerification {
-            agent_identity: "spiffe://nucleus/test".to_string(),
-            bracket: "F".to_string(),
-            profile_name: "airgapped".to_string(),
-            was_restricted: false,
-            enforced: false, // log-only
-            continuous_score: Some(0.1),
-        };
-
-        apply_trust_enforcement(&mut verification, &mut spec);
-
-        // Policy must remain unchanged in log-only mode
-        match &spec.spec.policy {
-            PolicySpec::Profile { name } => {
-                assert_eq!(
-                    name, "fix_issue",
-                    "policy profile must not be mutated in log-only mode"
-                );
-            }
-            PolicySpec::Inline { .. } => {
-                panic!("policy must not be replaced in log-only mode");
-            }
-        }
-    }
-
-    /// Verify continuous_score from discount lookup bypasses bracket discretization.
-    #[test]
-    fn test_continuous_score_bypasses_bracket_discretization() {
-        // A discount_factor of 0.85 → continuous_score = (1 - 0.85) * 2 = 0.30
-        // That's bracket D in the lookup (0.75 < 0.85 ≤ 0.90), which would
-        // naively map to score 0.45. The continuous path preserves 0.30.
-        let continuous = discount_to_reputation_score(0.85);
-        assert!((continuous - 0.30).abs() < 0.01, "continuous: {continuous}");
-
-        // Bracket D hardcoded score would be 0.45 — significantly different.
-        // This test documents the precision gain from using the continuous path.
-        let bracket_d_score = 0.45_f64;
-        assert!(
-            (continuous - bracket_d_score).abs() > 0.10,
-            "continuous score {continuous} should differ meaningfully from bracket-D score {bracket_d_score}"
-        );
     }
 }

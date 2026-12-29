@@ -1,0 +1,609 @@
+# Proof obligations (#2585): which function is held to which proof artifact.
+#
+# Checked by `cargo xtask proof-obligations` (crates/xtask/src/proof_obligations). Each row:
+#
+#   function     the Rust function, `crate::module::fn` or `crate::module::Type::fn`, resolved
+#                by a `syn` walk of the crate's module tree. Renamed or deleted = red.
+#   kind         lean-extracted | lean-mirror | kani | parity | typestate-fault-injection | missing
+#   artifact     `<file>::<name>`: a Kani harness, a Lean theorem, or a #[test].
+#   status       proved | allowlisted (allowlisted is for `missing` rows, with `tracking`)
+#   source_hash  required for lean-mirror, optional otherwise: SHA-256 of signature + body tokens; a code edit
+#                without re-pinning is red.
+#   constant     lean-mirror only: the hand-written Lean constant the theorem is about.
+#   tracking     on a missing row, the issue that will discharge it; on an artifact row, the gap
+#                it discharged (kept, so the missing ratchet still counts the gap).
+#
+# Non-vacuity, per kind: a Kani harness must be run by a workflow lane, name the function,
+# and END with a satisfiable `kani::cover!`; a Lean theorem must be in a module a workflow's
+# Lean-action build elaborates (lean_tier), and its STATEMENT must name the constant Aeneas
+# extracted the function to (read from the generated doc comment, never listed here).
+#
+# Seeded 2026-10-07. The lean-extracted rows are the output of
+# `cargo xtask proof-obligations --derive`: every extracted, shipping function of every
+# Lean-action tier paired with the first theorem (by file, then position) whose statement names
+# its constant. The kani rows are the three scheduled harnesses that end in `kani::cover!`,
+# each paired with the call its assertions are about; `--derive` prints every function those
+# harnesses name as commented candidates, because which call is the subject is a reading.
+
+[[obligation]]
+function = "portcullis::capability::CapabilityLattice::request_ceiling"
+kind = "kani"
+artifact = "crates/portcullis/src/kani.rs::proof_request_ceiling_leq_verified"
+status = "proved"
+
+[[obligation]]
+function = "portcullis::kernel::ifc::ifc_flow_gate"
+kind = "kani"
+artifact = "crates/portcullis/src/kernel/ifc.rs::proof_ifc_flow_gate_rejects_iff_forbidden"
+status = "proved"
+
+[[obligation]]
+function = "portcullis_core::argv::check_argv_bytes"
+kind = "kani"
+artifact = "crates/portcullis-core/src/argv.rs::proof_argv_check_fail_closed"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::budget_violated"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::passed_core_decomp"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::budget_within"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::budget_not_violated"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::cap_violated"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::passed_core_decomp"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::dropped_u32"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::proofreq_not_violated_flag_on"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::io_violated"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::passed_core_decomp"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::passed_core"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::passed_core_decomp"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::proofreq_violated"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::passed_core_decomp"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::rules_non_weakening"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::passed_core_decomp"
+status = "proved"
+
+[[obligation]]
+function = "ck_policy::extracted::subset_u32"
+kind = "lean-extracted"
+artifact = "crates/ck-policy/lean-aeneas/CkPolicyAeneas.lean::cap_not_violated_flag_on"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_github_oidc::extracted::jwt_svid_claims::decide_claims"
+kind = "lean-extracted"
+artifact = "crates/nucleus-github-oidc/lean/JwtSvidClaimsProofs.lean::admit_sound"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_github_oidc::extracted::oidc_spiffe::is_spiffe_byte"
+kind = "lean-extracted"
+artifact = "crates/nucleus-github-oidc/lean/OidcSpiffeProofs.lean::is_spiffe_byte_all"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_github_oidc::extracted::oidc_spiffe::sanitize_bytes"
+kind = "lean-extracted"
+artifact = "crates/nucleus-github-oidc/lean/OidcSpiffeProofs.lean::collapse_lossy_step"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::capability_quantale::capbot"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/CapabilityResiduatedQuantaleProofs.lean::capbot_annihilates"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::capability_quantale::capleq"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/CapabilityResiduatedQuantaleProofs.lean::residuation_adjunction"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::capability_quantale::capmeet"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/CapabilityResiduatedQuantaleProofs.lean::residuation_adjunction"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::capability_quantale::capresidual"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/CapabilityResiduatedQuantaleProofs.lean::residuation_adjunction"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::capability_quantale::capunit"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/CapabilityResiduatedQuantaleProofs.lean::capunit_right"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::channel::channel_admits"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ChannelAdmissionExtracted.lean::channel_admits_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::channel::channel_reaches_workload"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ChannelAdmissionExtracted.lean::channel_reaches_workload_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::channel::chanrank"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ChannelAdmissionExtracted.lean::chanrank_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::channel::is_public"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ChannelAdmissionExtracted.lean::is_public_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::credential::cred_may_deliver"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/CredentialNoninterferenceExtracted.lean::cred_may_deliver_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::credential::credential_may_reach"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/CredentialNoninterferenceExtracted.lean::a_credential_never_reaches_the_guest"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::credential::sink_ceiling"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/CredentialNoninterferenceExtracted.lean::sink_ceiling_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::declassify::declass_fresh"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/DeclassifySinkScopeExtracted.lean::declass_fresh_is_unburned"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::declassify::declass_release_ok"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/DeclassifySinkScopeExtracted.lean::declass_release_ok_total"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::declassify::declass_step"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/DeclassifySinkScopeExtracted.lean::declass_step_total"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::declassify::effective_conf"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/DeclassifySinkScopeExtracted.lean::effective_conf_total"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::declassify::mask_admits"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/DeclassifySinkScopeExtracted.lean::mask_admits_total"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::declassify::value_authorized"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/DeclassifySinkScopeExtracted.lean::value_authorized_total"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::egress::in_cidr"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/EgressConfinementExtracted.lean::in_cidr_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::egress::netmask"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/EgressConfinementExtracted.lean::netmask_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::egress::rule_admits"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/EgressConfinementExtracted.lean::rule_admits_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::egress::rule_matches"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/EgressConfinementExtracted.lean::rule_matches_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::identity::ident_may_deliver"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ChannelAdmissionExtracted.lean::env_admission_is_exactly_the_identity_relation"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::identity::identity_reaches_workload"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/IdentityMaterialNoninterferenceExtracted.lean::identity_reaches_workload_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::identity::mat_label"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ChannelAdmissionExtracted.lean::no_channel_delivers_secret_to_the_workload"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::identity::principal_ceiling"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/IdentityMaterialNoninterferenceExtracted.lean::principal_ceiling_never_fails"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::ifc_confidentiality::cflows_to"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ConfidentialityNoninterferenceExtracted.lean::cflows_to_ok"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::ifc_confidentiality::cjoin"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ConfidentialityNoninterferenceExtracted.lean::cjoin_ok"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::ifc_confidentiality::crank"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ConfidentialityNoninterferenceExtracted.lean::crank_pub"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::ifc_confidentiality::crun_step"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/ConfidentialityNoninterferenceExtracted.lean::crun_step_ok"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::ifc_integrity::iflows_to"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/IntegrityNoninterferenceExtracted.lean::iflows_to_ok"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::ifc_integrity::imeet"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/IntegrityNoninterferenceExtracted.lean::imeet_ok"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::ifc_integrity::irank"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/IntegrityNoninterferenceExtracted.lean::irank_adv"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::ifc_integrity::irun_step"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/IntegrityNoninterferenceExtracted.lean::irun_step_ok"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::mediation::med_idle"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/MediationScopeExtracted.lean::no_sink_reachable_without_discharge"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::mediation::med_step"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/MediationScopeExtracted.lean::effect_requires_held"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::mediation::opcode"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/MediationScopeExtracted.lean::opcode_eq_iff"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::mediation::scope_admits"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/MediationScopeExtracted.lean::scope_admits_total"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_ifc_kernel::extracted::mediation::sinkcode"
+kind = "lean-extracted"
+artifact = "crates/portcullis-core/lean/MediationScopeExtracted.lean::sinkcode_eq_iff"
+status = "proved"
+
+# --- #2594: the security-kernel functions with no proof artifact -------------------------
+#
+# Each is `missing`, allowlisted against the issue that will discharge it. `missing` may only
+# shrink: the gap count (rows carrying `tracking`) must equal MISSING_CEILING in
+# ci/proof-obligations-ratchet.txt. To discharge a gap, turn its row into the artifact row that
+# proves the function and KEEP `tracking`: the gap is then counted as discharged, the ceiling
+# file is untouched, and deleting a row instead is red.
+#
+# `kernel::ifc::ifc_flow_gate`, on #2594's list, is not here: it already has the kani row above.
+
+[[obligation]]
+function = "portcullis::kernel::Kernel::decide"
+kind = "parity"
+status = "proved"
+artifact = "crates/portcullis/tests/decision_parity.rs::direct_decision_precedence_and_consent"
+tracking = "#3310"
+
+[[obligation]]
+function = "portcullis::kernel::Kernel::decide_term"
+kind = "parity"
+status = "proved"
+artifact = "crates/portcullis/tests/decision_parity.rs::term_preflight_precedes_runtime_checks"
+tracking = "#3310"
+
+[[obligation]]
+function = "portcullis::kernel::Kernel::decide_term_with_flow"
+kind = "parity"
+status = "proved"
+artifact = "crates/portcullis/tests/decision_parity.rs::flow_refusal_precedes_preflight_and_preserves_consent"
+tracking = "#3310"
+
+[[obligation]]
+function = "nucleus_node::pod_authority::PodAuthority::admit_as"
+kind = "parity"
+status = "proved"
+artifact = "crates/nucleus-node/src/pod_authority/tests/admission_parity.rs::admission_matches_slot_and_cost_model"
+tracking = "#3311"
+
+[[obligation]]
+function = "nucleus_tool_proxy::mediation::decide_and_record"
+kind = "parity"
+artifact = "crates/nucleus-tool-proxy/src/mediation.rs::mapped_decision_and_recorded_evidence_agree"
+status = "proved"
+tracking = "#3312"
+
+# #3313: the six scoped preflights share one test. Each is driven through the same four cases
+# (no scope, every other operation in scope, a request above the certificate's ceiling, and the
+# in-scope honest case that mints), so a preflight that binds the wrong operation, or refuses
+# everything, is red.
+
+[[obligation]]
+function = "nucleus_tool_proxy::run_gate::preflight_runbash"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/run_gate.rs::every_scoped_preflight_mints_only_for_its_own_in_scope_operation"
+status = "proved"
+tracking = "#3313"
+
+[[obligation]]
+function = "nucleus_tool_proxy::run_gate::preflight_web"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/run_gate.rs::every_scoped_preflight_mints_only_for_its_own_in_scope_operation"
+status = "proved"
+tracking = "#3313"
+
+[[obligation]]
+function = "nucleus_tool_proxy::run_gate::preflight_fs"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/run_gate.rs::every_scoped_preflight_mints_only_for_its_own_in_scope_operation"
+status = "proved"
+tracking = "#3313"
+
+[[obligation]]
+function = "nucleus_tool_proxy::run_gate::preflight_read_fs"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/run_gate.rs::every_scoped_preflight_mints_only_for_its_own_in_scope_operation"
+status = "proved"
+tracking = "#3313"
+
+[[obligation]]
+function = "nucleus_tool_proxy::run_gate::preflight_grep_fs"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/run_gate.rs::every_scoped_preflight_mints_only_for_its_own_in_scope_operation"
+status = "proved"
+tracking = "#3313"
+
+[[obligation]]
+function = "nucleus_tool_proxy::run_gate::preflight_glob_fs"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/run_gate.rs::every_scoped_preflight_mints_only_for_its_own_in_scope_operation"
+status = "proved"
+tracking = "#3313"
+
+# #3314: the pinned anchor, not the token's own key, is the trust decision (refusal), and an
+# issued certificate verifies against it (admission): one row each.
+[[obligation]]
+function = "nucleus_tool_proxy::pod_cert::resolve_pod_certificate"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/pod_cert.rs::the_embedded_root_key_is_not_the_trust_decision"
+status = "proved"
+tracking = "#3314"
+
+[[obligation]]
+function = "nucleus_tool_proxy::pod_cert::resolve_pod_certificate"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/pod_cert.rs::absent_is_none_and_a_valid_certificate_verifies"
+status = "proved"
+tracking = "#3314"
+
+# Exhaustive over every AuthMethod: exactly SPIFFE mTLS binds an identity.
+[[obligation]]
+function = "nucleus_tool_proxy::pod_cert::delegation_authority"
+kind = "parity"
+artifact = "crates/nucleus-tool-proxy/src/pod_cert.rs::only_spiffe_mtls_carries_delegation_authority"
+status = "proved"
+tracking = "#3314"
+
+# Exercise request bindings and trust anchors against the independent model.
+[[obligation]]
+function = "nucleus_tool_proxy::pod_cert::evaluate_request_cert"
+kind = "parity"
+artifact = "crates/nucleus-tool-proxy/src/pod_cert.rs::request_certificate_matches_binding_and_anchor_model"
+status = "proved"
+tracking = "#3314"
+
+# All 16 input combinations pinned against the precedence table (32 until the
+# approval HMAC tier and its has_approval_pubkeys input were deleted, 2026-11-21).
+[[obligation]]
+function = "nucleus_tool_proxy::auth::select_auth_tier"
+kind = "parity"
+artifact = "crates/nucleus-tool-proxy/src/auth.rs::every_combination_is_pinned"
+status = "proved"
+tracking = "#3315"
+
+[[obligation]]
+function = "nucleus_tool_proxy::session_token::VerifiedSessionToken::verify"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/session_token.rs::verify_admits_only_the_honest_token_for_this_pod"
+status = "proved"
+tracking = "#3316"
+
+[[obligation]]
+function = "nucleus_control_plane_server::auth::verify_jwt_svid"
+kind = "typestate-fault-injection"
+status = "proved"
+tracking = "#3317"
+artifact = "crates/nucleus-control-plane-server/src/auth.rs::small_order_key_is_rejected_by_verify_strict"
+
+[[obligation]]
+function = "nucleus_control_plane_server::routes::require_owner"
+kind = "parity"
+status = "proved"
+artifact = "crates/nucleus-control-plane-server/src/routes.rs::every_job_state_hides_non_owners"
+tracking = "#3317"
+
+[[obligation]]
+function = "nucleus_envelope::verify::verify_bundle"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-envelope/tests/integration.rs::verify_bundle_admits_the_anchored_bundle_and_refuses_each_forgery"
+status = "proved"
+tracking = "#3318"
+
+# Receipt::verify, one row per binding it checks: the signature (an honest key verifies, a
+# small-order forgery does not), the canonical body, and the version the signature covers.
+[[obligation]]
+function = "nucleus_receipt::Receipt::verify"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-receipt/src/lib.rs::small_order_key_is_rejected_by_verify_strict"
+status = "proved"
+tracking = "#3319"
+
+[[obligation]]
+function = "nucleus_receipt::Receipt::verify"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-receipt/src/lib.rs::tampered_session_fails_verify"
+status = "proved"
+tracking = "#3319"
+
+[[obligation]]
+function = "nucleus_receipt::Receipt::verify"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-receipt/src/lib.rs::a_version_other_than_the_signed_one_is_refused"
+status = "proved"
+tracking = "#3319"
+
+[[obligation]]
+function = "nucleus_lineage::verify::verify_chain"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-lineage/tests/verify_chain_refuses_every_break.rs::verify_chain_admits_the_signed_chain_and_refuses_every_break"
+status = "proved"
+tracking = "#3320"
+
+# #3321: an unlogged binding builds no store and the honest pipeline does; one unproven binding
+# federates nothing, its proven sibling included.
+[[obligation]]
+function = "nucleus_trust_registry::federation::build_federation_store"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-trust-registry/tests/enrollment_e2e.rs::neg_store_refuses_binding_absent_from_cosigned_log"
+status = "proved"
+tracking = "#3321"
+
+[[obligation]]
+function = "nucleus_trust_registry::federation::build_federation_store"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-trust-registry/tests/enrollment_e2e.rs::positive_full_pipeline_enrolls_and_validates_svid"
+status = "proved"
+tracking = "#3321"
+
+[[obligation]]
+function = "nucleus_trust_registry::federation::apply_to_store"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-trust-registry/tests/enrollment_e2e.rs::neg_one_unproven_binding_federates_nothing"
+status = "proved"
+tracking = "#3321"
+
+[[obligation]]
+function = "nucleus::command::Executor::spawn_checked"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus/src/tests/command.rs::spawn_checked_refuses_an_unconfined_spawn_and_reverts_a_watched_write"
+status = "proved"
+tracking = "#3322"
+
+# Inject the remount result and check that a failure prevents launch.
+[[obligation]]
+function = "nucleus_guest_init::remount_root_ro"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-guest-init/src/seal_tests.rs::remount_failure_prevents_launch"
+status = "proved"
+tracking = "#3323"
+
+[[obligation]]
+function = "nucleus_node::host_decide::PodPolicy::revoke"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-node/src/host_decide_tests.rs::revoked_policy_refuses_existing_and_replacement_decision_channels"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_tool_proxy::run_gate::preflight_memory_write"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-tool-proxy/src/run_gate.rs::tainted_session_cannot_write_memory"
+status = "proved"
+
+[[obligation]]
+function = "portcullis::lattice::PermissionLattice::delegate_to"
+kind = "typestate-fault-injection"
+artifact = "crates/portcullis/tests/delegation_chain_demo.rs::scenario_3a_budget_cannot_exceed_parent"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_spec::CredentialedEgressSpec::admitted_by"
+kind = "typestate-fault-injection"
+artifact = "crates/nucleus-spec/src/credentialed_egress_fixity_tests.rs::admission_is_whole_struct_equality"
+status = "proved"
+
+[[obligation]]
+function = "nucleus_node_evidence::relying_party::report"
+kind = "parity"
+artifact = "crates/nucleus-node-evidence/tests/parity.rs::every_parity_case_gives_its_status_and_its_golden_report"
+status = "proved"

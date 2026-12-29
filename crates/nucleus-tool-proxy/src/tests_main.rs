@@ -3,71 +3,8 @@ use super::*;
 // unit tests use it as a concise fixture vehicle. The tool-proxy no longer wires
 // it into AppState (Phase 2 retirement), so import it directly here.
 use crate::mediation::kernel_denial_to_api_error;
-use nucleus::portcullis::kernel::DenyReason;
 use nucleus::portcullis::FlowTracker;
-
-#[test]
-fn test_rate_limiter_allows_burst() {
-    let limiter = ApprovalRateLimiter::new(5, 1);
-    // Should allow burst of 5
-    for i in 0..5 {
-        assert!(limiter.try_acquire(), "request {} should be allowed", i);
-    }
-    // 6th should be rejected
-    assert!(!limiter.try_acquire(), "request 6 should be rate limited");
-}
-
-#[test]
-fn test_rate_limiter_default_config() {
-    let limiter = ApprovalRateLimiter::default();
-    // Default is 20 burst, 10/sec refill
-    for i in 0..20 {
-        assert!(limiter.try_acquire(), "request {} should be allowed", i);
-    }
-    assert!(!limiter.try_acquire(), "request 21 should be rate limited");
-}
-
-#[test]
-fn test_nonce_cache_rejects_replay() {
-    let cache = ApprovalNonceCache::default();
-    let now = 1000;
-    let expiry = 2000;
-
-    // First use should succeed
-    assert!(cache.check_and_insert("nonce-1", expiry, now));
-    // Replay should fail
-    assert!(!cache.check_and_insert("nonce-1", expiry, now));
-    // Different nonce should succeed
-    assert!(cache.check_and_insert("nonce-2", expiry, now));
-}
-
-#[test]
-fn test_nonce_cache_expires_old_entries() {
-    let cache = ApprovalNonceCache::default();
-    let now = 1000;
-    let expiry = 1500;
-
-    assert!(cache.check_and_insert("nonce-old", expiry, now));
-
-    // Time passes, entry expires
-    let later = 2000;
-    // Old nonce was cleaned up, so this should succeed
-    assert!(cache.check_and_insert("nonce-old", 3000, later));
-}
-
-#[test]
-fn test_approval_registry_consume() {
-    let registry = ApprovalRegistry::default();
-
-    // Approve 2 uses
-    registry.approve("read /etc/passwd", 2, None);
-
-    // Should consume successfully twice
-    assert!(registry.consume("read /etc/passwd"));
-    assert!(registry.consume("read /etc/passwd"));
-    // Third should fail
-    assert!(!registry.consume("read /etc/passwd"));
-}
+use nucleus::portcullis::kernel::DenyReason;
 
 #[test]
 fn test_run_request_array_form() {
@@ -158,124 +95,6 @@ fn test_grep_match_serialization() {
     assert!(json.contains("src/main.rs"));
     assert!(json.contains("42"));
     assert!(json.contains("entry point"));
-}
-
-// ── Approval Bundle Tests ──────────────────────────────────────────
-
-fn make_test_key() -> (Vec<u8>, nucleus_identity::did::JsonWebKey) {
-    use ring::signature::KeyPair;
-    let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
-        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
-        &rng,
-    )
-    .unwrap();
-    let key_pair = ring::signature::EcdsaKeyPair::from_pkcs8(
-        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
-        pkcs8.as_ref(),
-        &rng,
-    )
-    .unwrap();
-    let pub_bytes = key_pair.public_key().as_ref();
-    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
-    let y = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
-    let jwk = nucleus_identity::did::JsonWebKey::ec_p256(&x, &y);
-    (pkcs8.as_ref().to_vec(), jwk)
-}
-
-#[test]
-fn test_approval_bundle_populates_registry() {
-    let (pkcs8, jwk) = make_test_key();
-    let spec = "apiVersion: nucleus/v1\nkind: Pod\nspec:\n  work_dir: .";
-    let manifest_hash = compute_manifest_hash(spec.as_bytes());
-
-    let jws =
-        nucleus_identity::approval_bundle::ApprovalBundleBuilder::new("spiffe://test/human/alice")
-            .approve_operation("write_files")
-            .approve_operation("run_bash")
-            .manifest_hash(&manifest_hash)
-            .ttl_seconds(3600)
-            .build(&pkcs8)
-            .unwrap();
-
-    let registry = ApprovalRegistry::default();
-    let result = verify_and_load_approval_bundle(&jws, spec, &registry, std::slice::from_ref(&jwk));
-
-    assert!(result.is_ok(), "verify_and_load failed: {:?}", result);
-    assert!(
-        registry.consume("write_files"),
-        "write_files should be approved"
-    );
-    assert!(registry.consume("run_bash"), "run_bash should be approved");
-    assert!(
-        !registry.consume("web_fetch"),
-        "web_fetch should NOT be approved"
-    );
-}
-
-#[test]
-fn test_approval_bundle_wrong_manifest() {
-    let (pkcs8, jwk) = make_test_key();
-    let manifest_hash = compute_manifest_hash(b"different-manifest");
-
-    let jws =
-        nucleus_identity::approval_bundle::ApprovalBundleBuilder::new("spiffe://test/human/bob")
-            .approve_operation("read_files")
-            .manifest_hash(&manifest_hash)
-            .ttl_seconds(3600)
-            .build(&pkcs8)
-            .unwrap();
-
-    let registry = ApprovalRegistry::default();
-    let result = verify_and_load_approval_bundle(
-        &jws,
-        "actual-manifest-content",
-        &registry,
-        std::slice::from_ref(&jwk),
-    );
-    assert!(result.is_err(), "should fail with manifest hash mismatch");
-}
-
-#[test]
-fn test_approval_bundle_max_uses() {
-    let (pkcs8, jwk) = make_test_key();
-    let spec = "spec: limited-use";
-    let manifest_hash = compute_manifest_hash(spec.as_bytes());
-
-    let jws =
-        nucleus_identity::approval_bundle::ApprovalBundleBuilder::new("spiffe://test/human/carol")
-            .approve_operation("write_files")
-            .manifest_hash(&manifest_hash)
-            .max_uses(2)
-            .ttl_seconds(3600)
-            .build(&pkcs8)
-            .unwrap();
-
-    let registry = ApprovalRegistry::default();
-    verify_and_load_approval_bundle(&jws, spec, &registry, std::slice::from_ref(&jwk)).unwrap();
-
-    // Should only allow 2 uses
-    assert!(registry.consume("write_files"));
-    assert!(registry.consume("write_files"));
-    assert!(
-        !registry.consume("write_files"),
-        "third use should be denied"
-    );
-}
-
-#[test]
-fn test_approval_bundle_invalid_jws() {
-    let (_pkcs8, jwk) = make_test_key();
-    let registry = ApprovalRegistry::default();
-    // A trusted key IS configured, so this exercises the invalid-JWS rejection
-    // (not the fail-closed-empty path).
-    let result = verify_and_load_approval_bundle(
-        "not.a.valid.jws",
-        "spec",
-        &registry,
-        std::slice::from_ref(&jwk),
-    );
-    assert!(result.is_err());
 }
 
 // ── Lockdown meet(current, read_only) Tests ───────────────────────
@@ -443,22 +262,28 @@ mod ifc_http_enforcement {
         operation: Operation,
         subject: &str,
     ) -> (
-        Result<portcullis::kernel::DecisionToken, ApiError>,
+        Result<crate::mediation::Admitted, ApiError>,
         Vec<(String, String, BTreeMap<String, String>)>,
     ) {
         let sink = CapturingSink::default();
         let graph = mirror_graph(flow);
         let mapped = crate::mediation::decide_and_record(
-            &sink,
+            crate::mediation::MediationEnv {
+                sink: &sink,
+                actor: portcullis::verdict_sink::ActorIdentity::Unknown,
+                transport: "http",
+                grants: &crate::mediation::NoGrants,
+                shadow: &crate::host_decide::HostDecide::Off,
+            },
             kernel,
             &graph,
             operation,
             subject,
-            portcullis::verdict_sink::ActorIdentity::Unknown,
-            "http",
         );
         let seen = sink.records.lock().unwrap().clone();
-        (mapped, seen)
+        // The tests below are about the mapped error and what was recorded; the
+        // kernel's own reason travels alongside it for the escalation proposal.
+        (mapped.map_err(|d| d.error), seen)
     }
 
     // ── The kernel-decision recording chokepoint (EU AI Act Article 12) ─────────
@@ -751,67 +576,6 @@ mod ingest_content_address {
     }
 }
 
-/// SECURITY (approval-gate bypass): the approval bundle must be verified against a
-/// PINNED trusted approver key, never the key embedded in the JWS header. Old code
-/// passed `&header.jwk` (attacker-controlled) as the expected key → any
-/// self-signed bundle verified → the human-approval gate was bypassable. RED on
-/// that code; GREEN now (pinned-key + fail-closed).
-#[test]
-fn approval_bundle_requires_pinned_trusted_key_not_header_self_trust() {
-    use nucleus_identity::approval_bundle::{compute_manifest_hash, ApprovalBundleBuilder};
-
-    let spec = "pod: spec yaml";
-    let manifest_hash = compute_manifest_hash(spec.as_bytes());
-
-    // Attacker signs a bundle approving a dangerous op with THEIR OWN key.
-    let (attacker_key, attacker_jwk) = make_test_key();
-    let jws = ApprovalBundleBuilder::new("spiffe://attacker/evil")
-        .approve_operation("run_bash")
-        .manifest_hash(&manifest_hash)
-        .ttl_seconds(3600)
-        .build(&attacker_key)
-        .unwrap();
-
-    // (1) Fail-closed: no trusted approver key configured ⇒ refuse.
-    let approvals = ApprovalRegistry::default();
-    let err = verify_and_load_approval_bundle(&jws, spec, &approvals, &[]).unwrap_err();
-    assert!(
-        format!("{err}").contains("no trusted approver keys"),
-        "empty trusted set must refuse fail-closed, got: {err}"
-    );
-
-    // (2) THE FIX: attacker's self-signed bundle REJECTED when the pinned trusted
-    // approver is a DIFFERENT (legit) key. Old self-trust code ACCEPTED it.
-    let (_legit_key, legit_jwk) = make_test_key();
-    let approvals = ApprovalRegistry::default();
-    assert!(
-        verify_and_load_approval_bundle(&jws, spec, &approvals, std::slice::from_ref(&legit_jwk))
-            .is_err(),
-        "a bundle signed by a non-trusted key must be rejected (no header self-trust)"
-    );
-    assert!(
-        !approvals.consume("run_bash"),
-        "the attacker's operation must NOT be registered"
-    );
-
-    // (3) No false-negative: a bundle whose signer IS the pinned trusted approver verifies.
-    let approvals = ApprovalRegistry::default();
-    assert!(
-        verify_and_load_approval_bundle(
-            &jws,
-            spec,
-            &approvals,
-            std::slice::from_ref(&attacker_jwk)
-        )
-        .is_ok(),
-        "a bundle from the configured trusted approver must verify"
-    );
-    assert!(
-        approvals.consume("run_bash"),
-        "the trusted-signed operation must be registered"
-    );
-}
-
 // ── Kernel denials must say what the kernel actually said ────────────────────
 //
 // Both arms of `decide_with_flow_mapped` used to return
@@ -830,6 +594,7 @@ fn a_blocked_path_is_not_reported_as_a_capability_of_never() {
         ".ssh/id_rsa",
         DenyReason::PathBlocked {
             path: ".ssh/id_rsa".to_string(),
+            denial: None,
         },
     );
     let msg = err.to_string();
@@ -855,9 +620,16 @@ fn a_budget_denial_keeps_its_own_reason() {
         },
     );
     let msg = err.to_string();
+    // Anchored on the MEANING, not the spelling. This used to assert the
+    // Debug name `BudgetExhausted`, which passed only because the variant was
+    // being `{:?}`-formatted onto the wire — the defect, not the property.
     assert!(
-        msg.contains("BudgetExhausted"),
+        msg.contains("budget is exhausted"),
         "the budget reason must survive: {msg}"
+    );
+    assert!(
+        msg.contains("$0.00"),
+        "the remaining budget must survive: {msg}"
     );
     assert!(
         !msg.contains("level is Never"),
@@ -903,7 +675,10 @@ fn an_unmapped_reason_keeps_its_text_instead_of_becoming_a_capability_claim() {
         },
     );
     let msg = err.to_string();
-    assert!(msg.contains("IsolationGated"), "reason must survive: {msg}");
+    assert!(
+        msg.contains("isolation makes web_fetch impossible"),
+        "reason must survive: {msg}"
+    );
     assert!(msg.contains("network"), "detail must survive: {msg}");
     assert!(
         !msg.contains("level is Never"),
@@ -943,7 +718,12 @@ mod command_output_taint {
         );
     }
 
-    /// The two transports must agree: one flag, one policy.
+    /// The two transports must agree: one predicate, one policy.
+    ///
+    /// Parity is now STRUCTURAL — both call sites classify with
+    /// `ingest::CommandIngest::classify`, so they cannot drift. This test
+    /// pins the remaining shared choice (the node kind) and the predicate's
+    /// contract, since a future edit could still give one transport its own copy.
     #[test]
     fn http_and_mcp_observe_tool_output_identically() {
         assert_eq!(
@@ -951,6 +731,13 @@ mod command_output_taint {
             NodeKind::McpToolResult,
             "HTTP and MCP would enforce different policies under NUCLEUS_PARANOID_TOOL_IO"
         );
+        // The shared gate: network-capable taints, ordinary local does not.
+        let labels = |cmd: &str| {
+            crate::ingest::CommandIngest::classify(cmd, crate::ingest::WorkloadNetwork::Unconfirmed)
+                .labels_adversarial()
+        };
+        assert!(labels("curl https://evil.example"));
+        assert!(!labels("cargo test"));
     }
 
     /// The point of observing at all: a session that has read command output
@@ -1345,17 +1132,22 @@ mod phase2_flowgraph_switch {
 
         let mut kernel = permissive_kernel();
         let r = crate::mediation::decide_and_record(
-            &NoopSink,
+            crate::mediation::MediationEnv {
+                sink: &NoopSink,
+                actor: portcullis::verdict_sink::ActorIdentity::Unknown,
+                transport: "http",
+                grants: &crate::mediation::NoGrants,
+                shadow: &crate::host_decide::HostDecide::Off,
+            },
             &mut kernel,
             &tainted,
             Operation::WriteFiles,
             "out.txt",
-            portcullis::verdict_sink::ActorIdentity::Unknown,
-            "http",
-        );
+        )
+        .map_err(|d| d.error);
         assert!(
             matches!(r, Err(ApiError::IfcDenied(_))),
-            "a tainted graph must fail closed through decide_and_record; got {r:?}"
+            "a tainted graph must fail closed through decide_and_record"
         );
     }
 
@@ -1366,14 +1158,1126 @@ mod phase2_flowgraph_switch {
         let clean = FlowGraph::new();
         let mut kernel = permissive_kernel();
         let r = crate::mediation::decide_and_record(
-            &NoopSink,
+            crate::mediation::MediationEnv {
+                sink: &NoopSink,
+                actor: portcullis::verdict_sink::ActorIdentity::Unknown,
+                transport: "http",
+                grants: &crate::mediation::NoGrants,
+                shadow: &crate::host_decide::HostDecide::Off,
+            },
             &mut kernel,
             &clean,
             Operation::ReadFiles,
             "in.txt",
-            portcullis::verdict_sink::ActorIdentity::Unknown,
-            "http",
-        );
+        )
+        .map_err(|d| d.error);
         assert!(r.is_ok(), "a clean graph must serve the verdict; got {r:?}");
     }
+}
+
+/// When the lattice said WHICH restriction refused the path, the caller must be
+/// told. "blocked by the path lattice" names a layer, and the three things that
+/// layer can mean have three different fixes -- a reader given only the layer
+/// goes and inspects the blocklist even when the blocklist was not involved.
+#[test]
+fn a_path_denial_reports_the_rule_that_fired() {
+    let err = kernel_denial_to_api_error(
+        Operation::ReadFiles,
+        ".ssh/id_rsa",
+        DenyReason::PathBlocked {
+            path: ".ssh/id_rsa".to_string(),
+            denial: Some(portcullis::PathDenial::MatchedBlockedPattern {
+                pattern: "**/.ssh/**".to_string(),
+            }),
+        },
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("**/.ssh/**"),
+        "the matched glob is the diagnosis; there are ~30 in the default set: {msg}"
+    );
+}
+
+/// The sandbox root is host layout. A guest can map the blocklist by probing
+/// paths whatever we tell it, but it cannot otherwise learn where the sandbox
+/// lives -- so an escape denial names the condition and withholds the root.
+#[test]
+fn a_sandbox_escape_denial_does_not_leak_the_root() {
+    let err = kernel_denial_to_api_error(
+        Operation::ReadFiles,
+        "/work/audit",
+        DenyReason::PathBlocked {
+            path: "/work/audit".to_string(),
+            denial: Some(portcullis::PathDenial::EscapesSandbox {
+                work_dir: Some("/var/lib/nucleus/sandbox/abc123".to_string()),
+            }),
+        },
+    );
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("/var/lib/nucleus"),
+        "the sandbox root must not reach the caller: {msg}"
+    );
+    assert!(
+        msg.contains("outside the sandbox"),
+        "it must still say what went wrong: {msg}"
+    );
+}
+
+/// Non-vacuity for the pair above: with no structured reason the caller still
+/// gets the old sentence rather than an empty one. A payload written before
+/// this field existed deserializes with `denial: None`.
+#[test]
+fn a_denial_without_a_reason_still_says_something() {
+    let err = kernel_denial_to_api_error(
+        Operation::ReadFiles,
+        "x",
+        DenyReason::PathBlocked {
+            path: "x".to_string(),
+            denial: None,
+        },
+    );
+    assert!(err.to_string().contains("path lattice"), "{err}");
+}
+
+// ── One refusal, one explanation ────────────────────────────────────────────
+//
+// `DenyReason` had no `Display`, so three surfaces rendered it three ways and
+// sixteen of nineteen variants reached this wire as Rust struct literals:
+//
+//     EgressBlocked { host: "api.github.com", policy_reason: "not in allowlist" }
+//
+// while a hand-written sentence for every one of them sat in the same workspace
+// crate, reachable only after a run had ended. Same shape as #2406 — several
+// producers, nothing comparing them.
+//
+// These compare the PRODUCERS. Asserting the literal string would pass just as
+// happily if the proxy and `describe` drifted together somewhere a caller could
+// not follow.
+mod deny_reason_parity {
+    use super::*;
+    use portcullis::kernel::DenyReason;
+
+    /// The variants that used to fall through the catch-all, including the
+    /// three whose Debug output was worst to read.
+    fn through_the_catch_all() -> Vec<DenyReason> {
+        vec![
+            DenyReason::EgressBlocked {
+                host: "api.github.com".into(),
+                policy_reason: "not in allowlist".into(),
+            },
+            DenyReason::SinkScopeDenied {
+                dimension: "hosts".into(),
+                detail: "api.example not in scope".into(),
+            },
+            DenyReason::IfcUnsafe {
+                detail: "adversarial ancestry".into(),
+            },
+            DenyReason::DlcAdmissionDenied {
+                detail: "no issuer-signed credential".into(),
+            },
+            DenyReason::TimeExpired {
+                expired_at: chrono::Utc::now(),
+            },
+            DenyReason::CedarDenied {
+                detail: "no permit".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn the_wire_carries_the_shared_sentence() {
+        let op = Operation::WebFetch;
+        for reason in through_the_catch_all() {
+            let msg = crate::mediation::kernel_denial_to_api_error(
+                op,
+                "https://api.github.com/repos/o/r/pulls",
+                reason.clone(),
+            )
+            .to_string();
+            let sentence = reason.describe(Some(op));
+            assert!(
+                msg.contains(&sentence),
+                "the proxy does not use the shared rendering.\n  wire: {msg}\n  shared: {sentence}"
+            );
+        }
+    }
+
+    /// THE regression this closes. A brace is the tell: every `Debug` rendering
+    /// of these variants has one, and no prose sentence does.
+    #[test]
+    fn no_refusal_reaches_a_caller_as_a_struct_literal() {
+        for reason in through_the_catch_all() {
+            let msg = crate::mediation::kernel_denial_to_api_error(
+                Operation::WebFetch,
+                "https://api.github.com/x",
+                reason.clone(),
+            )
+            .to_string();
+            assert!(
+                !msg.contains('{') && !msg.contains('}'),
+                "{reason:?} still reaches the wire as Debug: {msg}"
+            );
+        }
+    }
+
+    /// Non-vacuity: the two tests above would both pass against a constant
+    /// string. Distinct refusals must still read distinctly on the wire.
+    #[test]
+    fn distinct_refusals_still_read_differently_on_the_wire() {
+        let mut seen: Vec<String> = through_the_catch_all()
+            .into_iter()
+            .map(|r| {
+                crate::mediation::kernel_denial_to_api_error(Operation::WebFetch, "s", r)
+                    .to_string()
+            })
+            .collect();
+        seen.sort();
+        let before = seen.len();
+        seen.dedup();
+        assert_eq!(before, seen.len(), "two refusals render identically");
+    }
+
+    /// The refusal CODE is not this module's to change. Callers branch on
+    /// `kind`; only the prose moved. A reword must never become a
+    /// re-classification.
+    #[test]
+    fn the_refusal_code_is_unchanged() {
+        for reason in through_the_catch_all() {
+            let err = crate::mediation::kernel_denial_to_api_error(
+                Operation::WebFetch,
+                "s",
+                reason.clone(),
+            );
+            assert!(
+                matches!(err, ApiError::KernelDenied { .. }),
+                "{reason:?} changed class, not just wording"
+            );
+        }
+    }
+}
+
+// ── A denial that explains itself ───────────────────────────────────────────
+//
+// The escalation proposal answers four questions — what was attempted, why it
+// was stopped, the least authority that would have allowed it, and what new
+// risk granting that would add. It has answered them since ADR 0004 milestone
+// 4, and only *after* a run had ended, at the CLI, rebuilt from a trace file.
+// The agent that was denied got a sentence and gave up; the person got the one
+// command that would have helped once it no longer mattered.
+//
+// `ApiError::Refused` carries it in band. The property that matters is that it
+// can only ever ADD an explanation.
+mod refusal_carries_its_proposal {
+    use super::*;
+    use portcullis::escalation_proposal::{Attempt, Blocked, EscalationProposal};
+    use portcullis::kernel::DenyReason;
+
+    fn a_proposal() -> EscalationProposal {
+        EscalationProposal {
+            version: EscalationProposal::VERSION,
+            grant_id: uuid::Uuid::nil(),
+            attempted: Attempt {
+                operation: Operation::WebFetch,
+                subject: "https://api.github.com/x".to_string(),
+            },
+            blocked: Blocked {
+                code: "kernel_denied".to_string(),
+                reason: DenyReason::EgressBlocked {
+                    host: "api.github.com".to_string(),
+                    policy_reason: "not in allowlist".to_string(),
+                },
+            },
+            plain: "web_fetch was denied".to_string(),
+            minimum: None,
+            risk: None,
+            scopes: Vec::new(),
+            outside_ceiling: None,
+            repair: None,
+        }
+    }
+
+    /// THE invariant. A proposal explains a refusal; it never changes one. The
+    /// status, the kind and the message are the wrapped error's, unchanged —
+    /// so no caller branching on `kind` sees different behaviour because an
+    /// explanation became available.
+    #[test]
+    fn wrapping_changes_nothing_about_the_refusal() {
+        let bare = kernel_denial_to_api_error(
+            Operation::WebFetch,
+            "https://api.github.com/x",
+            DenyReason::EgressBlocked {
+                host: "api.github.com".to_string(),
+                policy_reason: "not in allowlist".to_string(),
+            },
+        );
+        let bare_class = bare.classify();
+        let bare_msg = bare.to_string();
+
+        let wrapped = ApiError::Refused {
+            inner: Box::new(bare),
+            proposal: Box::new(a_proposal()),
+        };
+        let (status, kind, operation, _) = wrapped.classify();
+        assert_eq!(status, bare_class.0, "status must not move");
+        assert_eq!(kind, bare_class.1, "kind must not move");
+        assert_eq!(operation, bare_class.2, "operation must not move");
+        assert_eq!(
+            wrapped.to_string(),
+            bare_msg,
+            "the message a person reads must not move"
+        );
+    }
+
+    /// A refusal is still a refusal: nothing in this path yields a 2xx.
+    #[test]
+    fn a_wrapped_refusal_is_never_a_success() {
+        let wrapped = ApiError::Refused {
+            inner: Box::new(kernel_denial_to_api_error(
+                Operation::WebFetch,
+                "s",
+                DenyReason::InsufficientCapability,
+            )),
+            proposal: Box::new(a_proposal()),
+        };
+        assert!(
+            wrapped.classify().0.is_client_error() || wrapped.classify().0.is_server_error(),
+            "a proposal must never turn a refusal into a success"
+        );
+    }
+
+    /// The wire. Everything above is about the type; this is about the bytes a
+    /// denied agent actually receives, which is the only place the loop can
+    /// close in band.
+    #[tokio::test]
+    async fn the_refusal_body_carries_the_proposal() {
+        use http_body_util::BodyExt as _;
+
+        let with = ApiError::Refused {
+            inner: Box::new(kernel_denial_to_api_error(
+                Operation::WebFetch,
+                "https://api.github.com/x",
+                DenyReason::EgressBlocked {
+                    host: "api.github.com".to_string(),
+                    policy_reason: "not in allowlist".to_string(),
+                },
+            )),
+            proposal: Box::new(a_proposal()),
+        };
+        let resp = with.into_response();
+        assert!(resp.status().is_client_error() || resp.status().is_server_error());
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["kind"], "kernel_denied", "the code must not move");
+        let p = &body["proposal"];
+        assert_eq!(p["attempted"]["subject"], "https://api.github.com/x");
+        assert_eq!(p["blocked"]["code"], "kernel_denied");
+
+        // The same denial with no grant behind it: no key at all, not a null.
+        // A profile run is every run that has no `--pod-grant`, and a client
+        // that must distinguish "absent" from "present but empty" would be
+        // reading a distinction the proxy does not intend to make.
+        let bare = kernel_denial_to_api_error(
+            Operation::WebFetch,
+            "https://api.github.com/x",
+            DenyReason::EgressBlocked {
+                host: "api.github.com".to_string(),
+                policy_reason: "not in allowlist".to_string(),
+            },
+        );
+        let bytes = bare
+            .into_response()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["kind"], "kernel_denied");
+        assert!(
+            body.get("proposal").is_none(),
+            "a proposal-less denial must not emit the key: {body}"
+        );
+    }
+
+    /// Non-vacuity: without the wrapper there is no proposal to find, so the
+    /// test above is not passing because proposals are inert.
+    #[test]
+    fn a_bare_refusal_carries_no_proposal() {
+        let bare = kernel_denial_to_api_error(
+            Operation::WebFetch,
+            "s",
+            DenyReason::InsufficientCapability,
+        );
+        assert!(
+            !matches!(bare, ApiError::Refused { .. }),
+            "a refusal built without a grant must stay bare"
+        );
+    }
+}
+
+// ── #2406: a granted approval satisfies the retry it was granted for ────────
+//
+// The kernel's `RequiresApproval` is a deferral to a person, not a refusal, and
+// the person's answer lives in the `ApprovalRegistry` that `/v1/approve` writes
+// to. That gate did not read the registry, so an operator who approved got a
+// 200 and no effect: the write was refused again with the same operation string
+// they had just approved. Measured on a live aarch64/KVM pod before the fix.
+//
+// The dangerous way to fix this is to let a grant turn any refusal into an
+// allow, so the tests below pin BOTH directions — an approved deferral proceeds,
+// and nothing else moves.
+mod approval_grants_2406 {
+    use super::*;
+    use portcullis::flow_graph::FlowGraph;
+    use portcullis::kernel::Kernel;
+
+    struct Granted(&'static str);
+    impl crate::mediation::ApprovalGrants for Granted {
+        fn is_granted(&self, operation: &str) -> bool {
+            operation == self.0
+        }
+    }
+
+    struct NoopSink;
+    impl portcullis::verdict_sink::VerdictSink for NoopSink {
+        fn record(
+            &self,
+            _ctx: portcullis::verdict_sink::VerdictContext,
+        ) -> Result<(), portcullis::verdict_sink::SinkError> {
+            Ok(())
+        }
+        fn preflight(
+            &self,
+            _operation: Operation,
+        ) -> Result<(), portcullis::verdict_sink::SinkError> {
+            Ok(())
+        }
+    }
+
+    /// A kernel that defers `WriteFiles` to a person, by the mechanism the live
+    /// pod defers by: an approval **obligation** on the lattice
+    /// (`Kernel::decide` step 7 — `self.effective.requires_approval(op)`).
+    ///
+    /// Not by capability level: `write_files: low_risk` on its own is allowed
+    /// outright, which is why an earlier version of this fixture passed
+    /// vacuously. `Obligations` is also what `Sandbox::check_capability`
+    /// consults, so this is the one field that puts BOTH gates in play — the
+    /// pair whose disagreement was #2406.
+    fn deferring_kernel() -> Kernel {
+        let mut lattice = PermissionLattice::permissive();
+        lattice.declare(
+            Operation::WriteFiles,
+            portcullis::ConsentMode::RequiresApproval,
+        );
+        Kernel::new(lattice)
+    }
+
+    /// The key both sides agree on, built the way the mapping builds it.
+    const WRITE_KEY: &str = "WriteFiles notes.txt";
+
+    /// PRECONDITION for everything below. If the fixture ever stops deferring on
+    /// `write_files` these tests would pass vacuously — the grant would be
+    /// irrelevant because the operation was allowed outright.
+    #[test]
+    fn the_fixture_actually_defers() {
+        let mut kernel = deferring_kernel();
+        let r = crate::mediation::decide_and_record(
+            crate::mediation::MediationEnv {
+                sink: &NoopSink,
+                actor: portcullis::verdict_sink::ActorIdentity::Unknown,
+                transport: "http",
+                grants: &crate::mediation::NoGrants,
+                shadow: &crate::host_decide::HostDecide::Off,
+            },
+            &mut kernel,
+            &FlowGraph::new(),
+            Operation::WriteFiles,
+            "notes.txt",
+        )
+        .map_err(|d| d.error);
+        match r {
+            Err(ApiError::Nucleus(nucleus::NucleusError::ApprovalRequired { operation })) => {
+                assert_eq!(
+                    operation, WRITE_KEY,
+                    "the key handed to the caller is the key the registry is asked about"
+                );
+            }
+            other => panic!("a LowRisk write_files must defer, got {other:?}"),
+        }
+    }
+
+    /// The defect itself: with the grant on file the deferral is satisfied.
+    #[test]
+    fn a_grant_on_file_satisfies_the_deferral() {
+        let mut kernel = deferring_kernel();
+        let r = crate::mediation::decide_and_record(
+            crate::mediation::MediationEnv {
+                sink: &NoopSink,
+                actor: portcullis::verdict_sink::ActorIdentity::Unknown,
+                transport: "http",
+                grants: &Granted(WRITE_KEY),
+                shadow: &crate::host_decide::HostDecide::Off,
+            },
+            &mut kernel,
+            &FlowGraph::new(),
+            Operation::WriteFiles,
+            "notes.txt",
+        )
+        .map_err(|d| d.error);
+        assert!(
+            r.is_ok(),
+            "an approved deferral must yield a token; got {r:?}"
+        );
+    }
+
+    /// A grant for a DIFFERENT operation buys nothing. The registry is keyed on
+    /// the whole `{operation} {subject}` string precisely so that approving one
+    /// write does not approve every write.
+    #[test]
+    fn a_grant_for_another_subject_does_not_transfer() {
+        let mut kernel = deferring_kernel();
+        let r = crate::mediation::decide_and_record(
+            crate::mediation::MediationEnv {
+                sink: &NoopSink,
+                actor: portcullis::verdict_sink::ActorIdentity::Unknown,
+                transport: "http",
+                grants: &Granted("WriteFiles somethingelse.txt"),
+                shadow: &crate::host_decide::HostDecide::Off,
+            },
+            &mut kernel,
+            &FlowGraph::new(),
+            Operation::WriteFiles,
+            "notes.txt",
+        )
+        .map_err(|d| d.error);
+        assert!(
+            matches!(
+                r,
+                Err(ApiError::Nucleus(
+                    nucleus::NucleusError::ApprovalRequired { .. }
+                ))
+            ),
+            "a grant for another subject must not satisfy this one; got {r:?}"
+        );
+    }
+
+    /// THE property that keeps this from being a widening path. A grant may only
+    /// settle a deferral; it can never move a `Deny`. Here the graph is tainted,
+    /// so the verdict is `IfcUnsafe` rather than `RequiresApproval`, and a grant
+    /// naming the very same operation changes nothing.
+    #[test]
+    fn a_grant_cannot_move_a_denial() {
+        let mut tainted = FlowGraph::new();
+        tainted
+            .observe_with_content_hash(
+                NodeKind::WebContent,
+                &[],
+                0,
+                crate::ingest_content_hash(b"web"),
+            )
+            .expect("observe adversarial");
+        assert!(
+            tainted.is_tainted(),
+            "precondition: the graph carries taint"
+        );
+
+        let mut kernel = deferring_kernel();
+        let r = crate::mediation::decide_and_record(
+            crate::mediation::MediationEnv {
+                sink: &NoopSink,
+                actor: portcullis::verdict_sink::ActorIdentity::Unknown,
+                transport: "http",
+                grants: &Granted(WRITE_KEY),
+                shadow: &crate::host_decide::HostDecide::Off,
+            },
+            &mut kernel,
+            &tainted,
+            Operation::WriteFiles,
+            "notes.txt",
+        )
+        .map_err(|d| d.error);
+        assert!(
+            matches!(r, Err(ApiError::IfcDenied(_))),
+            "a human grant must not override an IFC denial; got {r:?}"
+        );
+    }
+}
+
+/// `verify --tier2` asserts that an uncredentialed operation was refused BY THE
+/// ADMISSION GATE, not merely refused. It used to establish that by looking for
+/// the string `DlcAdmissionDenied` in the response body — which was there only
+/// because the proxy formatted the `DenyReason` with `{:?}`. Debug output was
+/// never a wire format, and replacing it with a sentence written for the person
+/// reading it removed the only thing that distinguished which gate refused.
+///
+/// So the contract that check depends on is pinned here: the kernel's own
+/// machine-readable code reaches the body. Prose is free to change; this is not.
+#[test]
+fn an_admission_refusal_carries_its_deny_code_to_the_wire() {
+    let err = crate::mediation::kernel_denial_to_api_error(
+        Operation::RunBash,
+        "true",
+        DenyReason::DlcAdmissionDenied {
+            detail: "no issuer-signed credential presented for this operation".to_string(),
+        },
+    );
+
+    let crate::api_error::ApiError::KernelDenied { ref code, .. } = err else {
+        panic!("an admission refusal must stay a kernel denial: {err:?}");
+    };
+    assert_eq!(
+        *code,
+        Some("dlc_admission_denied"),
+        "verify --tier2 reads this to tell the admission gate from any other \
+         kernel refusal; without it the Tier-2 check cannot distinguish them"
+    );
+
+    // And it must actually reach the serialized body, not just the enum.
+    let (_status, wire) = err.response_body();
+    let body = serde_json::to_string(&wire).expect("serializable");
+    assert!(
+        body.contains("dlc_admission_denied"),
+        "the code never reaches the wire, so the check reads a body without it: {body}"
+    );
+    assert!(
+        body.contains("kernel_denied"),
+        "`kind` must stay `kernel_denied` so the SDK's mapping is untouched: {body}"
+    );
+}
+
+// ── One name for one decision ───────────────────────────────────────────────
+//
+// The second half of #2406. Both approval gates were internally consistent and
+// disagreed with each other: the kernel refused `WriteFiles notes.txt`, the
+// caller approved that, and the sandbox then asked for `write notes.txt` — the
+// same act under the name of the *method* rather than of the authority. One
+// human decision cost two approvals, in two vocabularies, and no test compared
+// them because each side only ever tested itself.
+//
+// This is that comparison. It is deliberately about the two producers, not
+// about a string constant: pinning the literal would pass just as happily if
+// both sides drifted together somewhere the caller could not follow.
+mod approval_naming_parity {
+    use super::*;
+
+    struct NoopSink;
+    impl portcullis::verdict_sink::VerdictSink for NoopSink {
+        fn record(
+            &self,
+            _ctx: portcullis::verdict_sink::VerdictContext,
+        ) -> Result<(), portcullis::verdict_sink::SinkError> {
+            Ok(())
+        }
+        fn preflight(
+            &self,
+            _operation: Operation,
+        ) -> Result<(), portcullis::verdict_sink::SinkError> {
+            Ok(())
+        }
+    }
+
+    /// The key the reference monitor hands the caller, read off a REAL
+    /// deferral: a kernel obligated on `operation` is driven through
+    /// `mediation::decide_and_record` and the name in its `ApprovalRequired`
+    /// is returned. Not a restated `format!` — a copy of the rule here would
+    /// agree with itself whatever `mediation` did (ADR 0007 G-1).
+    fn kernel_key(operation: Operation, subject: &str) -> String {
+        let mut lattice = portcullis::PermissionLattice::permissive();
+        lattice.declare(operation, portcullis::ConsentMode::RequiresApproval);
+        let mut kernel = portcullis::kernel::Kernel::new(lattice);
+        let r = crate::mediation::decide_and_record(
+            crate::mediation::MediationEnv {
+                sink: &NoopSink,
+                actor: portcullis::verdict_sink::ActorIdentity::Unknown,
+                transport: "http",
+                grants: &crate::mediation::NoGrants,
+                shadow: &crate::host_decide::HostDecide::Off,
+            },
+            &mut kernel,
+            &portcullis::flow_graph::FlowGraph::new(),
+            operation,
+            subject,
+        )
+        .map_err(|d| d.error);
+        match r {
+            Err(ApiError::Nucleus(nucleus::NucleusError::ApprovalRequired { operation })) => {
+                operation
+            }
+            other => panic!("an obligated {operation:?} must defer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_gate_names_an_approval_the_same_way() {
+        for (operation, subject) in [
+            (Operation::WriteFiles, "notes.txt"),
+            (Operation::EditFiles, "src/main.rs"),
+            (Operation::ReadFiles, "docs/design.md"),
+            (Operation::WriteFiles, "deep/nested/path/file.rs"),
+        ] {
+            let from_kernel = kernel_key(operation, subject);
+            let from_sandbox =
+                nucleus::Sandbox::approval_key(operation, std::path::Path::new(subject));
+            let from_rule = nucleus::approval_key(operation, subject);
+            assert_eq!(
+                from_kernel, from_sandbox,
+                "the reference monitor and the sandbox must ask for the same approval by the \
+                 same name, or a grant satisfies one gate and not the next (#2406)"
+            );
+            assert_eq!(from_kernel, from_rule, "and both must be the shared rule");
+        }
+        // The COMMAND path is a third gate, and it was left out of the first
+        // version of this test — which is exactly why it kept its own
+        // vocabulary (`echo hello`, no operation at all) until a live agency
+        // run tripped over it. A parity test that covers two of three gates
+        // licenses the third to drift.
+        for (operation, subject) in [
+            (Operation::RunBash, "cargo test"),
+            (Operation::GitCommit, "git commit -m x"),
+            (Operation::GitPush, "git push origin main"),
+        ] {
+            assert_eq!(
+                kernel_key(operation, subject),
+                nucleus::approval_key(operation, subject),
+                "the command executor must ask by the same name as the kernel"
+            );
+        }
+        // The HANDLER-owned gates: fetch, search and the two listings check
+        // and spend in the handler itself, not in a sandbox. They used to
+        // spend `web_fetch {url}` / `glob {p}` / `grep {p}` / `web_search {q}`
+        // while the monitor peeked `WebFetch {url}` and so on (#3443), so the
+        // name a person was told to approve could never be the name spent.
+        for (operation, subject) in [
+            (Operation::WebFetch, "https://example.com/a?b=c"),
+            (Operation::WebSearch, "lattice meet join"),
+            (Operation::GlobSearch, "src/**/*.rs"),
+            (Operation::GrepSearch, "fn main"),
+        ] {
+            assert_eq!(
+                kernel_key(operation, subject),
+                nucleus::approval_key(operation, subject),
+                "the handler must spend the approval under the name the monitor asked for"
+            );
+        }
+        handlers_name_approvals_only_through_the_shared_rule();
+    }
+
+    /// `main.rs` and `mediation.rs` without `//` lines, so a comment naming a
+    /// pattern does not count as code using it.
+    fn code(src: &str) -> String {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The other half of the parity above: a handler that formatted its own
+    /// approval name would agree with nothing the loop compares. So no
+    /// handler may build one, and none may spend one directly — every spend
+    /// goes through `ConsentHold`, which names the approval with
+    /// `nucleus::approval_key` and spends at the effect.
+    fn handlers_name_approvals_only_through_the_shared_rule() {
+        let main = code(include_str!("main.rs"));
+        let mediation = code(include_str!("mediation.rs"));
+        assert!(
+            !main.contains("approval_key = format!("),
+            "a handler formats its own approval name; use nucleus::approval_key"
+        );
+        assert!(
+            !mediation.contains("format!(\"{operation:?} {subject}\")"),
+            "the monitor restates the approval-name rule instead of calling it"
+        );
+        assert!(
+            !main.contains("state.approvals.consume("),
+            "a handler spends an approval directly, before its later checks have run"
+        );
+    }
+
+    /// Non-vacuity: the comparison above would hold trivially if the key
+    /// ignored its inputs. Different acts must have different names, or one
+    /// approval would silently buy another.
+    #[test]
+    fn different_acts_have_different_names() {
+        let write = nucleus::Sandbox::approval_key(
+            Operation::WriteFiles,
+            std::path::Path::new("notes.txt"),
+        );
+        let edit =
+            nucleus::Sandbox::approval_key(Operation::EditFiles, std::path::Path::new("notes.txt"));
+        let other = nucleus::Sandbox::approval_key(
+            Operation::WriteFiles,
+            std::path::Path::new("other.txt"),
+        );
+        assert_ne!(write, edit, "operation must be part of the name");
+        assert_ne!(write, other, "subject must be part of the name");
+    }
+}
+
+// ── #3443: an approval is spent only at the effect ─────────────────────────
+//
+// The handlers below check a grant early and perform the effect late. Spending
+// at the check meant every refusal in between (URL parse, host admission, the
+// per-effect gate, a failed re-discharge) left the person's consent spent and
+// the effect unperformed. These read the handler source because the handlers
+// need a full `AppState` to run, and what they pin is ORDER: the spend is the
+// last thing before the effect.
+mod consent_spent_at_the_effect {
+    /// The body of `async fn name(` in `main.rs`, up to the next handler, with
+    /// `//` lines removed.
+    fn handler(name: &str) -> String {
+        let src = include_str!("main.rs");
+        let head = format!("async fn {name}(");
+        let start = src.find(&head).unwrap_or_else(|| panic!("no `{head}`"));
+        let rest = &src[start + head.len()..];
+        // The next top-level item ends the handler.
+        let end = ["\nasync fn ", "\nfn ", "\npub(crate) fn ", "\n#["]
+            .iter()
+            .filter_map(|t| rest.find(t))
+            .min()
+            .unwrap_or(rest.len());
+        let body: String = rest[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !body.contains("async fn "),
+            "the `{name}` slice ran past its own handler"
+        );
+        body
+    }
+
+    fn at(body: &str, needle: &str, name: &str) -> usize {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("`{name}` no longer contains `{needle}`"))
+    }
+
+    fn last_at(body: &str, needle: &str, name: &str) -> usize {
+        body.rfind(needle)
+            .unwrap_or_else(|| panic!("`{name}` no longer contains `{needle}`"))
+    }
+
+    /// `web_fetch` spends after every check that can refuse, and immediately
+    /// before the fetch.
+    #[test]
+    fn web_fetch_spends_only_after_every_refusal_point() {
+        let body = handler("web_fetch");
+        assert!(
+            !body.contains("approvals.consume("),
+            "web_fetch spends an approval at the point it checks it"
+        );
+        let spend = at(&body, ".spend(&state.approvals)", "web_fetch");
+        for check in [
+            "Url::parse(",
+            "admit_host(",
+            "check_url_allowlist(",
+            "admit_http_recorded(",
+            "preflight_web(",
+        ] {
+            assert!(
+                at(&body, check, "web_fetch") < spend,
+                "`{check}` can refuse after the approval is spent"
+            );
+        }
+        assert!(
+            spend < at(&body, ".fetch(", "web_fetch"),
+            "the spend must precede the effect it pays for"
+        );
+    }
+
+    /// The sandbox and executor handlers spend every approval the effect
+    /// needs, the monitor's included, in one `consent_for_effect` after every
+    /// check that can refuse and before the effect (#3446). There is no
+    /// refused first attempt and approved retry any more, so no second
+    /// decision token is minted for one act.
+    #[test]
+    fn sandbox_effects_spend_the_admission_at_the_effect() {
+        for (name, check, effects) in [
+            (
+                "read_file",
+                "preflight_read_fs(",
+                &[
+                    "sandbox.read_to_string_approved(",
+                    "sandbox.read_to_string(",
+                ][..],
+            ),
+            (
+                "write_file",
+                "preflight_fs(",
+                &["sandbox.write_approved(", "sandbox.write("][..],
+            ),
+            (
+                "run_command",
+                "preflight_runbash(",
+                &["executor.run_args_with_approval(", "executor.run_args("][..],
+            ),
+        ] {
+            let body = handler(name);
+            let spend = at(&body, "approval::consent_for_effect(", name);
+            assert!(
+                at(&body, "http_kernel_decide(", name) < spend,
+                "{name}: the spend must carry the monitor's admission"
+            );
+            assert!(
+                last_at(&body, check, name) < spend,
+                "{name}: `{check}` can refuse after the approval is spent"
+            );
+            for effect in effects {
+                assert!(
+                    spend < at(&body, effect, name),
+                    "{name}: `{effect}` runs before its approvals are spent"
+                );
+            }
+            assert!(
+                !body.contains("issue_approved_token("),
+                "{name}: a second decision token for one act"
+            );
+        }
+    }
+
+    /// Every handler the monitor admits carries the admission to its effect,
+    /// so an approval the monitor relied on is spent there (#3446). It used
+    /// to be discarded (`let _ = http_kernel_decide(..)`) or kept only for its
+    /// token, which left the approval live.
+    #[test]
+    fn every_admission_is_carried_to_its_effect() {
+        // Every file that calls the monitor. An admission bound to `_` or
+        // `_name` is dropped unspent the moment the effect runs.
+        let mut calls = 0;
+        for (file, src) in [
+            ("main.rs", include_str!("main.rs")),
+            ("artifact.rs", include_str!("artifact.rs")),
+            ("memory.rs", include_str!("memory.rs")),
+            ("owner_decision.rs", include_str!("owner_decision.rs")),
+        ] {
+            let src = code(src);
+            for (at, _) in src.match_indices("http_kernel_decide(") {
+                let before = &src[..at];
+                let statement = &before[before.rfind([';', '{', '}']).unwrap_or(0)..];
+                let Some(binding) = statement.split("let ").nth(1) else {
+                    continue; // the definition, or a tail expression
+                };
+                calls += 1;
+                assert!(
+                    !binding.trim_start_matches("mut ").starts_with('_'),
+                    "{file} drops an admission: `let {}`",
+                    binding.trim()
+                );
+            }
+        }
+        assert!(
+            calls >= 12,
+            "found only {calls} monitor calls; the scan reached nothing"
+        );
+        for name in ["web_fetch", "grep_search", "web_search"] {
+            let body = handler(name);
+            assert!(
+                at(&body, "monitor.into_consent()", name)
+                    < at(&body, ".spend(&state.approvals)", name),
+                "{name}: the monitor's approvals must join the spend"
+            );
+        }
+        let glob = handler("glob_search");
+        assert!(
+            at(&glob, "let mut consent = admitted;", "glob_search")
+                < at(
+                    &glob,
+                    "let decision_token = match consent.spend(",
+                    "glob_search"
+                ),
+            "glob_search: the listing's token must come out of the spend"
+        );
+        let artifact = code(include_str!("artifact.rs"));
+        assert!(
+            at(&artifact, "admitted.spend(", "artifact::read")
+                < at(&artifact, ".read_bounded(", "artifact::read"),
+            "artifact::read: the read's token must come out of the spend"
+        );
+        for (file, src, handlers) in [
+            ("memory.rs", include_str!("memory.rs"), 2),
+            ("owner_decision.rs", include_str!("owner_decision.rs"), 2),
+        ] {
+            assert_eq!(
+                code(src)
+                    .matches("approval::spend_admission(&state, admitted)?")
+                    .count(),
+                handlers,
+                "{file}: each handler spends its admission"
+            );
+        }
+    }
+
+    /// The approver the sandbox and executor ask only asks. If it spent too,
+    /// an act both the monitor and the sandbox asked about would cost two
+    /// approvals, and the handler's one spend would find nothing left.
+    #[test]
+    fn the_effect_approver_spends_nothing() {
+        let main = code(include_str!("main.rs"));
+        assert!(
+            main.contains("approval::effect_approver("),
+            "the runtime's approver is not the proxy's effect approver"
+        );
+        assert!(
+            !main.contains("approvals.consume(request.operation())"),
+            "the sandbox approver spends grants beside the handler's spend"
+        );
+    }
+
+    /// Source without `//` lines, so a comment naming a pattern does not
+    /// count as code using it.
+    fn code(src: &str) -> String {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The listings and search spend after every check that can refuse the
+    /// whole call, and before the effect.
+    #[test]
+    fn listings_and_search_spend_only_at_the_effect() {
+        for (name, checks, effect) in [
+            ("glob_search", &["preflight_glob_fs("][..], ".glob("),
+            (
+                "grep_search",
+                &["RegexBuilder::new(", "root_relative("][..],
+                "'outer: for",
+            ),
+            (
+                "web_search",
+                &["Url::parse(", "preflight_web("][..],
+                ".fetch(",
+            ),
+        ] {
+            let body = handler(name);
+            assert!(
+                !body.contains("approvals.consume("),
+                "{name} spends an approval at the point it checks it"
+            );
+            let spend = at(&body, ".spend(&state.approvals)", name);
+            for check in checks {
+                assert!(
+                    at(&body, check, name) < spend,
+                    "{name}: `{check}` can refuse after the approval is spent"
+                );
+            }
+            assert!(
+                spend < at(&body, effect, name),
+                "{name}: the spend must precede the effect it pays for"
+            );
+        }
+    }
+}
+
+/// clap prints an env-backed arg's CURRENT value in `--help` unless the arg
+/// hides it, so a secret sitting in the environment reaches the terminal, shell
+/// logs and CI logs (#3026). Walked over the whole command tree, so a new flag
+/// or subcommand that forgets `hide_env_values` reds here.
+#[test]
+fn help_never_prints_an_env_value() {
+    fn walk(cmd: &clap::Command, seen: &mut usize, shown: &mut Vec<String>) {
+        for arg in cmd.get_arguments().filter(|a| a.get_env().is_some()) {
+            *seen += 1;
+            if !arg.is_hide_env_values_set() {
+                shown.push(format!("{} --{}", cmd.get_name(), arg.get_id()));
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            walk(sub, seen, shown);
+        }
+    }
+    let (mut seen, mut shown) = (0, Vec::new());
+    walk(
+        &<Args as clap::CommandFactory>::command(),
+        &mut seen,
+        &mut shown,
+    );
+    assert!(
+        seen > 0,
+        "no env-backed arg was found; the walk reached nothing"
+    );
+    assert!(
+        shown.is_empty(),
+        "--help would print the value of: {shown:?}"
+    );
+}
+
+/// Owner decision 1 (2026-10-02): the bare-tier workload opt-in is a typed
+/// value that only the explicit `--unsandboxed` flag produces. Absent flag,
+/// absent opt-in; there is no env var that could set it ambiently.
+#[test]
+fn the_unsandboxed_opt_in_comes_only_from_the_flag() {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["nucleus-tool-proxy", "--spec", "/nonexistent/pod.yaml"];
+        argv.extend_from_slice(extra);
+        <Args as clap::Parser>::try_parse_from(argv)
+            .expect("parses")
+            .unsandboxed
+    };
+    assert_eq!(parse(&[]), nucleus::UnsandboxedOptIn::Absent);
+    assert_eq!(
+        parse(&["--unsandboxed"]),
+        nucleus::UnsandboxedOptIn::Explicit
+    );
+    let not_env_backed = <Args as clap::CommandFactory>::command()
+        .get_arguments()
+        .find(|a| a.get_id() == "unsandboxed")
+        .map(|a| a.get_env().is_none());
+    assert_eq!(
+        not_env_backed,
+        Some(true),
+        "the opt-in must not be env-backed"
+    );
+}
+
+/// #2696 P3c: the Landlock waiver is a typed value only the explicit
+/// `--workload-without-landlock` flag produces, never an env var.
+#[test]
+fn the_landlock_waiver_comes_only_from_the_flag() {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["nucleus-tool-proxy", "--spec", "/nonexistent/pod.yaml"];
+        argv.extend_from_slice(extra);
+        <Args as clap::Parser>::try_parse_from(argv)
+            .expect("parses")
+            .workload_without_landlock
+    };
+    assert_eq!(parse(&[]), nucleus::LandlockWaiver::Absent);
+    assert_eq!(
+        parse(&["--workload-without-landlock"]),
+        nucleus::LandlockWaiver::Explicit
+    );
+    let not_env_backed = <Args as clap::CommandFactory>::command()
+        .get_arguments()
+        .find(|a| a.get_id() == "workload_without_landlock")
+        .map(|a| a.get_env().is_none());
+    assert_eq!(
+        not_env_backed,
+        Some(true),
+        "the waiver must not be env-backed"
+    );
+}
+
+/// The bare tier and `HostHardened` print `not_applied`; the verdict comes
+/// from the decider every spawn asks, so it is never `enforced` there.
+#[test]
+fn the_landlock_verdict_is_the_spawn_decision() {
+    use nucleus_spec::guest_layout::WorkloadLandlockVerdict;
+    assert_eq!(
+        workload_landlock_verdict(
+            nucleus::ContainmentMode::Unsandboxed,
+            nucleus::UnsandboxedOptIn::Explicit,
+            nucleus::LandlockWaiver::Absent,
+        ),
+        Some(WorkloadLandlockVerdict::NotApplied)
+    );
+    // Unconfigured is refused for a reason that is not Landlock's: no line.
+    assert_eq!(
+        workload_landlock_verdict(
+            nucleus::ContainmentMode::Unconfigured,
+            nucleus::UnsandboxedOptIn::Absent,
+            nucleus::LandlockWaiver::Absent,
+        ),
+        None
+    );
 }

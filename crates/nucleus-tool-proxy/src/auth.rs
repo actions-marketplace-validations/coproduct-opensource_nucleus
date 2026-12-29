@@ -1,87 +1,32 @@
 //! Request authentication and signature verification.
 //!
-//! This module provides multiple authentication modes for tool-proxy requests:
+//! A request is authenticated by what carried it, never by a shared secret
+//! (#2446 step 3 deleted the shared-secret tier and its `--auth-secret`):
 //!
-//! 1. **HMAC-based auth**: Traditional shared-secret signatures with optional
-//!    drand anchoring to prevent pre-computation attacks.
+//! 1. **Transport**: a host-verified vsock listener or peer-verified Unix
+//!    socket, whose peer the kernel identifies ([`AuthTier::HostVsock`],
+//!    [`AuthTier::PodPeer`]), or the workload door.
+//! 2. **SPIFFE mTLS**: the caller's identity comes from its certificate's
+//!    SPIFFE URI SAN, attested by the CA.
+//! 3. **Approvals**: `/v1/approve` needs an approver's Ed25519 signature
+//!    against configured public keys. The legacy approval HMAC, a key the
+//!    tool-proxy, the approver and (through the guest command line) the
+//!    workload all held, is deleted (2026-11-21, zero static secrets item 1);
+//!    a request signed with it is refused like any other bad signature, and
+//!    `--approval-secret` is refused by name at startup
+//!    (`retired::refuse_approval_secret`).
 //!
-//! 2. **SPIFFE mTLS auth**: Zero-secret authentication using SPIFFE workload
-//!    identity certificates. The client's identity is derived from their
-//!    X.509 certificate's SPIFFE URI SAN, not from static secrets.
-//!
-//! # Security Model
-//!
-//! - **HMAC mode**: Requires shared secrets, vulnerable to secret extraction
-//! - **mTLS mode**: No secrets to extract; identity is attested by CA
-//! - **Drand anchoring**: Limits HMAC attack window to ~60 seconds
-//!
-//! The recommended configuration is mTLS mode with SPIFFE certificates,
-//! which eliminates static secrets entirely.
+//! A request that arrives by none of these ([`AuthTier::Unproven`]) is refused.
 
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
-use hmac::{digest::KeyInit, Hmac, Mac};
 use nucleus_client::drand::{self, DrandConfig, DrandFailMode};
-use sha2::Sha256;
 
 const HEADER_TIMESTAMP: &str = "x-nucleus-timestamp";
 const HEADER_SIGNATURE: &str = "x-nucleus-signature";
 const HEADER_ACTOR: &str = "x-nucleus-actor";
 const HEADER_DRAND_ROUND: &str = "x-nucleus-drand-round";
-
-/// Configuration for request authentication.
-#[derive(Clone, Debug)]
-pub struct AuthConfig {
-    secret: Arc<Vec<u8>>,
-    max_skew: Duration,
-    drand_config: Option<DrandConfig>,
-}
-
-impl AuthConfig {
-    /// Create a new auth config with the given secret and maximum timestamp skew.
-    pub fn new(secret: impl AsRef<[u8]>, max_skew: Duration) -> Self {
-        Self {
-            secret: Arc::new(secret.as_ref().to_vec()),
-            max_skew,
-            drand_config: None,
-        }
-    }
-
-    /// Add drand configuration for anchored signature verification.
-    ///
-    /// When drand is configured, the verifier will check for and validate
-    /// drand round numbers in approval requests.
-    pub fn with_drand(mut self, config: DrandConfig) -> Self {
-        self.drand_config = Some(config);
-        self
-    }
-
-    /// Get the maximum allowed timestamp skew.
-    pub fn max_skew(&self) -> Duration {
-        self.max_skew
-    }
-
-    /// Get the HMAC secret.
-    pub fn secret(&self) -> &[u8] {
-        &self.secret
-    }
-
-    /// Get the drand configuration, if any.
-    #[allow(dead_code)]
-    pub fn drand_config(&self) -> Option<&DrandConfig> {
-        self.drand_config.as_ref()
-    }
-
-    /// Check if drand anchoring is enabled.
-    #[allow(dead_code)]
-    pub fn drand_enabled(&self) -> bool {
-        self.drand_config
-            .as_ref()
-            .is_some_and(|config| config.enabled)
-    }
-}
 
 /// Context extracted from a verified request.
 #[derive(Clone, Debug)]
@@ -105,26 +50,41 @@ pub struct AuthContext {
 /// The method used to authenticate the request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthMethod {
-    /// HMAC-based signature verification (legacy).
-    Hmac,
-    /// HMAC with drand anchoring (prevents pre-computation).
-    HmacDrand,
     /// SPIFFE mTLS certificate (no shared secrets).
     SpiffeMtls,
-    /// The request arrived on a vsock listener that accepts only the host.
+    /// The request arrived on a host-verified transport: a vsock listener that
+    /// accepts only the host, or (#2446) a Unix socket whose peers the kernel
+    /// identifies and `host_socket::PeerPolicy` admits.
     ///
     /// No shared secret and no certificate: the guest kernel sets the peer CID
-    /// on an accepted AF_VSOCK connection and a guest process cannot forge it,
-    /// so "this came from the host" is enforced below the application rather
-    /// than asserted by it. See `pod_mgmt::peer_is_host`.
+    /// on an accepted AF_VSOCK connection (or the peer credentials on an
+    /// AF_UNIX one) and a guest process cannot forge them, so "this came from
+    /// an admitted peer" is enforced below the application rather than
+    /// asserted by it. See `pod_mgmt::peer_is_host` and `host_socket`.
     HostVsock,
+    /// The request arrived over the peer-verified Unix socket from a process
+    /// INSIDE the pod (#2988): the kernel reported its uid and an in-namespace
+    /// pid (`host_socket::PodPeer`). No secret and no certificate — like
+    /// `HostVsock`, the transport is the proof — but unlike it, the peer is a
+    /// distinct, kernel-attributed identity, which is what lets two sub-agents
+    /// be two bidders in the authority exchange.
+    PodPeer,
     /// Ed25519 signature against a configured PUBLIC key, drand-anchored.
     ///
-    /// The signature-based approval tier: the guest holds only verification
-    /// keys, so — unlike the HMAC tiers — nothing the guest stores lets anyone
-    /// FORGE an approval. This is what lets `nucleus.approval_secret` leave
-    /// the world-readable kernel command line.
+    /// The only approval tier: the guest holds only verification keys, so —
+    /// unlike the deleted HMAC tier — nothing the guest stores lets anyone
+    /// FORGE an approval. This is what let `nucleus.approval_secret` leave
+    /// the world-readable kernel command line, and then be deleted.
     Ed25519Drand,
+    /// The request arrived on the workload door (`workload_door`): a Unix
+    /// socket whose peer the kernel identifies by `SO_PEERCRED`, admitted only
+    /// when that peer runs as the workload's uid.
+    ///
+    /// The caller is the WORKLOAD, never the host. Distinct from
+    /// [`AuthMethod::HostVsock`] on purpose, so an audit record cannot confuse
+    /// the agent's own call with the node's. No secret is involved: the
+    /// workload's environment carries none (#3031 option B).
+    WorkloadDoor,
 }
 
 /// How the request's identity was bound to its permissions.
@@ -158,7 +118,8 @@ pub enum AuthError {
     #[error("invalid header: {0}")]
     InvalidHeader(&'static str),
 
-    /// The HMAC signature is invalid.
+    /// The signature does not verify against any configured key. This
+    /// includes a signature made with the deleted approval HMAC key.
     #[error("invalid signature")]
     InvalidSignature,
 
@@ -177,163 +138,18 @@ pub enum AuthError {
     /// Drand is required but no round was provided.
     #[error("drand anchoring required but no round provided")]
     DrandRequired,
-}
 
-/// Verify an HTTP request with standard timestamp-based authentication.
-///
-/// Message format: `"{timestamp}.{actor}.{body}"`
-pub fn verify_http(
-    headers: &HeaderMap,
-    body: &[u8],
-    auth: &AuthConfig,
-) -> Result<AuthContext, AuthError> {
-    let ts = header_value(headers, HEADER_TIMESTAMP)?;
-    let sig = header_value(headers, HEADER_SIGNATURE)?;
-    let actor = headers
-        .get(HEADER_ACTOR)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let actor_value = actor.clone().unwrap_or_default();
-
-    let timestamp = parse_timestamp(ts)?;
-    ensure_skew(timestamp, auth.max_skew())?;
-
-    let mut message = Vec::with_capacity(ts.len() + actor_value.len() + 2 + body.len());
-    message.extend_from_slice(ts.as_bytes());
-    message.push(b'.');
-    message.extend_from_slice(actor_value.as_bytes());
-    message.push(b'.');
-    message.extend_from_slice(body);
-
-    verify_signature(auth.secret(), &message, sig)?;
-
-    Ok(AuthContext {
-        actor,
-        timestamp,
-        drand_round: None,
-        spiffe_id: None,
-        auth_method: AuthMethod::Hmac,
-        identity_binding: IdentityBinding::PolicyOnly,
-    })
-}
-
-/// Verify an HTTP request with optional drand anchoring.
-///
-/// This function checks for a drand round header and validates accordingly:
-///
-/// - If drand is enabled and a round is provided: Validates the round is current
-///   and verifies the drand-anchored signature.
-/// - If drand is enabled but no round is provided: Behavior depends on fail mode.
-/// - If drand is disabled: Falls back to standard verification.
-///
-/// # Message Formats
-///
-/// - **With drand**: `"{round}.{timestamp}.{actor}.{body}"`
-/// - **Without drand**: `"{timestamp}.{actor}.{body}"`
-///
-/// # Security Note
-///
-/// Drand anchoring prevents pre-computation attacks. Even if an attacker extracts
-/// the HMAC secret, they cannot pre-compute valid signatures because they don't
-/// know future drand rounds. The attack window is limited to ~60 seconds.
-pub fn verify_http_with_drand(
-    headers: &HeaderMap,
-    body: &[u8],
-    auth: &AuthConfig,
-) -> Result<AuthContext, AuthError> {
-    let ts = header_value(headers, HEADER_TIMESTAMP)?;
-    let sig = header_value(headers, HEADER_SIGNATURE)?;
-    let actor = headers
-        .get(HEADER_ACTOR)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let actor_value = actor.clone().unwrap_or_default();
-
-    let timestamp = parse_timestamp(ts)?;
-    ensure_skew(timestamp, auth.max_skew())?;
-
-    // Check for drand round header
-    let drand_round = headers
-        .get(HEADER_DRAND_ROUND)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-
-    // Handle drand verification if configured
-    if let Some(ref drand_config) = auth.drand_config {
-        if drand_config.enabled {
-            match drand_round {
-                Some(round) => {
-                    // Validate round is current
-                    let expected = drand::current_expected_round();
-                    if !drand::validate_round(round, drand_config.round_tolerance) {
-                        return Err(AuthError::DrandRoundExpired {
-                            provided: round,
-                            expected,
-                            tolerance: drand_config.round_tolerance,
-                        });
-                    }
-
-                    // Build message with drand round prefix
-                    let round_str = round.to_string();
-                    let mut message = Vec::with_capacity(
-                        round_str.len() + ts.len() + actor_value.len() + 3 + body.len(),
-                    );
-                    message.extend_from_slice(round_str.as_bytes());
-                    message.push(b'.');
-                    message.extend_from_slice(ts.as_bytes());
-                    message.push(b'.');
-                    message.extend_from_slice(actor_value.as_bytes());
-                    message.push(b'.');
-                    message.extend_from_slice(body);
-
-                    verify_signature(auth.secret(), &message, sig)?;
-
-                    return Ok(AuthContext {
-                        actor,
-                        timestamp,
-                        drand_round: Some(round),
-                        spiffe_id: None,
-                        auth_method: AuthMethod::HmacDrand,
-                        identity_binding: IdentityBinding::PolicyOnly,
-                    });
-                }
-                None => {
-                    // No round provided - behavior depends on fail mode
-                    match drand_config.fail_mode {
-                        DrandFailMode::Strict => {
-                            return Err(AuthError::DrandRequired);
-                        }
-                        DrandFailMode::Cached => {
-                            // In cached mode, we allow fallback to non-drand verification
-                            // but this should only happen during brief drand outages
-                            tracing::warn!(
-                                "drand anchoring enabled but no round provided, accepting without anchoring (cached mode)"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fall back to non-drand verification
-    let mut message = Vec::with_capacity(ts.len() + actor_value.len() + 2 + body.len());
-    message.extend_from_slice(ts.as_bytes());
-    message.push(b'.');
-    message.extend_from_slice(actor_value.as_bytes());
-    message.push(b'.');
-    message.extend_from_slice(body);
-
-    verify_signature(auth.secret(), &message, sig)?;
-
-    Ok(AuthContext {
-        actor,
-        timestamp,
-        drand_round: None,
-        spiffe_id: None,
-        auth_method: AuthMethod::Hmac,
-        identity_binding: IdentityBinding::PolicyOnly,
-    })
+    /// The request arrived on a transport that proves nothing about its
+    /// caller ([`AuthTier::Unproven`]). The shared-secret tier that used to
+    /// take these was deleted in #2446 step 3, so nothing here can admit it;
+    /// `/v1/health` is answered before authentication.
+    #[error(
+        "this request came by a transport that proves nothing about its caller, and the \
+         shared-secret (HMAC) tier that took such requests is deleted (#2446). Reach this \
+         proxy over its peer-verified Unix socket (--listen-unix), vsock, or mTLS; only \
+         /v1/health is answered here"
+    )]
+    UnprovenTransport,
 }
 
 /// The approval verifier's key set plus the freshness policy it inherits.
@@ -391,12 +207,18 @@ impl ApprovalVerifier {
     pub fn key_count(&self) -> usize {
         self.keys.len()
     }
+
+    /// The accepted timestamp skew — so how long a signed request stays
+    /// replayable, which is how long its nonce must be remembered.
+    pub fn max_skew(&self) -> Duration {
+        self.max_skew
+    }
 }
 
 /// Verify an approval request signed with an approver's Ed25519 key.
 ///
-/// Same message formats and drand semantics as [`verify_http_with_drand`] —
-/// with drand: `"{round}.{timestamp}.{actor}.{body}"`, without:
+/// The message formats and drand semantics are those the deleted HMAC tier
+/// used — with drand: `"{round}.{timestamp}.{actor}.{body}"`, without:
 /// `"{timestamp}.{actor}.{body}"` (the latter only in `Cached` fail mode or
 /// with drand disabled; `Strict` requires the round). The signature header
 /// carries 128 hex chars (64 bytes), verified with `verify_strict` (M-3:
@@ -423,39 +245,39 @@ pub fn verify_http_with_ed25519_drand(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
 
-    if let Some(ref drand_config) = verifier.drand_config {
-        if drand_config.enabled {
-            match drand_round {
-                Some(round) => {
-                    let expected = drand::current_expected_round();
-                    if !drand::validate_round(round, drand_config.round_tolerance) {
-                        return Err(AuthError::DrandRoundExpired {
-                            provided: round,
-                            expected,
-                            tolerance: drand_config.round_tolerance,
-                        });
-                    }
-                    let message = signed_message(format!("{round}.{ts}.{actor_value}."), body);
-                    verify_ed25519_any(&verifier.keys, &message, sig)?;
-                    return Ok(AuthContext {
-                        actor,
-                        timestamp,
-                        drand_round: Some(round),
-                        spiffe_id: None,
-                        auth_method: AuthMethod::Ed25519Drand,
-                        identity_binding: IdentityBinding::PolicyOnly,
+    if let Some(ref drand_config) = verifier.drand_config
+        && drand_config.enabled
+    {
+        match drand_round {
+            Some(round) => {
+                let expected = drand::current_expected_round();
+                if !drand::validate_round(round, drand_config.round_tolerance) {
+                    return Err(AuthError::DrandRoundExpired {
+                        provided: round,
+                        expected,
+                        tolerance: drand_config.round_tolerance,
                     });
                 }
-                None => match drand_config.fail_mode {
-                    DrandFailMode::Strict => return Err(AuthError::DrandRequired),
-                    DrandFailMode::Cached => {
-                        tracing::warn!(
-                            "drand anchoring enabled but no round provided, accepting \
-                             signature without anchoring (cached mode)"
-                        );
-                    }
-                },
+                let message = signed_message(format!("{round}.{ts}.{actor_value}."), body);
+                verify_ed25519_any(&verifier.keys, &message, sig)?;
+                return Ok(AuthContext {
+                    actor,
+                    timestamp,
+                    drand_round: Some(round),
+                    spiffe_id: None,
+                    auth_method: AuthMethod::Ed25519Drand,
+                    identity_binding: IdentityBinding::PolicyOnly,
+                });
             }
+            None => match drand_config.fail_mode {
+                DrandFailMode::Strict => return Err(AuthError::DrandRequired),
+                DrandFailMode::Cached => {
+                    tracing::warn!(
+                        "drand anchoring enabled but no round provided, accepting \
+                             signature without anchoring (cached mode)"
+                    );
+                }
+            },
         }
     }
 
@@ -472,8 +294,10 @@ pub fn verify_http_with_ed25519_drand(
 }
 
 /// The signed message: a text prefix (`"round.ts.actor."` or `"ts.actor."`)
-/// followed by the raw body bytes — byte-identical to what the HMAC tiers
-/// sign, so the host-side signer changes only its primitive, not its framing.
+/// followed by the raw body bytes — byte-identical to what the deleted HMAC
+/// tier signed, so a signer moved over by changing only its primitive, not
+/// its framing. That is also why an old HMAC signature over the same framing
+/// is refused here only by its signature (`an_hmac_signed_approval_is_refused`).
 fn signed_message(prefix: String, body: &[u8]) -> Vec<u8> {
     let mut message = prefix.into_bytes();
     message.extend_from_slice(body);
@@ -501,6 +325,19 @@ fn verify_ed25519_any(
     }
 }
 
+/// Seconds since the epoch, saturating rather than wrapping. One definition for
+/// every caller that stamps or checks a time, which otherwise each cast the
+/// same duration (ADR 0007 G-1: one decider per fact).
+fn now_secs() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
 /// Authenticate a request purely from the transport it arrived on.
 ///
 /// # Why this needs no secret
@@ -519,11 +356,9 @@ fn verify_ed25519_any(
 /// Deliberately NOT a fallback. It is selected only when the server was started
 /// on a host-verified vsock listener; every other transport keeps its existing
 /// mechanism.
+/// OS assumption: KB-VSOCK-PEER-CID (docs/assumptions/kernel-behaviour.md).
 pub fn verify_host_vsock() -> AuthContext {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let now = now_secs();
 
     AuthContext {
         actor: Some("host".to_string()),
@@ -531,6 +366,45 @@ pub fn verify_host_vsock() -> AuthContext {
         drand_round: None,
         spiffe_id: None,
         auth_method: AuthMethod::HostVsock,
+        identity_binding: IdentityBinding::PolicyOnly,
+    }
+}
+
+/// The authentication context of a request that came through the workload door.
+///
+/// `uid` is the kernel's report of the connected peer, admitted by
+/// `workload_door::admit` before the stream reached the router. It is never a
+/// value from the request. The actor names the workload so a verdict record
+/// says whose call it was.
+pub fn verify_workload_door(uid: u32) -> AuthContext {
+    AuthContext {
+        actor: Some(format!("workload:uid={uid}")),
+        timestamp: now_secs(),
+        drand_round: None,
+        spiffe_id: None,
+        auth_method: AuthMethod::WorkloadDoor,
+        identity_binding: IdentityBinding::PolicyOnly,
+    }
+}
+
+/// Authenticate a request that arrived over the peer-verified Unix socket from
+/// a process inside the pod (#2988). Like [`verify_host_vsock`], nothing in the
+/// request is checked: the identity is the kernel's report of the peer, read at
+/// accept and carried as connect-info, and `actor` names it so the audit record
+/// says which process asked.
+pub fn verify_pod_peer(peer: crate::host_socket::PodPeer) -> AuthContext {
+    let now = now_secs();
+
+    AuthContext {
+        actor: Some(format!(
+            "pod-peer:uid={}:pid={}",
+            peer.uid,
+            peer.pid.unwrap_or(-1)
+        )),
+        timestamp: now,
+        drand_round: None,
+        spiffe_id: None,
+        auth_method: AuthMethod::PodPeer,
         identity_binding: IdentityBinding::PolicyOnly,
     }
 }
@@ -556,10 +430,7 @@ pub fn verify_host_vsock() -> AuthContext {
 /// 2. Identity is attested by the CA, not self-declared
 /// 3. Certificates auto-rotate, limiting compromise window
 pub fn verify_spiffe_mtls(spiffe_id: &str) -> AuthContext {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let now = now_secs();
 
     AuthContext {
         actor: Some(spiffe_id.to_string()),
@@ -575,73 +446,121 @@ pub fn verify_spiffe_mtls(spiffe_id: &str) -> AuthContext {
 ///
 /// Extracted from the request handler so the PRECEDENCE is unit-testable. The
 /// order is security-critical and easy to get wrong invisibly: if
-/// [`AuthTier::HostVsock`] were consulted after the HMAC fallback it would be
-/// dead code, and every request would still need a key the agent can read.
+/// [`AuthTier::HostVsock`] were consulted after the [`AuthTier::Unproven`]
+/// fallback it would be dead code, and every request from the host would be
+/// refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthTier {
-    /// A client certificate was presented — strongest, and independent of how
-    /// the server was bound.
+    /// A client certificate was presented — the strongest proof of WHO is
+    /// calling, and independent of how the server was bound. It is not an
+    /// approval: `/v1/approve` never selects this tier (see
+    /// [`select_auth_tier`]).
     SpiffeMtls,
-    /// The approval endpoint with approver PUBLIC keys configured: Ed25519 +
-    /// drand. Takes precedence over the HMAC approval tier — when the guest
-    /// holds verifying keys, a shared-secret signature must not be an
-    /// alternative way in, or the readable-key forgery the keys exist to
-    /// remove is silently reinstated.
+    /// The approval endpoint: an approver's Ed25519 signature against the
+    /// configured PUBLIC keys, drand-anchored. The only approval tier. The
+    /// HMAC approval tier beside it (`ApprovalHmacDrand`) was deleted
+    /// 2026-11-21: its key was held by the verifier and readable by the
+    /// workload, so anyone checking an approval could also forge one.
     ApprovalEd25519Drand,
-    /// The approval endpoint, which has its own drand-anchored HMAC. The
-    /// legacy tier, for pods provisioned with a secret instead of keys (the
-    /// env-delivered container path).
-    ApprovalHmacDrand,
+    /// An in-pod process over the peer-verified Unix socket (#2988). Ranked
+    /// under the certificate and approval tiers and above `HostVsock`: the
+    /// connect-info names a specific process, which is more than "the host".
+    PodPeer,
     /// The transport already proved the peer is the host.
     HostVsock,
-    /// Shared-secret HMAC. The residual path, for transports that prove nothing.
-    Hmac,
+    /// A transport that proves nothing about the caller: plain TCP with no
+    /// client certificate. Refused ([`AuthError::UnprovenTransport`]); it has
+    /// no credential to check. Until #2446 step 3 this was the shared-secret
+    /// HMAC tier, whose authority step 2 had already set to zero.
+    Unproven,
+    /// The request came through the workload door from a peer the kernel
+    /// reported as running under `uid`, the workload's. It outranks every other
+    /// tier: on the door the caller is the workload whatever else is true, so
+    /// neither an approval tier nor the host tier can be selected there.
+    WorkloadDoor { uid: u32 },
+}
+
+/// Which listener accepted a request. A property of the listener, set from
+/// what the kernel reported at accept, never from request content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ingress {
+    /// The proxy's main listener: vsock, the host-verified Unix socket, or TCP.
+    Listener,
+    /// The workload door, with the admitted peer's uid.
+    WorkloadDoor { uid: u32 },
+}
+
+/// The tier for a request, from where it came in and the facts
+/// [`select_auth_tier`] reads. The door is decided first and alone: nothing a
+/// door request carries can select a tier meant for the host or an approver.
+pub fn tier_of(
+    ingress: Ingress,
+    has_spiffe_identity: bool,
+    is_approval_path: bool,
+    host_verified_transport: bool,
+    in_pod_peer: bool,
+) -> AuthTier {
+    match ingress {
+        Ingress::WorkloadDoor { uid } => AuthTier::WorkloadDoor { uid },
+        Ingress::Listener => select_auth_tier(
+            has_spiffe_identity,
+            is_approval_path,
+            host_verified_transport,
+            in_pod_peer,
+        ),
+    }
 }
 
 /// Choose the tier from facts about the request and the binding.
 ///
 /// `host_verified_transport` is a property of how the server was STARTED, never
-/// of the request — see `AppState::host_verified_transport`. Likewise
-/// `has_approval_pubkeys` is startup configuration, not request content.
+/// of the request — see `AppState::host_verified_transport`. Whether approver
+/// keys are configured is no longer an input: since the HMAC approval tier was
+/// deleted (2026-11-21) a proxy does not start without them
+/// (`retired::require_approval_pubkeys`), so there is one approval tier and
+/// nothing to choose.
+/// `in_pod_peer` is the one per-CONNECTION fact: the Unix listener stamped this
+/// request with an in-namespace peer (`host_socket::PodPeer::is_in_pod`), which
+/// the kernel reported and no request can claim.
+///
+/// The approval path is decided FIRST, before the certificate. An approval
+/// tier is not a stronger or weaker way to say who is calling; it is the only
+/// way to say that a person agreed, and an SVID says nothing about that. Until
+/// 2026-09-27 `has_spiffe_identity` was tested first, and any workload with a
+/// certificate under the trust bundle could grant itself approvals with no
+/// approver signature (`the_approval_path_outranks_spiffe`).
 pub fn select_auth_tier(
     has_spiffe_identity: bool,
     is_approval_path: bool,
-    has_approval_pubkeys: bool,
     host_verified_transport: bool,
+    in_pod_peer: bool,
 ) -> AuthTier {
-    if has_spiffe_identity {
-        AuthTier::SpiffeMtls
-    } else if is_approval_path && has_approval_pubkeys {
+    if is_approval_path {
         AuthTier::ApprovalEd25519Drand
-    } else if is_approval_path {
-        AuthTier::ApprovalHmacDrand
+    } else if has_spiffe_identity {
+        AuthTier::SpiffeMtls
+    } else if in_pod_peer {
+        AuthTier::PodPeer
     } else if host_verified_transport {
         AuthTier::HostVsock
     } else {
-        AuthTier::Hmac
+        AuthTier::Unproven
     }
 }
 
 /// Check if a request has valid SPIFFE mTLS credentials.
 ///
 /// Returns the SPIFFE ID if present and valid, None otherwise.
-pub fn extract_spiffe_id_from_extensions(extensions: &axum::http::Extensions) -> Option<String> {
-    use crate::mtls::{ClientCertInfo, MtlsConnectInfo};
-
-    // Try MtlsConnectInfo first (standard path)
-    if let Some(info) = extensions.get::<MtlsConnectInfo>() {
-        if let Some(ref cert) = info.client_cert {
-            return cert.spiffe_id.clone();
-        }
-    }
-
-    // Fall back to direct ClientCertInfo
-    if let Some(cert) = extensions.get::<ClientCertInfo>() {
-        return cert.spiffe_id.clone();
-    }
-
-    None
-}
+///
+/// A thin re-export, not a second implementation: this used to read
+/// `extensions.get::<MtlsConnectInfo>()` (the bare type) directly, which
+/// never matches what `into_make_service_with_connect_info` actually
+/// inserts (`ConnectInfo<MtlsConnectInfo>`, the wrapped type) — so
+/// `AuthTier::SpiffeMtls` could never be selected by a genuine mTLS
+/// connection, silently. See `nucleus_identity::mtls::extract_spiffe_id_from_extensions`
+/// for the fix, the regression test that proves it against a real served
+/// request, and a demonstration that the test fails against the old code.
+pub use nucleus_identity::mtls::extract_spiffe_id_from_extensions;
 
 fn header_value<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str, AuthError> {
     headers
@@ -656,10 +575,7 @@ fn parse_timestamp(ts: &str) -> Result<i64, AuthError> {
 }
 
 fn ensure_skew(timestamp: i64, max_skew: Duration) -> Result<(), AuthError> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let now = now_secs();
     let skew = (now - timestamp).unsigned_abs();
     if skew > max_skew.as_secs() {
         return Err(AuthError::Skew);
@@ -667,17 +583,13 @@ fn ensure_skew(timestamp: i64, max_skew: Duration) -> Result<(), AuthError> {
     Ok(())
 }
 
-fn verify_signature(secret: &[u8], message: &[u8], signature_hex: &str) -> Result<(), AuthError> {
-    let signature = hex::decode(signature_hex).map_err(|_| AuthError::InvalidSignature)?;
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret).map_err(|_| AuthError::InvalidSignature)?;
-    mac.update(message);
-    mac.verify_slice(&signature)
-        .map_err(|_| AuthError::InvalidSignature)
-}
-
-/// Sign a message with HMAC-SHA256.
+/// Sign a message with HMAC-SHA256, as a client of the deleted approval HMAC
+/// tier signed one. Test-only, and kept for one purpose: to drive an
+/// old-format, shared-key approval to refusal.
+#[cfg(test)]
 pub fn sign_message(secret: &[u8], message: &[u8]) -> String {
+    use hmac::{Hmac, Mac, digest::KeyInit};
+    use sha2::Sha256;
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("hmac key");
     mac.update(message);
     let result = mac.finalize().into_bytes();
@@ -687,190 +599,6 @@ pub fn sign_message(secret: &[u8], message: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
-
-    fn make_headers(timestamp: i64, signature: &str, actor: Option<&str>) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_TIMESTAMP,
-            HeaderValue::from_str(&timestamp.to_string()).unwrap(),
-        );
-        headers.insert(HEADER_SIGNATURE, HeaderValue::from_str(signature).unwrap());
-        if let Some(a) = actor {
-            headers.insert(HEADER_ACTOR, HeaderValue::from_str(a).unwrap());
-        }
-        headers
-    }
-
-    fn make_drand_headers(
-        timestamp: i64,
-        round: u64,
-        signature: &str,
-        actor: Option<&str>,
-    ) -> HeaderMap {
-        let mut headers = make_headers(timestamp, signature, actor);
-        headers.insert(
-            HEADER_DRAND_ROUND,
-            HeaderValue::from_str(&round.to_string()).unwrap(),
-        );
-        headers
-    }
-
-    fn current_timestamp() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-    }
-
-    #[test]
-    fn test_verify_http_success() {
-        let secret = b"test-secret";
-        let body = b"test body";
-        let ts = current_timestamp();
-        let actor = "test-actor";
-
-        let message = format!("{}.{}.{}", ts, actor, String::from_utf8_lossy(body));
-        let signature = sign_message(secret, message.as_bytes());
-
-        let headers = make_headers(ts, &signature, Some(actor));
-        let auth = AuthConfig::new(secret, Duration::from_secs(60));
-
-        let result = verify_http(&headers, body, &auth);
-        assert!(result.is_ok());
-
-        let ctx = result.unwrap();
-        assert_eq!(ctx.actor, Some("test-actor".to_string()));
-        assert_eq!(ctx.timestamp, ts);
-        assert!(ctx.drand_round.is_none());
-    }
-
-    #[test]
-    fn test_verify_http_with_drand_success() {
-        let secret = b"test-secret";
-        let body = b"test body";
-        let ts = current_timestamp();
-        let actor = "test-actor";
-        let round = drand::current_expected_round();
-
-        // Build drand-anchored message: "{round}.{timestamp}.{actor}.{body}"
-        let message = format!(
-            "{}.{}.{}.{}",
-            round,
-            ts,
-            actor,
-            String::from_utf8_lossy(body)
-        );
-        let signature = sign_message(secret, message.as_bytes());
-
-        let headers = make_drand_headers(ts, round, &signature, Some(actor));
-        let auth =
-            AuthConfig::new(secret, Duration::from_secs(60)).with_drand(DrandConfig::default());
-
-        let result = verify_http_with_drand(&headers, body, &auth);
-        assert!(result.is_ok(), "expected success, got {:?}", result);
-
-        let ctx = result.unwrap();
-        assert_eq!(ctx.actor, Some("test-actor".to_string()));
-        assert_eq!(ctx.timestamp, ts);
-        assert_eq!(ctx.drand_round, Some(round));
-    }
-
-    #[test]
-    fn test_verify_http_with_drand_expired_round() {
-        let secret = b"test-secret";
-        let body = b"test body";
-        let ts = current_timestamp();
-        let actor = "test-actor";
-        let old_round = 1u64; // Very old round
-
-        let message = format!(
-            "{}.{}.{}.{}",
-            old_round,
-            ts,
-            actor,
-            String::from_utf8_lossy(body)
-        );
-        let signature = sign_message(secret, message.as_bytes());
-
-        let headers = make_drand_headers(ts, old_round, &signature, Some(actor));
-        let auth =
-            AuthConfig::new(secret, Duration::from_secs(60)).with_drand(DrandConfig::default());
-
-        let result = verify_http_with_drand(&headers, body, &auth);
-        assert!(matches!(result, Err(AuthError::DrandRoundExpired { .. })));
-    }
-
-    #[test]
-    fn test_verify_http_with_drand_required_but_missing() {
-        let secret = b"test-secret";
-        let body = b"test body";
-        let ts = current_timestamp();
-        let actor = "test-actor";
-
-        // Non-drand message format
-        let message = format!("{}.{}.{}", ts, actor, String::from_utf8_lossy(body));
-        let signature = sign_message(secret, message.as_bytes());
-
-        // No drand round header
-        let headers = make_headers(ts, &signature, Some(actor));
-        let auth = AuthConfig::new(secret, Duration::from_secs(60)).with_drand(DrandConfig {
-            enabled: true,
-            fail_mode: DrandFailMode::Strict,
-            ..Default::default()
-        });
-
-        let result = verify_http_with_drand(&headers, body, &auth);
-        assert!(matches!(result, Err(AuthError::DrandRequired)));
-    }
-
-    #[test]
-    fn test_verify_http_with_drand_cached_mode() {
-        let secret = b"test-secret";
-        let body = b"test body";
-        let ts = current_timestamp();
-        let actor = "test-actor";
-
-        // Non-drand message format
-        let message = format!("{}.{}.{}", ts, actor, String::from_utf8_lossy(body));
-        let signature = sign_message(secret, message.as_bytes());
-
-        // No drand round header, but cached mode allows fallback
-        let headers = make_headers(ts, &signature, Some(actor));
-        let auth = AuthConfig::new(secret, Duration::from_secs(60)).with_drand(DrandConfig {
-            enabled: true,
-            fail_mode: DrandFailMode::Cached,
-            ..Default::default()
-        });
-
-        let result = verify_http_with_drand(&headers, body, &auth);
-        assert!(
-            result.is_ok(),
-            "cached mode should accept without drand during fallback"
-        );
-
-        let ctx = result.unwrap();
-        assert!(ctx.drand_round.is_none());
-    }
-
-    #[test]
-    fn test_verify_http_with_drand_disabled() {
-        let secret = b"test-secret";
-        let body = b"test body";
-        let ts = current_timestamp();
-        let actor = "test-actor";
-
-        // Non-drand message format
-        let message = format!("{}.{}.{}", ts, actor, String::from_utf8_lossy(body));
-        let signature = sign_message(secret, message.as_bytes());
-
-        let headers = make_headers(ts, &signature, Some(actor));
-        let auth =
-            AuthConfig::new(secret, Duration::from_secs(60)).with_drand(DrandConfig::disabled());
-
-        let result = verify_http_with_drand(&headers, body, &auth);
-        assert!(result.is_ok());
-    }
 
     #[test]
     fn test_verify_spiffe_mtls() {
@@ -885,55 +613,9 @@ mod tests {
 
     #[test]
     fn test_auth_method_equality() {
-        assert_eq!(AuthMethod::Hmac, AuthMethod::Hmac);
-        assert_eq!(AuthMethod::HmacDrand, AuthMethod::HmacDrand);
         assert_eq!(AuthMethod::SpiffeMtls, AuthMethod::SpiffeMtls);
-        assert_ne!(AuthMethod::Hmac, AuthMethod::SpiffeMtls);
-        assert_ne!(AuthMethod::HmacDrand, AuthMethod::SpiffeMtls);
-    }
-
-    #[test]
-    fn test_verify_http_returns_hmac_auth_method() {
-        let secret = b"test-secret";
-        let body = b"test body";
-        let ts = current_timestamp();
-        let actor = "test-actor";
-
-        let message = format!("{}.{}.{}", ts, actor, String::from_utf8_lossy(body));
-        let signature = sign_message(secret, message.as_bytes());
-
-        let headers = make_headers(ts, &signature, Some(actor));
-        let auth = AuthConfig::new(secret, Duration::from_secs(60));
-
-        let ctx = verify_http(&headers, body, &auth).unwrap();
-        assert_eq!(ctx.auth_method, AuthMethod::Hmac);
-        assert!(ctx.spiffe_id.is_none());
-    }
-
-    #[test]
-    fn test_verify_http_with_drand_returns_hmac_drand_auth_method() {
-        let secret = b"test-secret";
-        let body = b"test body";
-        let ts = current_timestamp();
-        let actor = "test-actor";
-        let round = drand::current_expected_round();
-
-        let message = format!(
-            "{}.{}.{}.{}",
-            round,
-            ts,
-            actor,
-            String::from_utf8_lossy(body)
-        );
-        let signature = sign_message(secret, message.as_bytes());
-
-        let headers = make_drand_headers(ts, round, &signature, Some(actor));
-        let auth =
-            AuthConfig::new(secret, Duration::from_secs(60)).with_drand(DrandConfig::default());
-
-        let ctx = verify_http_with_drand(&headers, body, &auth).unwrap();
-        assert_eq!(ctx.auth_method, AuthMethod::HmacDrand);
-        assert!(ctx.spiffe_id.is_none());
+        assert_eq!(AuthMethod::Ed25519Drand, AuthMethod::Ed25519Drand);
+        assert_ne!(AuthMethod::Ed25519Drand, AuthMethod::SpiffeMtls);
     }
 }
 
@@ -952,14 +634,13 @@ mod host_vsock_auth_tests {
         assert!(ctx.drand_round.is_none(), "no drand anchoring is involved");
     }
 
-    /// `HostVsock` must be a DISTINCT method, not an alias of the HMAC path.
-    /// Collapsing them would make an audit record unable to say whether a
-    /// request was proven by the kernel or by a key the agent could read.
+    /// `HostVsock` must be a DISTINCT method, not an alias of a signature or
+    /// certificate path. Collapsing them would make an audit record unable to
+    /// say whether a request was proven by the kernel or by a credential.
     #[test]
-    fn host_vsock_is_distinguishable_from_the_secret_based_methods() {
+    fn host_vsock_is_distinguishable_from_the_credential_based_methods() {
         let ctx = verify_host_vsock();
-        assert_ne!(ctx.auth_method, AuthMethod::Hmac);
-        assert_ne!(ctx.auth_method, AuthMethod::HmacDrand);
+        assert_ne!(ctx.auth_method, AuthMethod::Ed25519Drand);
         assert_ne!(ctx.auth_method, AuthMethod::SpiffeMtls);
     }
 
@@ -981,106 +662,189 @@ mod host_vsock_auth_tests {
 mod auth_tier_precedence_tests {
     use super::*;
 
+    /// On the workload door the tier is the door's, for every combination of
+    /// the facts that pick a tier on the main listener, including the approval
+    /// path and a host-verified transport. The door's caller is the workload;
+    /// it is never authenticated as the host or as an approver.
+    #[test]
+    fn the_workload_door_outranks_every_listener_tier() {
+        for spiffe in [false, true] {
+            for approval in [false, true] {
+                for host in [false, true] {
+                    for peer in [false, true] {
+                        assert_eq!(
+                            tier_of(
+                                Ingress::WorkloadDoor { uid: 65534 },
+                                spiffe,
+                                approval,
+                                host,
+                                peer
+                            ),
+                            AuthTier::WorkloadDoor { uid: 65534 },
+                            "spiffe={spiffe} approval={approval} host={host} pod_peer={peer}"
+                        );
+                        assert_eq!(
+                            tier_of(Ingress::Listener, spiffe, approval, host, peer),
+                            select_auth_tier(spiffe, approval, host, peer),
+                            "the main listener is still decided by select_auth_tier alone"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The door's method names the workload, not the host, and is no alias of
+    /// another method: an audit record must say whose call it was.
+    #[test]
+    fn the_workload_door_is_its_own_method_and_names_the_workload() {
+        let ctx = verify_workload_door(65534);
+        assert_eq!(ctx.auth_method, AuthMethod::WorkloadDoor);
+        assert_ne!(ctx.auth_method, AuthMethod::HostVsock);
+        assert_eq!(ctx.actor.as_deref(), Some("workload:uid=65534"));
+        assert!(ctx.spiffe_id.is_none());
+    }
+
     /// THE ORDERING PROPERTY. On a host-verified transport, a plain request
-    /// must reach `HostVsock` and NOT fall through to the shared-secret HMAC.
+    /// must reach `HostVsock` and NOT fall through to the refusal.
     /// If the tiers were reordered, this is what fails.
     #[test]
-    fn a_host_verified_transport_skips_the_shared_secret_hmac() {
+    fn a_host_verified_transport_is_not_the_unproven_tier() {
         assert_eq!(
-            select_auth_tier(false, false, false, true),
+            select_auth_tier(false, false, true, false),
             AuthTier::HostVsock,
-            "a request on a host-only vsock listener must not need the HMAC key"
+            "a request on a host-only vsock listener is the host's"
         );
     }
 
-    /// Without a host-verified transport the HMAC remains — this change removes
-    /// a secret where the transport replaces it, it does not remove auth.
+    /// An in-pod peer over the Unix socket is its own tier (#2988): above the
+    /// host transport, below a certificate and below the approval tier.
     #[test]
-    fn other_transports_still_require_the_hmac() {
-        assert_eq!(select_auth_tier(false, false, false, false), AuthTier::Hmac);
+    fn an_in_pod_peer_is_named_as_such_and_outranks_only_the_host_tier() {
+        assert_eq!(
+            select_auth_tier(false, false, true, true),
+            AuthTier::PodPeer
+        );
+        assert_eq!(
+            select_auth_tier(true, false, true, true),
+            AuthTier::SpiffeMtls
+        );
+        assert_eq!(
+            select_auth_tier(false, true, true, true),
+            AuthTier::ApprovalEd25519Drand
+        );
+        // A peer without a host-verified transport cannot arise (the socket IS
+        // one), but the tier is decided by the peer, not by the flag.
+        assert_eq!(
+            select_auth_tier(false, false, false, true),
+            AuthTier::PodPeer
+        );
+    }
+
+    /// Without a host-verified transport or a certificate, nothing proves the
+    /// caller, and the tier says so rather than naming a credential that no
+    /// longer exists (#2446 step 3).
+    #[test]
+    fn other_transports_are_unproven() {
+        assert_eq!(
+            select_auth_tier(false, false, false, false),
+            AuthTier::Unproven
+        );
     }
 
     /// A certificate outranks the transport: mTLS identifies WHO, the transport
     /// only identifies WHERE FROM. Losing the SPIFFE identity would discard the
-    /// stronger claim.
+    /// stronger claim. Off the approval path only — see
+    /// `the_approval_path_outranks_spiffe`.
     #[test]
     fn mtls_outranks_the_transport() {
         assert_eq!(
-            select_auth_tier(true, false, false, true),
+            select_auth_tier(true, false, true, false),
             AuthTier::SpiffeMtls
         );
         assert_eq!(
-            select_auth_tier(true, true, true, true),
+            select_auth_tier(true, false, false, false),
             AuthTier::SpiffeMtls
         );
     }
 
-    /// The approval path keeps its drand anchoring even on a host-verified
-    /// transport. Being from the host proves origin, not freshness — drand is
-    /// what stops pre-computation, and the transport says nothing about that.
+    /// **A certificate is not an approver's signature.** An SVID says which
+    /// workload is calling; `/v1/approve` needs to know that a PERSON said
+    /// yes, and only the approver's signature over the body carries that.
+    /// Until 2026-09-27 the SPIFFE tier was consulted first, so any caller
+    /// holding a certificate under the trust bundle reached the approval
+    /// handler with no signature at all and granted itself whatever it had
+    /// been told to ask a human for.
     #[test]
-    fn the_approval_path_keeps_drand_even_on_a_host_verified_transport() {
-        assert_eq!(
-            select_auth_tier(false, true, false, true),
-            AuthTier::ApprovalHmacDrand,
-            "origin is not freshness — approvals must stay drand-anchored"
-        );
+    fn the_approval_path_outranks_spiffe() {
+        for host in [false, true] {
+            for peer in [false, true] {
+                assert_eq!(
+                    select_auth_tier(true, true, host, peer),
+                    AuthTier::ApprovalEd25519Drand,
+                    "an SVID on /v1/approve must still need the approver's signature \
+                     (host_verified={host} pod_peer={peer})"
+                );
+            }
+        }
     }
 
-    /// **When approver public keys are configured, the shared-secret approval
-    /// tier must be UNREACHABLE.** If HMAC stayed accepted alongside, any
-    /// residual copy of the old secret would still forge approvals and the
-    /// keys would have removed nothing.
+    /// The approval path keeps its signature and drand anchoring even on a
+    /// host-verified transport. Being from the host proves origin, not that a
+    /// person agreed, and not freshness.
     #[test]
-    fn configured_pubkeys_make_the_hmac_approval_tier_unreachable() {
+    fn the_approval_path_keeps_its_signature_on_a_host_verified_transport() {
         assert_eq!(
             select_auth_tier(false, true, true, false),
-            AuthTier::ApprovalEd25519Drand
-        );
-        assert_eq!(
-            select_auth_tier(false, true, true, true),
             AuthTier::ApprovalEd25519Drand,
-            "the signature tier must win even on a host-verified transport"
+            "origin is not approval — the signature tier must win on the host's transport"
         );
     }
 
-    /// Pubkeys configured but the request is NOT for the approval path: the
-    /// keys authorize approvals, nothing else — other paths keep their tiers.
+    /// Off the approval path, the approver keys authorize nothing: other
+    /// paths keep their tiers.
     #[test]
-    fn approval_pubkeys_do_not_leak_into_other_paths() {
+    fn approval_keys_do_not_leak_into_other_paths() {
         assert_eq!(
-            select_auth_tier(false, false, true, true),
+            select_auth_tier(false, false, true, false),
             AuthTier::HostVsock
         );
-        assert_eq!(select_auth_tier(false, false, true, false), AuthTier::Hmac);
+        assert_eq!(
+            select_auth_tier(false, false, false, false),
+            AuthTier::Unproven
+        );
     }
 
     /// Exhaustive over all sixteen inputs, so no combination is unconsidered.
+    /// An in-pod peer replaces exactly the two transport tiers (`Unproven`,
+    /// `HostVsock`); every identity and approval tier outranks it. There is
+    /// one approval tier: the HMAC one is deleted, and no input selects it.
     #[test]
     fn every_combination_is_pinned() {
         let cases = [
-            ((false, false, false, false), AuthTier::Hmac),
-            ((false, false, false, true), AuthTier::HostVsock),
-            ((false, false, true, false), AuthTier::Hmac),
-            ((false, false, true, true), AuthTier::HostVsock),
-            ((false, true, false, false), AuthTier::ApprovalHmacDrand),
-            ((false, true, false, true), AuthTier::ApprovalHmacDrand),
-            ((false, true, true, false), AuthTier::ApprovalEd25519Drand),
-            ((false, true, true, true), AuthTier::ApprovalEd25519Drand),
-            ((true, false, false, false), AuthTier::SpiffeMtls),
-            ((true, false, false, true), AuthTier::SpiffeMtls),
-            ((true, false, true, false), AuthTier::SpiffeMtls),
-            ((true, false, true, true), AuthTier::SpiffeMtls),
-            ((true, true, false, false), AuthTier::SpiffeMtls),
-            ((true, true, false, true), AuthTier::SpiffeMtls),
-            ((true, true, true, false), AuthTier::SpiffeMtls),
-            ((true, true, true, true), AuthTier::SpiffeMtls),
+            ((false, false, false), AuthTier::Unproven),
+            ((false, false, true), AuthTier::HostVsock),
+            ((false, true, false), AuthTier::ApprovalEd25519Drand),
+            ((false, true, true), AuthTier::ApprovalEd25519Drand),
+            ((true, false, false), AuthTier::SpiffeMtls),
+            ((true, false, true), AuthTier::SpiffeMtls),
+            ((true, true, false), AuthTier::ApprovalEd25519Drand),
+            ((true, true, true), AuthTier::ApprovalEd25519Drand),
         ];
-        for ((spiffe, approval, pubkeys, host), expected) in cases {
+        for ((spiffe, approval, host), expected) in cases {
             assert_eq!(
-                select_auth_tier(spiffe, approval, pubkeys, host),
+                select_auth_tier(spiffe, approval, host, false),
                 expected,
-                "spiffe={spiffe} approval={approval} pubkeys={pubkeys} host_verified={host}"
+                "spiffe={spiffe} approval={approval} host_verified={host}"
+            );
+            let with_peer = match expected {
+                AuthTier::Unproven | AuthTier::HostVsock => AuthTier::PodPeer,
+                other => other,
+            };
+            assert_eq!(
+                select_auth_tier(spiffe, approval, host, true),
+                with_peer,
+                "spiffe={spiffe} approval={approval} host_verified={host} pod_peer"
             );
         }
     }
@@ -1219,19 +983,36 @@ mod ed25519_approval_tests {
         assert!(matches!(result, Err(AuthError::InvalidSignature)));
     }
 
-    /// An HMAC-shaped signature (32 bytes, the old primitive) is refused by
-    /// length before any curve math — the legacy secret cannot approve here.
+    /// **The deleted tier, driven to refusal.** An approval exactly as a
+    /// client of the legacy HMAC tier signed it — the same headers, the same
+    /// `"{round}.{ts}.{actor}.{body}"` framing (and the drand-less
+    /// `"{ts}.{actor}.{body}"` one), MAC'd with a shared approval key — is
+    /// refused. It is a 32-byte MAC, not a 64-byte signature, so it fails by
+    /// length before any curve math; there is no verifier left that would
+    /// recompute it. Before 2026-11-21 a proxy started with
+    /// `--approval-secret` and no keys accepted exactly these bytes.
     #[test]
-    fn an_hmac_signature_is_not_a_valid_ed25519_signature() {
+    fn an_hmac_signed_approval_is_refused() {
+        let shared = b"the-old-approval-secret";
         let key = signing_key(1);
-        let round = drand::current_expected_round();
         let ts = now();
-        let body = b"body";
-        let mut headers = signed_headers(&key, Some(round), ts, body);
-        let hmac_sig = sign_message(b"the-old-approval-secret", b"whatever");
-        headers.insert(HEADER_SIGNATURE, HeaderValue::from_str(&hmac_sig).unwrap());
-        let result = verify_http_with_ed25519_drand(&headers, body, &verifier_for(&[&key], true));
-        assert!(matches!(result, Err(AuthError::InvalidSignature)));
+        let body = br#"{"operation":"bash rm","count":1,"nonce":"n-1"}"#;
+        let round = drand::current_expected_round();
+        for (round, drand) in [(Some(round), true), (None, false)] {
+            let mut headers = signed_headers(&key, round, ts, body);
+            let prefix = match round {
+                Some(r) => format!("{r}.{ts}.approver."),
+                None => format!("{ts}.approver."),
+            };
+            let hmac_sig = sign_message(shared, &signed_message(prefix, body));
+            headers.insert(HEADER_SIGNATURE, HeaderValue::from_str(&hmac_sig).unwrap());
+            let result =
+                verify_http_with_ed25519_drand(&headers, body, &verifier_for(&[&key], drand));
+            assert!(
+                matches!(result, Err(AuthError::InvalidSignature)),
+                "drand={drand}: {result:?}"
+            );
+        }
     }
 
     /// **Malformed keys stop startup, they are not skipped.** A typo'd entry
@@ -1254,6 +1035,75 @@ mod ed25519_approval_tests {
         assert!(
             ApprovalVerifier::from_hex_list("  ", Duration::from_secs(60), None).is_err(),
             "an empty list is not a verifier"
+        );
+    }
+}
+
+#[cfg(test)]
+mod client_signer_interop {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderName, HeaderValue};
+    use nucleus_client::sign_approval_headers_ed25519;
+
+    fn headers_from(signed: &nucleus_client::DrandSignedHeaders) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in &signed.headers {
+            h.insert(
+                HeaderName::from_bytes(k.as_bytes()).expect("static header name"),
+                HeaderValue::from_str(v).expect("ascii header value"),
+            );
+        }
+        h
+    }
+
+    /// The client's Ed25519 approval signer must produce something THIS verifier
+    /// accepts.
+    ///
+    /// Testing the signer against a message the test rebuilds itself would only
+    /// prove the signer agrees with the test. The point of putting this here is
+    /// that it runs against the real `verify_http_with_ed25519_drand` — if the
+    /// two ever disagree about the message bytes, the header names, or the
+    /// signature encoding, this fails rather than a live pod failing.
+    #[test]
+    fn the_client_ed25519_signer_satisfies_this_verifier() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let pubkey_hex = hex::encode(key.verifying_key().to_bytes());
+        let body = br#"{"operation":"WriteFiles x.txt","count":1}"#;
+        let round = drand::current_expected_round();
+
+        let signed = sign_approval_headers_ed25519(&key, round, Some("nucleus-perf"), body);
+        let verifier = ApprovalVerifier::from_hex_list(
+            &pubkey_hex,
+            Duration::from_secs(60),
+            Some(DrandConfig::default()),
+        )
+        .expect("one well-formed key");
+
+        let ctx = verify_http_with_ed25519_drand(&headers_from(&signed), body, &verifier)
+            .expect("the client's signature must verify");
+        assert_eq!(ctx.actor, Some("nucleus-perf".to_string()));
+    }
+
+    /// Non-vacuity: a signature from a DIFFERENT key must be refused. Without
+    /// this, a verifier that accepted anything would pass the test above.
+    #[test]
+    fn a_signature_from_an_unconfigured_key_is_refused() {
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let other = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let body = b"body";
+        let round = drand::current_expected_round();
+
+        let signed = sign_approval_headers_ed25519(&signer, round, Some("a"), body);
+        let verifier = ApprovalVerifier::from_hex_list(
+            &hex::encode(other.verifying_key().to_bytes()),
+            Duration::from_secs(60),
+            Some(DrandConfig::default()),
+        )
+        .expect("one well-formed key");
+
+        assert!(
+            verify_http_with_ed25519_drand(&headers_from(&signed), body, &verifier).is_err(),
+            "a key the operator did not configure must not approve anything"
         );
     }
 }

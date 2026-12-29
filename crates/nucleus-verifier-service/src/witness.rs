@@ -187,7 +187,7 @@ pub enum WitnessError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey, SECRET_KEY_LENGTH};
+    use ed25519_dalek::{SECRET_KEY_LENGTH, Signer, SigningKey};
 
     fn fixture_signer(seed: u8) -> (SigningKey, String) {
         let key = SigningKey::from_bytes(&[seed; SECRET_KEY_LENGTH]);
@@ -237,7 +237,7 @@ mod tests {
                 peer_pubkey_hex: format!("{i:02x}"),
                 sth_json: "{}".to_string(),
                 signature_b64: "".to_string(),
-                accepted_at_ms: i as i64,
+                accepted_at_ms: i64::from(i),
             });
         }
         assert_eq!(ring.len(), 2);

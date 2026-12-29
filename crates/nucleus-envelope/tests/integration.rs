@@ -3,11 +3,14 @@
 //! Plus falsification tests (tampered edge, reorder, attacker-controlled
 //! JWKS) that pin the v1 security boundary.
 
-use nucleus_envelope::{verify_bundle, BundleBuilder, TrustAnchor, VerifyBundleError};
+use nucleus_envelope::{
+    Bundle, BundleBuilder, ENVELOPE_SCHEMA_VERSION, MIN_SUPPORTED_ENVELOPE_SCHEMA_VERSION,
+    TrustAnchor, VerifyBundleError, verify_bundle,
+};
 use nucleus_lineage::{
-    canonical_edge_bytes, edge_content_hash, CallSpiffeId, Ed25519Witness, EdgeKind, EdgeSigner,
-    InMemorySink, InProcessWitness, Jwks, LineageEdge, LineageSink, LocalIssuer, MerkleConfig,
-    MerkleSink, Proof, WitnessClient,
+    CallSpiffeId, Ed25519Witness, EdgeKind, EdgeSigner, InMemorySink, InProcessWitness, Jwks,
+    LineageEdge, LineageSink, LocalIssuer, MerkleConfig, MerkleSink, Proof, WitnessClient,
+    canonical_edge_bytes, edge_content_hash,
 };
 use tempfile::tempdir;
 
@@ -277,6 +280,111 @@ fn attacker_jwks_passes_self_check_but_fails_against_real_anchor() {
     assert!(
         matches!(err, VerifyBundleError::Chain { .. }),
         "expected chain failure (UnknownKid inside), got {err:?}"
+    );
+}
+
+/// #3318: one honest bundle, verified against the out-of-band anchor, then
+/// one forgery per structural check `verify_bundle` makes before and during
+/// the chain walk — each refused by the variant that names it. The honest
+/// bundle verifying first is what makes every refusal the check firing, not
+/// a verifier that refuses everything.
+#[test]
+fn verify_bundle_admits_the_anchored_bundle_and_refuses_each_forgery() {
+    let issuer = LocalIssuer::random().unwrap();
+    let sink = InMemorySink::new();
+    populate_session(&sink, &issuer);
+    let jwks: Jwks = serde_json::from_value(issuer.publish_jwks()).unwrap();
+    let honest = BundleBuilder::new(pod())
+        .payload(serde_json::json!({"summary": "ok"}))
+        .sink(&sink)
+        .jwks(jwks)
+        .require_signed()
+        .build()
+        .unwrap();
+    let anchor = trusted_anchor(&issuer);
+    let report = verify_bundle(&honest, &anchor).expect("the honest bundle verifies");
+    assert_eq!(report.edge_count, 3);
+    assert!(!report.trust_mode_self_check_only);
+
+    let forge = |edit: &dyn Fn(&mut Bundle)| {
+        let mut forged = honest.clone();
+        edit(&mut forged);
+        verify_bundle(&forged, &anchor).expect_err("a forgery must not verify")
+    };
+
+    let err = forge(&|b: &mut Bundle| b.envelope.meta.schema_version = ENVELOPE_SCHEMA_VERSION + 1);
+    assert!(
+        matches!(err, VerifyBundleError::UnsupportedSchema { .. }),
+        "{err:?}"
+    );
+
+    let err = forge(&|b: &mut Bundle| {
+        b.envelope.meta.schema_version = MIN_SUPPORTED_ENVELOPE_SCHEMA_VERSION - 1
+    });
+    assert!(
+        matches!(err, VerifyBundleError::SchemaTooOld { .. }),
+        "{err:?}"
+    );
+
+    // A tool-call id claimed as the session: not a pod.
+    let err = forge(&|b: &mut Bundle| {
+        b.envelope.session_root = pod().derive_tool("Read", Some(b"input bytes")).unwrap()
+    });
+    assert!(
+        matches!(err, VerifyBundleError::SessionRootNotPod { .. }),
+        "{err:?}"
+    );
+
+    // Every edge dropped: an empty envelope authenticates nothing.
+    let err = forge(&|b: &mut Bundle| b.envelope.edges.clear());
+    assert!(matches!(err, VerifyBundleError::EmptyEnvelope), "{err:?}");
+
+    // The pod-admit head dropped: the chain starts at a tool call.
+    let err = forge(&|b: &mut Bundle| {
+        b.envelope.edges.remove(0);
+    });
+    assert!(matches!(err, VerifyBundleError::BadHead { .. }), "{err:?}");
+
+    // A parent from another pod's lineage grafted onto a session edge.
+    let foreign = CallSpiffeId::pod("prod.example.com", "agents", "other").unwrap();
+    let err = forge(&|b: &mut Bundle| b.envelope.edges[2].parents.push(foreign.clone()));
+    assert!(
+        matches!(
+            err,
+            VerifyBundleError::OutsideRoot {
+                index: 2,
+                endpoint: "parent",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // An edge's content edited after signing.
+    let err = forge(&|b: &mut Bundle| {
+        b.envelope.edges[1].child = pod().derive_tool("Bash", Some(b"different")).unwrap()
+    });
+    assert!(
+        matches!(err, VerifyBundleError::Chain { index: 1, .. }),
+        "{err:?}"
+    );
+
+    // The whole session re-signed by a key the anchor does not name.
+    let attacker = LocalIssuer::random().unwrap();
+    let attacker_sink = InMemorySink::new();
+    populate_session(&attacker_sink, &attacker);
+    let attacker_jwks: Jwks = serde_json::from_value(attacker.publish_jwks()).unwrap();
+    let resigned = BundleBuilder::new(pod())
+        .payload(serde_json::json!({"summary": "ok"}))
+        .sink(&attacker_sink)
+        .jwks(attacker_jwks)
+        .require_signed()
+        .build()
+        .unwrap();
+    let err = verify_bundle(&resigned, &anchor).expect_err("a foreign signer must not verify");
+    assert!(
+        matches!(err, VerifyBundleError::Chain { index: 0, .. }),
+        "{err:?}"
     );
 }
 
@@ -1238,7 +1346,7 @@ fn v2_1_untrusted_witness_cosignature_does_not_count() {
             .with_trusted_witness(trusted.verifying_key_bytes())
             .cosignature_threshold(1);
     let _ = lenient; // we don't re-verify here because the jwks moved; structural check below is enough
-                     // The key assertion: cosignatures.len() == 2 but only 1 counts.
+    // The key assertion: cosignatures.len() == 2 but only 1 counts.
 }
 
 /// **CRIT-2 from the third skeptical audit.** A single compromised
@@ -1539,14 +1647,16 @@ fn v2_1_zero_threshold_is_default_and_accepts_no_cosignatures() {
         .with_merkle_prover(&sink)
         .build()
         .unwrap();
-    assert!(bundle
-        .envelope
-        .merkle_anchor
-        .as_ref()
-        .unwrap()
-        .sth
-        .cosignatures
-        .is_empty());
+    assert!(
+        bundle
+            .envelope
+            .merkle_anchor
+            .as_ref()
+            .unwrap()
+            .sth
+            .cosignatures
+            .is_empty()
+    );
 
     let trust = TrustAnchor::from_jwks(jwks).with_witness_pubkey(producer_pub);
     let report = verify_bundle(&bundle, &trust).expect("federation disabled, anchor valid");
@@ -1822,4 +1932,75 @@ fn v2_3c_crit3_rejects_oversized_inclusion_proof_audit_path() {
         ),
         "got {err:?}",
     );
+}
+
+/// SECURITY_TODO #30 dual-accept, at the envelope verifier.
+///
+/// A Nucleus-kind cosignature produced BEFORE the domain separator was added
+/// must still count toward the quorum, because a cosignature carries no version
+/// and cannot say which preimage produced it. Without the fallback in
+/// `verify_bundle`, every pre-#30 cosignature silently stops counting and a
+/// federation that was meeting its threshold drops below it — a liveness break
+/// that looks exactly like witness misconfiguration.
+#[test]
+fn a_legacy_preimage_cosignature_still_counts_during_the_dual_accept_window() {
+    let dir = tempdir().unwrap();
+    let inner = InMemorySink::new();
+    let producer = Ed25519Witness::from_seed([90u8; 32]);
+    let producer_pub = producer.verifying_key_bytes();
+    let sink = MerkleSink::new(
+        inner,
+        producer,
+        MerkleConfig::new(dir.path()).with_interval(1000),
+    )
+    .unwrap();
+    let issuer = LocalIssuer::random().unwrap();
+    let p = pod();
+    sink.emit(signed_edge(
+        &issuer,
+        LineageEdge::pod_admit(p.clone()),
+        None,
+    ))
+    .unwrap();
+    let jwks: Jwks = serde_json::from_value(issuer.publish_jwks()).unwrap();
+
+    let mut bundle = BundleBuilder::new(p)
+        .payload(serde_json::json!({}))
+        .sink(&sink)
+        .jwks(jwks.clone())
+        .with_merkle_prover(&sink)
+        .build()
+        .unwrap();
+
+    let anchor = bundle.envelope.merkle_anchor.as_mut().unwrap();
+    let root: [u8; 32] = hex::decode(&anchor.sth.root_hash_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    // Cosign the PRE-#30 bytes deliberately, as an old witness would have.
+    let seed = [213u8; 32];
+    let signer = Ed25519Witness::from_seed(seed);
+    let witness = InProcessWitness::from_witness(Ed25519Witness::from_seed(seed));
+    let legacy = nucleus_lineage::canonical_sth_bytes_legacy(
+        anchor.sth.tree_size,
+        anchor.sth.timestamp_ms,
+        &root,
+    );
+    anchor.sth.cosignatures.push(nucleus_lineage::Cosignature {
+        witness_kid: witness.kid().to_string(),
+        signature: signer.sign_message(&legacy).to_vec(),
+        timestamp_ms: 1_700_000_000_000,
+        kind: nucleus_lineage::CosignatureKind::Nucleus,
+    });
+
+    let witness_pub = witness.verifying_key_bytes();
+    let trust = TrustAnchor::from_jwks(jwks)
+        .with_witness_pubkey(producer_pub)
+        .with_trusted_witness(witness_pub)
+        .cosignature_threshold(1);
+
+    let report = verify_bundle(&bundle, &trust)
+        .expect("a legacy-preimage cosignature must still count during the dual-accept window");
+    assert_eq!(report.cosignatures_verified, 1);
 }

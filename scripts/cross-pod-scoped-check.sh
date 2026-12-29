@@ -69,8 +69,11 @@ set -uo pipefail
 cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)"
 
 PORT="${NUCLEUS_SCOPED_TEST_PORT:-8103}"
-URL="http://127.0.0.1:$PORT"
-SECRET="$(printf 'a%.0s' {1..64})"
+# `https://` since Move B: the node's HTTP listener requires mTLS
+# unconditionally now, with no anonymous-TLS fallback — see
+# cross-pod-lineage-check.sh's own note on this for the detail.
+URL="https://127.0.0.1:$PORT"
+TRUST_DOMAIN="nucleus.local"   # the node's own --identity-trust-domain default
 WORK="$(mktemp -d)"
 NODE_PID=""
 cleanup() { [[ -n "$NODE_PID" ]] && kill "$NODE_PID" 2>/dev/null; rm -rf "$WORK"; }
@@ -86,18 +89,44 @@ fi
 for b in "$NODE" "$CLI" "$TP"; do [[ -x "$b" ]] || { echo "ERROR: missing binary $b"; exit 1; }; done
 TP="$(cd "$(dirname "$TP")" && pwd)/$(basename "$TP")"
 
-"$NODE" --auth-secret "$SECRET" --proxy-auth-secret "$SECRET" --proxy-approval-secret "$SECRET" \
+# See cross-pod-lineage-check.sh's own note: the node mints the CLI's mTLS
+# identity into an operator-only directory (--operator-identity-dir, Program C
+# C2); this check never reads the node's CA key.
+IDENTITY_DIR="$WORK/operator"
+"$NODE" \
     --listen "127.0.0.1:$PORT" --state-dir "$WORK/state" --driver local --allow-local-driver \
+    --root-minter-spiffe-id "spiffe://$TRUST_DOMAIN/ns/default/sa/test-cli" \
+    --operator-identity-dir "$IDENTITY_DIR" \
     --tool-proxy-path "$TP" >"$WORK/node.log" 2>&1 &
 NODE_PID=$!
+
+ca_ready=0
+for _ in $(seq 1 40); do
+    [[ -f "$IDENTITY_DIR/cert.pem" && -f "$IDENTITY_DIR/key.pem" && -f "$IDENTITY_DIR/trust-bundle.pem" ]] && { ca_ready=1; break; }
+    sleep 0.25
+done
+[[ "$ca_ready" -eq 1 ]] || { echo "ERROR: node never wrote the operator identity under $IDENTITY_DIR"; tail -20 "$WORK/node.log"; exit 1; }
+
+# `ns/default/sa/*` — an ORCHESTRATOR prefix (AuthorizationPolicy::default);
+# `ns/system/sa/cli` (nucleus-cli's own convention) is NOT authorized for pod
+# management. See cross-pod-lineage-check.sh's own note.
+# The SAME identity is passed to the node as --root-minter-spiffe-id above:
+# since pod_authority, exactly one identity may create a pod from a bare
+# (certificate-less) policy, and every other caller must prove authority.
+
+N() {
+    "$CLI" node --url "$URL" \
+        --tls-cert "$IDENTITY_DIR/cert.pem" --tls-key "$IDENTITY_DIR/key.pem" \
+        --trust-bundle "$IDENTITY_DIR/trust-bundle.pem" \
+        "$@" 2>/dev/null | grep -viE "Starting nucleus|config_path"
+}
+
 ready=0
 for _ in $(seq 1 40); do
-    [[ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/health" 2>/dev/null)" == "200" ]] && { ready=1; break; }
+    N health >/dev/null 2>&1 && { ready=1; break; }
     sleep 0.25
 done
 [[ "$ready" -eq 1 ]] || { echo "ERROR: node not healthy"; tail -20 "$WORK/node.log"; exit 1; }
-
-N() { "$CLI" node --url "$URL" --auth-secret "$SECRET" "$@" 2>/dev/null | grep -viE "Starting nucleus|config_path"; }
 
 # Pod A: an orchestrator (holds manage_pods) with pod-mgmt enabled, so its
 # tool-proxy carries A's caller token and can call the management API.

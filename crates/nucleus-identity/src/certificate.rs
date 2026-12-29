@@ -86,7 +86,12 @@ impl WorkloadCertificate {
 
     /// Checks if this certificate is expired.
     pub fn is_expired(&self) -> bool {
-        Utc::now() >= self.expiry
+        self.is_expired_at(Utc::now())
+    }
+
+    /// Checks expiry at the supplied instant, using the same boundary as live checks.
+    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+        now >= self.expiry
     }
 
     /// Checks if this certificate will expire within the given duration.
@@ -162,29 +167,38 @@ impl Certificate {
         &self.pem
     }
 
-    /// Extracts the SPIFFE identity from the certificate's SAN extension.
+    /// Extracts the SPIFFE identity from an X.509-SVID, enforcing the spec's
+    /// validation rules.
+    ///
+    /// # Why this is strict
+    ///
+    /// This used to return the FIRST SAN entry starting with `spiffe://`. The
+    /// X.509-SVID standard says an SVID "MUST contain exactly one URI SAN", and
+    /// that validators MUST reject certificates carrying more. First-match is
+    /// not a lenient reading of that rule — it is an **impersonation vector**:
+    /// a certificate bearing both `spiffe://td/victim` and `spiffe://td/attacker`
+    /// was accepted, and which identity nucleus believed depended on DER
+    /// encoding order. Two components parsing the same peer could disagree.
+    ///
+    /// That matters because this is an authorization input. `nucleus-node`'s
+    /// `auth` path and the tool-proxy's mTLS path both decide *who a peer is*
+    /// from this value.
+    ///
+    /// # What is checked
+    ///
+    /// Per <https://github.com/spiffe/spiffe/blob/main/standards/X509-SVID.md>:
+    ///
+    /// * exactly one URI SAN (not "the first one that looks right"),
+    /// * `cA` is false — a CA certificate is not an SVID,
+    /// * neither `keyCertSign` nor `cRLSign` is asserted.
+    ///
+    /// The remaining leaf rules — the `spiffe` scheme and a non-root path
+    /// component — are enforced by [`Identity::from_spiffe_uri`], which rejects
+    /// both a foreign scheme and `spiffe://trust.domain/`. They are not
+    /// re-implemented here; one parser owning one rule is the point of this
+    /// function.
     pub fn extract_spiffe_identity(&self) -> Result<Identity> {
-        let (_, cert) = x509_parser::parse_x509_certificate(&self.der)
-            .map_err(|e| Error::Certificate(format!("failed to parse certificate: {e}")))?;
-
-        // Look for Subject Alternative Name extension
-        for ext in cert.extensions() {
-            if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) =
-                ext.parsed_extension()
-            {
-                for name in &san.general_names {
-                    if let x509_parser::extensions::GeneralName::URI(uri) = name {
-                        if uri.starts_with("spiffe://") {
-                            return Identity::from_spiffe_uri(uri);
-                        }
-                    }
-                }
-            }
-        }
-
-        Err(Error::Certificate(
-            "no SPIFFE URI found in certificate SAN".to_string(),
-        ))
+        Identity::from_spiffe_uri(&spiffe_uri_from_svid(&self.der)?)
     }
 
     /// Returns the certificate's not-after (expiry) time.
@@ -350,9 +364,330 @@ fn pem_to_der(pem_str: &str, _expected_label: &str) -> Result<Vec<u8>> {
     Ok(parsed.into_contents())
 }
 
+/// The validated SPIFFE URI of an X.509-SVID.
+///
+/// This is the single place nucleus decides what SPIFFE ID a certificate
+/// carries. It existed in seven copies before — `certificate.rs`, `tls.rs`,
+/// `ca/self_signed.rs`, `nucleus-node`'s `auth`, and the tool-proxy's `mtls`
+/// and `sandbox_proof` — each looping the SAN list and returning the FIRST
+/// entry starting with `spiffe://`.
+///
+/// That is not a lenient reading of the standard, it is an impersonation
+/// vector. The X.509-SVID spec says an SVID "MUST contain exactly one URI SAN"
+/// and that validators MUST reject certificates carrying more; with first-match
+/// a certificate naming both `spiffe://td/victim` and `spiffe://td/attacker`
+/// was accepted, and which identity nucleus believed depended on DER encoding
+/// order. Two of those call sites — `auth` and `mtls` — decide *who a peer is*,
+/// so two components could disagree about the same peer.
+///
+/// Enforced here, per
+/// <https://github.com/spiffe/spiffe/blob/main/standards/X509-SVID.md>:
+///
+/// * exactly one URI SAN,
+/// * `cA` is false,
+/// * neither `keyCertSign` nor `cRLSign` is asserted,
+/// * the URI is a well-formed SPIFFE ID with a non-root path — delegated to
+///   [`Identity::from_spiffe_uri`], which rejects a foreign scheme and a bare
+///   `spiffe://trust.domain/`. The URI is returned as it appeared, so callers
+///   that want the string do not pay for a reserialisation.
+pub fn spiffe_uri_from_svid(cert_der: &[u8]) -> Result<String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
+        .map_err(|e| Error::Certificate(format!("failed to parse certificate: {e}")))?;
+    spiffe_uri_from_parsed_svid(&cert)
+}
+
+/// [`spiffe_uri_from_svid`] for a certificate that is already parsed.
+///
+/// Same rules, no re-parse. Call sites that hold an
+/// `x509_parser::certificate::X509Certificate` (the tool-proxy's sandbox proof,
+/// `nucleus-spiffe-hail`) use this so that converging on one validator does not
+/// cost them a second DER parse.
+pub fn spiffe_uri_from_parsed_svid(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<String> {
+    use x509_parser::extensions::{GeneralName, ParsedExtension};
+
+    // "Leaf certificates MUST set the cA field to false."
+    if cert.is_ca() {
+        return Err(Error::Certificate(
+            "not an X.509-SVID: cA is true, which is a CA certificate, not a leaf SVID".to_string(),
+        ));
+    }
+
+    // "MUST NOT set keyCertSign or cRLSign." Checked independently of `cA`: a
+    // leaf able to sign certificates or CRLs can mint peers whatever its basic
+    // constraints claim.
+    for ext in cert.extensions() {
+        if let ParsedExtension::KeyUsage(ku) = ext.parsed_extension() {
+            if ku.key_cert_sign() || ku.crl_sign() {
+                return Err(Error::Certificate(
+                    "not an X.509-SVID: key usage asserts keyCertSign or cRLSign".to_string(),
+                ));
+            }
+        }
+    }
+
+    // Collect EVERY URI SAN before deciding. Returning on the first match is
+    // exactly the bug this function exists to remove.
+    let mut uris = Vec::new();
+    for ext in cert.extensions() {
+        if let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() {
+            for name in &san.general_names {
+                if let GeneralName::URI(uri) = name {
+                    uris.push(*uri);
+                }
+            }
+        }
+    }
+
+    match uris.as_slice() {
+        [] => Err(Error::Certificate(
+            "not an X.509-SVID: no URI SAN".to_string(),
+        )),
+        [uri] => {
+            // Parse for validation (scheme, non-root path) but return the URI
+            // as it appeared on the wire.
+            Identity::from_spiffe_uri(uri)?;
+            Ok((*uri).to_string())
+        }
+        many => Err(Error::Certificate(format!(
+            "not an X.509-SVID: {} URI SANs, expected exactly one (a certificate carrying \
+             several identities must be refused, not resolved by order): {}",
+            many.len(),
+            many.join(", ")
+        ))),
+    }
+}
+
+/// The one SPIFFE ID a PKCS#10 request asks for, held to the X.509-SVID rules
+/// the certificate it becomes must meet.
+///
+/// Lives beside [`spiffe_uri_from_svid`] because it is the same decision made
+/// one step earlier — what identity a key is asking to be bound to — and two
+/// parsers of that fact are how the first-match bug in this file's history
+/// happened. `ca/self_signed.rs` keeps its own lenient CSR reader for the
+/// node-internal paths that predate this; the federation exchange, where the
+/// requester is outside the node and chose every byte of the CSR, uses this.
+///
+/// Refused unless:
+///
+/// * the request's self-signature verifies (proof the requester holds the key
+///   the certificate will name);
+/// * the request carries exactly ONE subject-alternative name in total, and it
+///   is a URI — a DNS name or e-mail alongside it is refused, not ignored, since
+///   an SVID carries one name and an extra requested name is either a mistake
+///   or a probe of what the signer copies through;
+/// * that URI is a well-formed SPIFFE ID ([`Identity::from_spiffe_uri`]).
+pub fn spiffe_uri_from_csr_der(csr_der: &[u8]) -> Result<String> {
+    use x509_parser::certification_request::X509CertificationRequest;
+    use x509_parser::prelude::FromDer;
+
+    let (_, csr) = X509CertificationRequest::from_der(csr_der)
+        .map_err(|e| Error::Certificate(format!("failed to parse CSR: {e}")))?;
+    csr.verify_signature()
+        .map_err(|e| Error::Certificate(format!("CSR signature does not verify: {e}")))?;
+    sole_csr_uri(&csr)
+}
+
+// Read the name only after the caller has verified proof of possession.
+// The same SAN rules apply regardless of signature algorithm.
+pub(super) fn sole_csr_uri(
+    csr: &x509_parser::certification_request::X509CertificationRequest<'_>,
+) -> Result<String> {
+    use x509_parser::extensions::{GeneralName, ParsedExtension};
+
+    let mut names = Vec::new();
+    for ext in csr.requested_extensions().into_iter().flatten() {
+        if let ParsedExtension::SubjectAlternativeName(san) = ext {
+            names.extend(san.general_names.iter());
+        }
+    }
+    match names.as_slice() {
+        [GeneralName::URI(uri)] => {
+            Identity::from_spiffe_uri(uri)?;
+            Ok((*uri).to_string())
+        }
+        [] => Err(Error::Certificate(
+            "CSR requests no subject-alternative name".to_string(),
+        )),
+        [_] => Err(Error::Certificate(
+            "CSR's one subject-alternative name is not a URI".to_string(),
+        )),
+        many => Err(Error::Certificate(format!(
+            "CSR requests {} subject-alternative names, expected exactly one SPIFFE URI",
+            many.len()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- X.509-SVID validation --------------------------------------------
+    //
+    // Every case below CONSTRUCTS the offending certificate and asserts it
+    // parses as a certificate first. Without that, a test could pass because
+    // the DER was malformed rather than because the rule fired — a refusal for
+    // the wrong reason proves nothing about the rule.
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+        KeyUsagePurpose, SanType,
+    };
+
+    /// Build a self-signed leaf with the given URI SANs and knobs.
+    fn svid_like(uris: &[&str], is_ca: bool, key_usages: Vec<KeyUsagePurpose>) -> Vec<u8> {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "test");
+        params.distinguished_name = dn;
+        params.is_ca = if is_ca {
+            IsCa::Ca(BasicConstraints::Unconstrained)
+        } else {
+            IsCa::NoCa
+        };
+        params.key_usages = key_usages;
+        params.subject_alt_names = uris
+            .iter()
+            .map(|u| SanType::URI(rcgen::string::Ia5String::try_from(u.to_string()).unwrap()))
+            .collect();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    fn parses_as_a_certificate(der: &[u8]) {
+        assert!(
+            x509_parser::parse_x509_certificate(der).is_ok(),
+            "fixture is not a parseable certificate, so any rejection would be \
+             meaningless"
+        );
+    }
+
+    /// Non-vacuity for the whole group: a conformant SVID must still be
+    /// ACCEPTED and yield the right identity. Without this, a validator that
+    /// refused everything would pass every other test here.
+    #[test]
+    fn a_conformant_svid_is_accepted_and_yields_its_identity() {
+        let der = svid_like(
+            &["spiffe://nucleus.local/ns/default/sa/web"],
+            false,
+            vec![KeyUsagePurpose::DigitalSignature],
+        );
+        parses_as_a_certificate(&der);
+        let id = Certificate::from_der(der)
+            .extract_spiffe_identity()
+            .unwrap();
+        assert_eq!(id.trust_domain(), "nucleus.local");
+        assert_eq!(id.namespace(), "default");
+        assert_eq!(id.service_account(), "web");
+    }
+
+    /// THE case this hardening exists for. A certificate naming two identities
+    /// must be refused outright — NOT resolved to whichever encodes first.
+    #[test]
+    fn a_certificate_bearing_two_spiffe_ids_is_refused_not_resolved() {
+        let der = svid_like(
+            &[
+                "spiffe://nucleus.local/ns/default/sa/victim",
+                "spiffe://nucleus.local/ns/default/sa/attacker",
+            ],
+            false,
+            vec![KeyUsagePurpose::DigitalSignature],
+        );
+        parses_as_a_certificate(&der);
+
+        crate::assert_refused(
+            Certificate::from_der(der).extract_spiffe_identity(),
+            "expected exactly one",
+        );
+    }
+
+    /// Order independence: the same certificate with the SANs swapped must fail
+    /// identically. If the rule were still order-sensitive, exactly one of these
+    /// two tests would pass.
+    #[test]
+    fn the_refusal_does_not_depend_on_san_order() {
+        let der = svid_like(
+            &[
+                "spiffe://nucleus.local/ns/default/sa/attacker",
+                "spiffe://nucleus.local/ns/default/sa/victim",
+            ],
+            false,
+            vec![KeyUsagePurpose::DigitalSignature],
+        );
+        parses_as_a_certificate(&der);
+        assert!(
+            Certificate::from_der(der)
+                .extract_spiffe_identity()
+                .is_err()
+        );
+    }
+
+    /// "Leaf certificates MUST set the cA field to false."
+    #[test]
+    fn a_ca_certificate_is_not_an_svid() {
+        let der = svid_like(
+            &["spiffe://nucleus.local/ns/default/sa/web"],
+            true,
+            vec![KeyUsagePurpose::DigitalSignature],
+        );
+        parses_as_a_certificate(&der);
+        crate::assert_refused(
+            Certificate::from_der(der).extract_spiffe_identity(),
+            "cA is true",
+        );
+    }
+
+    /// "MUST NOT set keyCertSign or cRLSign" — checked independently of `cA`,
+    /// because a leaf that can sign certificates can mint peers regardless of
+    /// what its basic constraints claim.
+    #[test]
+    fn a_leaf_that_can_sign_certificates_is_not_an_svid() {
+        for usage in [KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign] {
+            let der = svid_like(
+                &["spiffe://nucleus.local/ns/default/sa/web"],
+                false,
+                vec![KeyUsagePurpose::DigitalSignature, usage],
+            );
+            parses_as_a_certificate(&der);
+            crate::assert_refused(
+                Certificate::from_der(der).extract_spiffe_identity(),
+                "keyCertSign or cRLSign",
+            );
+        }
+    }
+
+    /// A certificate with no URI SAN at all is not an SVID.
+    #[test]
+    fn a_certificate_without_a_uri_san_is_not_an_svid() {
+        let der = svid_like(&[], false, vec![KeyUsagePurpose::DigitalSignature]);
+        parses_as_a_certificate(&der);
+        crate::assert_refused(
+            Certificate::from_der(der).extract_spiffe_identity(),
+            "no URI SAN",
+        );
+    }
+
+    /// The scheme and non-root-path rules are delegated to
+    /// `Identity::from_spiffe_uri`. Delegation is only safe if it actually
+    /// rejects, so pin that here rather than assuming it.
+    #[test]
+    fn the_delegated_scheme_and_path_rules_still_reject() {
+        for uri in [
+            "https://nucleus.local/ns/default/sa/web", // wrong scheme
+            "spiffe://nucleus.local/",                 // root path only
+        ] {
+            let der = svid_like(&[uri], false, vec![KeyUsagePurpose::DigitalSignature]);
+            parses_as_a_certificate(&der);
+            assert!(
+                Certificate::from_der(der)
+                    .extract_spiffe_identity()
+                    .is_err(),
+                "{uri} must be refused"
+            );
+        }
+    }
 
     #[test]
     fn test_der_to_pem_roundtrip() {
@@ -377,5 +712,50 @@ mod tests {
         let cert = Certificate::from_der(vec![0x30, 0x00]); // Minimal DER
         let bundle = TrustBundle::new(vec![cert]);
         assert_eq!(bundle.roots().len(), 1);
+    }
+
+    // ---- CSR reading (the federation exchange) ------------------------------
+
+    fn csr_with(sans: Vec<SanType>) -> Vec<u8> {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.subject_alt_names = sans;
+        params.serialize_request(&key).unwrap().der().to_vec()
+    }
+
+    fn uri(u: &str) -> SanType {
+        SanType::URI(rcgen::string::Ia5String::try_from(u.to_string()).unwrap())
+    }
+
+    #[test]
+    fn a_csr_naming_one_spiffe_id_yields_it() {
+        let der = csr_with(vec![uri("spiffe://tenant.example/ns/rt/sa/alice")]);
+        assert_eq!(
+            spiffe_uri_from_csr_der(&der).unwrap(),
+            "spiffe://tenant.example/ns/rt/sa/alice"
+        );
+    }
+
+    #[test]
+    fn a_csr_asking_for_any_second_name_is_refused() {
+        let principal = "spiffe://tenant.example/ns/rt/sa/alice";
+        let dns = SanType::DnsName(rcgen::string::Ia5String::try_from("x.example").unwrap());
+        for sans in [
+            vec![uri(principal), dns],
+            vec![uri(principal), uri("spiffe://tenant.example/ns/rt/sa/bob")],
+            vec![],
+        ] {
+            let der = csr_with(sans);
+            assert!(spiffe_uri_from_csr_der(&der).is_err());
+        }
+    }
+
+    #[test]
+    fn a_csr_whose_signature_does_not_verify_is_refused() {
+        let mut der = csr_with(vec![uri("spiffe://tenant.example/ns/rt/sa/alice")]);
+        // The signature BIT STRING is the tail of the DER; flip its last byte.
+        let last = der.len() - 1;
+        der[last] ^= 0x01;
+        assert!(spiffe_uri_from_csr_der(&der).is_err());
     }
 }

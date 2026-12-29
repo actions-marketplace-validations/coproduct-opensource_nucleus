@@ -17,6 +17,12 @@
 //! these measurements.* Do not label this "hardware attestation" or "DICE measured
 //! boot."
 //!
+//! A node with a TPM also quotes each launch, and the leaf names the quote (OID
+//! `.1.7`, ADR 0016 D2). [`VerifiedLaunch::verify_tpm`] checks that quote, and
+//! only a launch verified that way is rooted in the TPM
+//! ([`crate::launch_quote::LaunchRoot::Tpm`]); the rest of this module is the
+//! CA-signed claim alone.
+//!
 //! # DICE-format-compatible encoding
 //!
 //! The DER encoding borrows the TCG DICE `DiceTcbInfo` *format* (FWID hash
@@ -44,9 +50,9 @@
 //! // Embed in certificate via CaClient::sign_attested_csr()
 //! ```
 
-use crate::{oid, Error, Result};
+use crate::{Error, Result, oid};
 use chrono::{DateTime, Utc};
-use ring::digest::{digest, SHA256};
+use ring::digest::{Context, SHA256, digest};
 use std::path::Path;
 
 /// SHA-256 hash (32 bytes).
@@ -508,7 +514,7 @@ fn decode_integer(data: &[u8], pos: &mut usize) -> Result<i64> {
     let mut value: i64 = 0;
     let is_negative = data[*pos] & 0x80 != 0;
     for i in 0..len {
-        value = (value << 8) | (data[*pos + i] as i64);
+        value = (value << 8) | i64::from(data[*pos + i]);
     }
     if is_negative {
         // Sign extend for negative numbers
@@ -597,19 +603,41 @@ pub async fn measure_artifact(path: &Path) -> Result<Hash256> {
     hash_file(path).await
 }
 
-/// Computes SHA-256 hash of a file.
+/// Computes SHA-256 hash of a file, a chunk at a time.
+///
+/// Streamed rather than read whole, because what this measures are microVM images. A 1 GiB
+/// rootfs through `tokio::fs::read` is a 1 GiB allocation on the launch path — and on a pod that
+/// carries a posture claim it happened TWICE, once for the posture gate and once for the launch
+/// attestation, neither knowing the other had just read the same file. The digest is identical
+/// either way; only the peak differs.
 async fn hash_file(path: &Path) -> Result<Hash256> {
-    let contents = tokio::fs::read(path).await.map_err(|e| {
+    use tokio::io::AsyncReadExt as _;
+
+    let io = |e: std::io::Error| {
         Error::Io(std::io::Error::new(
             e.kind(),
             format!("failed to read {}: {}", path.display(), e),
         ))
-    })?;
-    Ok(hash_bytes(&contents))
+    };
+    let mut file = tokio::fs::File::open(path).await.map_err(io)?;
+    let mut ctx = Context::new(&SHA256);
+    // A mebibyte: big enough that the read syscalls disappear against the hashing, small enough
+    // that the buffer is not itself the allocation this exists to avoid.
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).await.map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(ctx.finish().as_ref());
+    Ok(hash)
 }
 
 /// Computes SHA-256 hash of bytes.
-fn hash_bytes(data: &[u8]) -> Hash256 {
+pub fn hash_bytes(data: &[u8]) -> Hash256 {
     let digest = digest(&SHA256, data);
     let mut hash = [0u8; 32];
     hash.copy_from_slice(digest.as_ref());
@@ -753,13 +781,479 @@ pub fn extract_mediation_key_binding(cert_der: &[u8]) -> Option<[u8; 32]> {
     None
 }
 
+/// A launch claim on a leaf that chains to a trusted CA.
+///
+/// # The defect this type exists to make unwritable
+///
+/// `verify_attested_svid` used to read the launch extension (OID
+/// 1.3.6.1.4.1.57212.1.1) off the leaf and never ask who signed the leaf. A
+/// self-signed certificate carrying that OID, made in a few lines of `rcgen` by
+/// anyone, passed `nucleus verify-attestation`. The tool-proxy had fixed the same
+/// defect for itself on 2026-09-29 with a private `VerifiedLaunch`, so a weak
+/// public check and a strong private one decided the same fact (ADR 0007 G-1).
+/// This is now the only `VerifiedLaunch`: the tool-proxy's `SandboxProof::Attested`
+/// holds this type, and `verify_attested_svid` (so `SelfMeasuredBackend` and the
+/// CLI) reads a measured launch only out of one (ADR 0016 D1).
+///
+/// The fields are private, and the struct is built in exactly one place, the
+/// measured arm of [`issued_launch`], after the chain check (C-1, C-2).
+/// [`VerifiedLaunch::verify`] is the public way to mint one. Both halves are
+/// required, in this order: a launch claim on a certificate the trusted CA did not
+/// sign is a forgery, not a weaker form of the real thing.
+///
+/// # Roots (ADR 0016 D2)
+///
+/// [`Self::verify`] roots the launch in the node CA's signature alone
+/// ([`LaunchRoot::NodeCa`]). [`Self::verify_tpm`] also requires the TPM launch
+/// quote the leaf names (OID `.1.7`) to have been taken over this leaf's key and
+/// this measurement, and to appraise `Attested` under the relying party's
+/// reference and anchors ([`LaunchRoot::Tpm`]).
+///
+/// [`LaunchRoot::NodeCa`]: crate::launch_quote::LaunchRoot::NodeCa
+/// [`LaunchRoot::Tpm`]: crate::launch_quote::LaunchRoot::Tpm
+#[derive(Debug)]
+pub struct VerifiedLaunch {
+    spiffe_id: String,
+    launch: LaunchAttestation,
+    root: crate::launch_quote::LaunchRoot,
+}
+
+impl VerifiedLaunch {
+    /// Verify `leaf_der` against `trust_bundle`, then read its launch claim.
+    /// The launch is rooted in the node CA alone (`LaunchRoot::NodeCa`),
+    /// whether or not the leaf names a launch quote.
+    ///
+    /// # Errors
+    ///
+    /// The leaf does not chain to the bundle, names no SPIFFE ID, or carries no
+    /// parseable launch attestation.
+    pub fn verify(leaf_der: &[u8], trust_bundle: &crate::TrustBundle) -> Result<Self> {
+        match issued_launch(leaf_der, trust_bundle)? {
+            IssuedLaunch::Measured(verified) => Ok(verified),
+            IssuedLaunch::Unmeasured(tier) => Err(Error::VerificationFailed(unmeasured(tier))),
+            IssuedLaunch::Unstated => Err(Error::VerificationFailed(
+                "verified leaf carries no parseable launch attestation".to_string(),
+            )),
+        }
+    }
+
+    /// [`Self::verify`], then the TPM root: `quote_document` is the document
+    /// the leaf names (OID `.1.7`), its quote was taken over the nonce
+    /// recomputed from this leaf's `SubjectPublicKeyInfo` and measurement, and
+    /// it appraises `Attested` under `policy` (`LaunchRoot::Tpm`).
+    ///
+    /// The caller fetches the document (the node serves it on its anonymous
+    /// evidence listener, by the digest the leaf names); nothing here does I/O.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::verify`]'s, or any check of [`crate::launch_quote`]: no quote
+    /// named, a different document, a quote over another key or measurement, a
+    /// refused quote, or a tier other than `Attested`.
+    pub fn verify_tpm(
+        leaf_der: &[u8],
+        trust_bundle: &crate::TrustBundle,
+        quote_document: &[u8],
+        policy: &crate::launch_quote::LaunchQuotePolicy<'_>,
+    ) -> Result<Self> {
+        let Self {
+            spiffe_id,
+            launch,
+            root: _,
+        } = Self::verify(leaf_der, trust_bundle)?;
+        let appraised =
+            crate::launch_quote::appraise_launch_quote(leaf_der, &launch, quote_document, policy)?;
+        Ok(Self {
+            spiffe_id,
+            launch,
+            root: crate::launch_quote::LaunchRoot::Tpm(Box::new(appraised)),
+        })
+    }
+
+    /// What the launch is rooted in.
+    pub fn root(&self) -> &crate::launch_quote::LaunchRoot {
+        &self.root
+    }
+
+    /// The workload identity the verified leaf names.
+    pub fn spiffe_id(&self) -> &str {
+        &self.spiffe_id
+    }
+
+    /// The launch measurement the verified leaf carries.
+    pub fn launch(&self) -> &LaunchAttestation {
+        &self.launch
+    }
+}
+
+/// The one decider: the leaf chains to a root in `trust_bundle`, and then its
+/// launch claim, if it carries one. The issuer is checked first and always, so
+/// "carries no attestation" is said only of a leaf a trusted CA signed.
+fn issued_launch(leaf_der: &[u8], trust_bundle: &crate::TrustBundle) -> Result<IssuedLaunch> {
+    issued_launch_through(leaf_der, &[], trust_bundle)
+}
+
+/// [`issued_launch`] for a leaf the peer sent with `intermediates` (a TLS
+/// handshake), so a chain through an intermediate is checked as the handshake
+/// checked it.
+fn issued_launch_through(
+    leaf_der: &[u8],
+    intermediates: &[&[u8]],
+    trust_bundle: &crate::TrustBundle,
+) -> Result<IssuedLaunch> {
+    let leaf = crate::certificate::Certificate::from_der(leaf_der.to_vec());
+    crate::did_builder::verify_svid_chain_through(&leaf, intermediates, trust_bundle).map_err(
+        |e| Error::VerificationFailed(format!("leaf is not issued by a trusted CA: {e}")),
+    )?;
+    let launch = extract_launch_attestation(leaf_der);
+    // A launch extension that does not parse is not an absent one (A-2): read
+    // as absent, it would make a launch claim nobody can check look like a leaf
+    // that made none.
+    if launch.is_none() && carries_extension(leaf_der, crate::oid::OID_NUCLEUS_ATTESTATION_BYTES) {
+        return Err(Error::VerificationFailed(
+            "leaf carries an unreadable launch-attestation extension".into(),
+        ));
+    }
+    match (launch, extract_unmeasured_launch(leaf_der)?) {
+        (Some(launch), None) => {
+            let spiffe_id = crate::spiffe_uri_from_svid(leaf_der).map_err(|e| {
+                Error::VerificationFailed(format!("verified leaf has no SPIFFE ID: {e}"))
+            })?;
+            Ok(IssuedLaunch::Measured(VerifiedLaunch {
+                spiffe_id,
+                launch,
+                root: crate::launch_quote::LaunchRoot::NodeCa,
+            }))
+        }
+        (None, Some(tier)) => Ok(IssuedLaunch::Unmeasured(tier)),
+        (None, None) => Ok(IssuedLaunch::Unstated),
+        // Two answers to one question is not a launch claim of either kind.
+        (Some(_), Some(tier)) => Err(Error::VerificationFailed(format!(
+            "leaf claims both a measured launch and an unmeasured `{}` launch",
+            tier.as_str()
+        ))),
+    }
+}
+
+/// Whether the certificate carries an extension with OID `oid_bytes`. A leaf
+/// that does not parse carries none: every caller has already chain-checked it.
+fn carries_extension(cert_der: &[u8], oid_bytes: &[u8]) -> bool {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    X509Certificate::from_der(cert_der).is_ok_and(|(_, cert)| {
+        cert.extensions()
+            .iter()
+            .any(|e| e.oid.as_bytes() == oid_bytes)
+    })
+}
+
+/// What a leaf a trusted CA signed says about the launch it identifies.
+enum IssuedLaunch {
+    /// The node's measurement of the kernel, rootfs and config it launched, on a
+    /// leaf that chains: the only arm that builds a [`VerifiedLaunch`].
+    Measured(VerifiedLaunch),
+    /// The tier that launched it cannot measure a launch, and the leaf says so.
+    Unmeasured(UnmeasuredTier),
+    /// Neither: an identity that is not a pod launch (a node, a client).
+    Unstated,
+}
+
+fn unmeasured(tier: UnmeasuredTier) -> String {
+    format!(
+        "the launch is unmeasured: the `{}` tier cannot measure what it launches, and a \
+         measured launch is required",
+        tier.as_str()
+    )
+}
+
+/// A tier that launches workloads without measuring them, named in the leaf
+/// (OID `.1.6`) so the absence of a measurement is stated, never inferred from a
+/// missing extension.
+///
+/// No `Default` (ADR 0007 B-1); every match over it is exhaustive (E-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmeasuredTier {
+    /// A container runtime.
+    Container,
+    /// A process on the node, no VM (`local-driver`).
+    Local,
+    /// Apple Virtualization.framework.
+    AppleVz,
+    /// The host tier: `nucleus run --local`, `nucleus shell`.
+    Host,
+}
+
+impl UnmeasuredTier {
+    /// Every tier, for tests and censuses.
+    pub const ALL: [UnmeasuredTier; 4] = [Self::Container, Self::Local, Self::AppleVz, Self::Host];
+
+    /// The name the extension carries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Container => "container",
+            Self::Local => "local",
+            Self::AppleVz => "apple-vz",
+            Self::Host => "host",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == name)
+    }
+
+    /// The extension value: the DER `UTF8String` of [`Self::as_str`].
+    ///
+    /// # Errors
+    ///
+    /// A name too long for a short-form DER length (none of today's).
+    pub fn extension_value(self) -> Result<Vec<u8>> {
+        let name = self.as_str().as_bytes();
+        let len = u8::try_from(name.len())
+            .ok()
+            .filter(|l| *l < 0x80)
+            .ok_or_else(|| Error::Internal(format!("tier name `{}` is too long", self.as_str())))?;
+        let mut der = vec![0x0c, len];
+        der.extend_from_slice(name);
+        Ok(der)
+    }
+}
+
+/// The unmeasured-launch tier a leaf names, if it carries the extension.
+///
+/// # Errors
+///
+/// The extension is present but its value is not one known tier: a statement
+/// nobody can read is refused, never read as absent (ADR 0007 A-2).
+pub fn extract_unmeasured_launch(cert_der: &[u8]) -> Result<Option<UnmeasuredTier>> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let Ok((_, cert)) = X509Certificate::from_der(cert_der) else {
+        return Ok(None);
+    };
+    let Some(ext) = cert
+        .extensions()
+        .iter()
+        .find(|e| e.oid.as_bytes() == crate::oid::OID_NUCLEUS_UNMEASURED_LAUNCH_BYTES)
+    else {
+        return Ok(None);
+    };
+    let tier = match ext.value {
+        [0x0c, len, name @ ..] if usize::from(*len) == name.len() => std::str::from_utf8(name)
+            .ok()
+            .and_then(UnmeasuredTier::parse),
+        _ => None,
+    };
+    tier.map(Some).ok_or_else(|| {
+        Error::VerificationFailed("leaf carries an unreadable unmeasured-launch extension".into())
+    })
+}
+
+/// The isolation profile a measured launch was admitted under, named in the
+/// leaf (OID `.1.8`) so a relying party with no node state knows the peer is an
+/// eval cell (ADR 0016 D4).
+///
+/// It mirrors `nucleus_spec::isolation_profile::IsolationProfile`, which this
+/// crate does not depend on; the node maps one to the other in one exhaustive
+/// `match`. No `Default` (ADR 0007 B-1); every match over it is exhaustive (E-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvidProfile {
+    /// The node's ordinary admission.
+    Standard,
+    /// ADR 0013's eval cell: its handshake requires a verified launch.
+    EvalCell,
+}
+
+impl SvidProfile {
+    /// Every profile, for tests and censuses.
+    pub const ALL: [SvidProfile; 2] = [Self::Standard, Self::EvalCell];
+
+    /// The name the extension carries: the spelling of the spec's profile label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::EvalCell => "eval-cell",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == name)
+    }
+
+    /// The extension value: the DER `UTF8String` of [`Self::as_str`].
+    ///
+    /// # Errors
+    ///
+    /// A name too long for a short-form DER length (none of today's).
+    pub fn extension_value(self) -> Result<Vec<u8>> {
+        let name = self.as_str().as_bytes();
+        let len = u8::try_from(name.len())
+            .ok()
+            .filter(|l| *l < 0x80)
+            .ok_or_else(|| Error::Internal(format!("profile `{}` is too long", self.as_str())))?;
+        let mut der = vec![0x0c, len];
+        der.extend_from_slice(name);
+        Ok(der)
+    }
+}
+
+/// The isolation profile a leaf names, if it carries the extension (OID `.1.8`).
+///
+/// # Errors
+///
+/// The leaf does not parse, or it carries the extension with a value that is
+/// not one known profile: a statement nobody can read is refused, never read as
+/// absent, and never as standard (ADR 0007 A-2, B-3).
+pub fn extract_isolation_profile(cert_der: &[u8]) -> Result<Option<SvidProfile>> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let (_, cert) = X509Certificate::from_der(cert_der)
+        .map_err(|e| Error::Certificate(format!("leaf does not parse: {e}")))?;
+    let Some(ext) = cert
+        .extensions()
+        .iter()
+        .find(|e| e.oid.as_bytes() == crate::oid::OID_NUCLEUS_ISOLATION_PROFILE_BYTES)
+    else {
+        return Ok(None);
+    };
+    let profile = match ext.value {
+        [0x0c, len, name @ ..] if usize::from(*len) == name.len() => {
+            std::str::from_utf8(name).ok().and_then(SvidProfile::parse)
+        }
+        _ => None,
+    };
+    profile.map(Some).ok_or_else(|| {
+        Error::VerificationFailed("leaf carries an unreadable isolation-profile extension".into())
+    })
+}
+
+/// What a TLS handshake admitted a client certificate as (ADR 0016 D4).
+///
+/// Built only by [`admit_peer_launch`], which every mTLS acceptor runs at the
+/// handshake (`tls::LaunchCheckingClientVerifier`). Closed (E-2).
+#[derive(Debug)]
+pub enum PeerLaunch {
+    /// An eval cell whose measured launch verified against the bundle.
+    EvalCell(VerifiedLaunch),
+    /// A standard pod whose measured launch verified against the bundle.
+    Standard(VerifiedLaunch),
+    /// A standard pod on a tier that cannot measure a launch, which says so.
+    Unmeasured(UnmeasuredTier),
+    /// A leaf that states no launch at all: a node, an operator, a client.
+    NoLaunch,
+}
+
+/// The handshake's launch decision for a client certificate (ADR 0016 D4).
+///
+/// The chain is checked first, always, by the one decider [`VerifiedLaunch`]
+/// uses. Then:
+///
+/// - an **eval-cell** leaf (OID `.1.8` = `eval-cell`) is admitted only with a
+///   measured launch that verifies; an unmeasured or absent launch is refused;
+/// - a **standard** leaf that carries a launch must verify, and one that carries
+///   none is tolerated (a node, an operator, a pre-profile pod);
+/// - an unreadable profile, launch, unmeasured-tier or launch-quote extension is
+///   refused, never read as absent (A-2);
+/// - a profile on a leaf with no measured launch is two answers to one question
+///   (the node states a profile only on a measured launch), and is refused.
+///
+/// `intermediates` are the DER certificates the peer sent after its leaf.
+///
+/// # Errors
+///
+/// Each refusal above, by name.
+pub fn admit_peer_launch(
+    leaf_der: &[u8],
+    intermediates: &[&[u8]],
+    trust_bundle: &crate::TrustBundle,
+) -> Result<PeerLaunch> {
+    let issued = issued_launch_through(leaf_der, intermediates, trust_bundle)?;
+    decide_peer_launch(leaf_der, issued)
+}
+
+// The experimental certificate profile cannot represent a pod launch. Never
+// accept a claim under that profile, even if an issuer later starts emitting one.
+#[cfg(feature = "experimental-composite-svid")]
+pub(crate) fn admit_composite_peer_launch(
+    trust: &crate::composite::chain::distribution::Subscriber,
+    issuer: &[u8],
+    leaf: &[u8],
+    peer: &crate::Identity,
+    now: i64,
+) -> Result<()> {
+    trust
+        .verify_chain(issuer, leaf, peer, now)
+        .map_err(|e| Error::VerificationFailed(format!("composite peer chain refused: {e}")))?;
+    require_unstated_launch(leaf)
+}
+
+#[cfg(feature = "experimental-composite-svid")]
+fn require_unstated_launch(leaf: &[u8]) -> Result<()> {
+    use crate::oid::*;
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let (rest, cert) = X509Certificate::from_der(leaf)
+        .map_err(|e| Error::Certificate(format!("composite leaf does not parse: {e}")))?;
+    let claims = [
+        OID_NUCLEUS_ATTESTATION_BYTES,
+        OID_NUCLEUS_UNMEASURED_LAUNCH_BYTES,
+        OID_NUCLEUS_LAUNCH_QUOTE_BYTES,
+        OID_NUCLEUS_ISOLATION_PROFILE_BYTES,
+    ];
+    if !rest.is_empty()
+        || cert
+            .extensions()
+            .iter()
+            .any(|ext| claims.contains(&ext.oid.as_bytes()))
+    {
+        return Err(Error::VerificationFailed(
+            "composite profile requires a leaf without launch claims".into(),
+        ));
+    }
+    match decide_peer_launch(leaf, IssuedLaunch::Unstated)? {
+        PeerLaunch::NoLaunch => Ok(()),
+        PeerLaunch::Standard(_) | PeerLaunch::EvalCell(_) | PeerLaunch::Unmeasured(_) => Err(
+            Error::VerificationFailed("unsupported composite launch".into()),
+        ),
+    }
+}
+
+fn decide_peer_launch(leaf_der: &[u8], issued: IssuedLaunch) -> Result<PeerLaunch> {
+    let profile = extract_isolation_profile(leaf_der)?;
+    // Read for its refusal only: an unreadable `.1.7` is not an absent one.
+    crate::launch_quote::extract_launch_quote_digest(leaf_der)?;
+    let refused = |why: String| Err(Error::VerificationFailed(why));
+    // Exhaustive over both, no `_` arm (E-2).
+    match (profile, issued) {
+        (Some(SvidProfile::EvalCell), IssuedLaunch::Measured(v)) => Ok(PeerLaunch::EvalCell(v)),
+        (Some(SvidProfile::EvalCell), IssuedLaunch::Unmeasured(tier)) => refused(format!(
+            "an eval-cell SVID with an unmeasured `{}` launch: an eval cell is admitted only \
+             with a verified launch",
+            tier.as_str()
+        )),
+        (Some(SvidProfile::EvalCell), IssuedLaunch::Unstated) => refused(
+            "an eval-cell SVID that carries no launch: an eval cell is admitted only with a \
+             verified launch"
+                .into(),
+        ),
+        (Some(SvidProfile::Standard) | None, IssuedLaunch::Measured(v)) => {
+            Ok(PeerLaunch::Standard(v))
+        }
+        (None, IssuedLaunch::Unmeasured(tier)) => Ok(PeerLaunch::Unmeasured(tier)),
+        (None, IssuedLaunch::Unstated) => Ok(PeerLaunch::NoLaunch),
+        (Some(SvidProfile::Standard), IssuedLaunch::Unmeasured(_) | IssuedLaunch::Unstated) => {
+            refused(
+                "a leaf names an isolation profile but no measured launch: a profile is \
+                 stated only on a measured launch"
+                    .into(),
+            )
+        }
+    }
+}
+
 /// Relying-party verification of an attested SVID served over `FETCH_SVID`.
 ///
 /// This is the *outside* verifier for the North Star C9 leg: given the PEM cert
-/// chain a pod serves and the measurements an operator expects, decide whether to
-/// trust the pod. It parses the leaf certificate, extracts the embedded launch
-/// attestation, and checks it against `requirements`. Two teeth:
+/// chain a pod serves, the trust bundle of the node that issued it, and the
+/// measurements an operator expects, decide whether to trust the pod. Three teeth:
 ///
+/// * **issuer** — the leaf must chain to `trust_bundle`. A leaf no trusted CA
+///   signed is an `Err` whatever it carries, even when no attestation is required.
 /// * **fail-closed on absent** — with `require_attestation` set, a served leaf that
 ///   carries no launch-attestation extension is an `Err`, NOT a vacuous pass.
 ///   (`AttestationRequirements::any().verify` would accept anything; this refuses a
@@ -775,23 +1269,31 @@ pub fn extract_mediation_key_binding(cert_der: &[u8]) -> Option<[u8; 32]> {
 /// guarantee is therefore strictly conditional — *IF you trust this node's key,
 /// THEN the pod was launched from an artifact with these measurements.* A
 /// compromised node can sign any measurement. This is first-party **software**
-/// launch attestation, not hardware attestation.
+/// launch attestation, not hardware attestation (ADR 0016 S3 roots it in the TPM).
+///
+/// # Errors
+///
+/// Any tooth above, or a chain that does not parse as PEM.
 pub fn verify_attested_svid(
     chain_pem: &str,
+    trust_bundle: &crate::TrustBundle,
     requirements: &AttestationRequirements,
     require_attestation: bool,
 ) -> Result<Option<LaunchAttestation>> {
     let leaf = pem::parse(chain_pem)
         .map_err(|e| Error::VerificationFailed(format!("cert PEM parse failed: {e}")))?;
-    match extract_launch_attestation(leaf.contents()) {
-        Some(att) => {
-            requirements.verify(&att)?;
-            Ok(Some(att))
+    match issued_launch(leaf.contents(), trust_bundle)? {
+        IssuedLaunch::Measured(verified) => {
+            requirements.verify(verified.launch())?;
+            Ok(Some(verified.launch))
         }
-        None if require_attestation => Err(Error::VerificationFailed(
+        IssuedLaunch::Unmeasured(tier) if require_attestation => {
+            Err(Error::VerificationFailed(unmeasured(tier)))
+        }
+        IssuedLaunch::Unstated if require_attestation => Err(Error::VerificationFailed(
             "served SVID carries no launch-attestation extension (fail-closed)".to_string(),
         )),
-        None => Ok(None),
+        IssuedLaunch::Unmeasured(_) | IssuedLaunch::Unstated => Ok(None),
     }
 }
 
@@ -800,6 +1302,41 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// Streaming must not change the answer, including across chunk boundaries.
+    ///
+    /// `hash_file` reads a mebibyte at a time. A digest that were computed per chunk instead of
+    /// over the concatenation would agree with the one-shot answer for every file smaller than
+    /// the buffer and disagree for every file larger than it — which is to say it would pass a
+    /// careless test and mismeasure every real rootfs.
+    #[tokio::test]
+    async fn streaming_a_file_hashes_it_exactly_as_reading_it_whole_does() {
+        for len in [
+            0usize,
+            1,
+            4096,
+            (1 << 20) - 1, // one byte short of the buffer
+            1 << 20,       // exactly the buffer
+            (1 << 20) + 1, // one byte over: the first file that needs a second read
+            (3 << 20) + 7, // several reads, last one partial
+        ] {
+            // Deterministic, non-repeating: a buffer bug that dropped or reordered a chunk
+            // could hide behind uniform bytes.
+            // `i % 251` is 0..=250, so the cast is lossless by construction; 251 is prime, which
+            // is what makes the pattern non-repeating across the buffer boundary above.
+            #[allow(clippy::cast_possible_truncation)]
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut f = NamedTempFile::new().unwrap();
+            f.write_all(&bytes).unwrap();
+            f.flush().unwrap();
+
+            assert_eq!(
+                hash_file(f.path()).await.unwrap(),
+                hash_bytes(&bytes),
+                "streamed and one-shot digests differ at {len} bytes"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_attestation_compute() {
@@ -1018,5 +1555,133 @@ mod tests {
 
         pos = 0;
         assert_eq!(decode_length(&long, &mut pos).unwrap(), 500);
+    }
+}
+
+/// The issuer tooth (ADR 0016 S2). A real attested SVID, and a self-signed leaf
+/// carrying the SAME launch extension bytes (OID `.1.1`) lifted off it: the
+/// first verifies against its node's bundle and the forgery is refused, as is
+/// the real one against a bundle that is not its issuer's.
+#[cfg(test)]
+mod issuer_tests {
+    use super::*;
+    use crate::{CaClient, CsrOptions, Identity, SelfSignedCa};
+    use std::time::Duration;
+    use x509_parser::prelude::{FromDer, X509Certificate};
+
+    #[cfg(feature = "experimental-composite-svid")]
+    #[tokio::test]
+    async fn experimental_profile_refuses_launch_claims_even_on_parseable_leaves() {
+        use crate::oid::*;
+        let ca = SelfSignedCa::new("test.local").unwrap();
+        let (real, _, _) = attested(&ca).await;
+        assert!(require_unstated_launch(pem::parse(real).unwrap().contents()).is_err());
+        let key = rcgen::KeyPair::generate().unwrap();
+        for oid in [
+            OID_NUCLEUS_ATTESTATION_TUPLE,
+            OID_NUCLEUS_UNMEASURED_LAUNCH_TUPLE,
+            OID_NUCLEUS_LAUNCH_QUOTE_TUPLE,
+            OID_NUCLEUS_ISOLATION_PROFILE_TUPLE,
+        ] {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .custom_extensions
+                .push(rcgen::CustomExtension::from_oid_content(oid, vec![0xff]));
+            assert!(require_unstated_launch(params.self_signed(&key).unwrap().der()).is_err());
+        }
+        assert!(require_unstated_launch(&[]).is_err());
+    }
+
+    async fn attested(ca: &SelfSignedCa) -> (String, Identity, LaunchAttestation) {
+        let identity = Identity::for_pod("test.local", "pod-1");
+        let cs = CsrOptions::new(identity.to_spiffe_uri())
+            .generate()
+            .unwrap();
+        let att = LaunchAttestation::from_hashes([7u8; 32], [8u8; 32], [9u8; 32]);
+        let cert = ca
+            .sign_attested_csr(
+                cs.csr(),
+                cs.private_key(),
+                &identity,
+                Duration::from_secs(3600),
+                &att,
+            )
+            .await
+            .unwrap();
+        (cert.chain_pem(), identity, att)
+    }
+
+    /// A self-signed leaf naming the same SPIFFE ID and carrying the launch
+    /// extension's exact bytes, lifted from `real_pem`.
+    fn forged_from(real_pem: &str, identity: &Identity) -> String {
+        let real = pem::parse(real_pem).unwrap();
+        let (_, parsed) = X509Certificate::from_der(real.contents()).unwrap();
+        let ext = parsed
+            .extensions()
+            .iter()
+            .find(|e| e.oid.as_bytes() == crate::oid::OID_NUCLEUS_ATTESTATION_BYTES)
+            .expect("the real leaf carries the launch extension");
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from(identity.to_spiffe_uri()).unwrap(),
+        )];
+        params.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(
+            crate::oid::OID_NUCLEUS_ATTESTATION_TUPLE,
+            ext.value.to_vec(),
+        )];
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().pem()
+    }
+
+    #[tokio::test]
+    async fn a_self_signed_leaf_carrying_the_launch_extension_is_refused() {
+        let ca = SelfSignedCa::new("test.local").unwrap();
+        let (real, identity, att) = attested(&ca).await;
+        let exact = AttestationRequirements::exact(
+            *att.kernel_hash(),
+            *att.rootfs_hash(),
+            *att.config_hash(),
+        );
+
+        // Non-vacuous: the node-issued leaf verifies against its issuer.
+        let ok = verify_attested_svid(&real, ca.trust_bundle(), &exact, true)
+            .expect("the node-issued leaf verifies");
+        exact
+            .verify(&ok.expect("a launch"))
+            .expect("the measurement it carries");
+
+        let forged = forged_from(&real, &identity);
+        // The forgery really carries the claim: reading the extension alone accepts it.
+        let leaf = pem::parse(&forged).unwrap();
+        let lifted = extract_launch_attestation(leaf.contents()).expect("the forgery carries it");
+        exact
+            .verify(&lifted)
+            .expect("the very measurement the node signed");
+
+        for require in [true, false] {
+            let err = verify_attested_svid(&forged, ca.trust_bundle(), &exact, require)
+                .expect_err("a self-signed leaf is not issued by the node's CA");
+            assert!(
+                err.to_string().contains("not issued by a trusted CA"),
+                "{err}"
+            );
+        }
+        assert!(VerifiedLaunch::verify(leaf.contents(), ca.trust_bundle()).is_err());
+
+        // The real leaf against a bundle that is not its issuer's.
+        let stranger = SelfSignedCa::new("test.local").unwrap();
+        assert!(verify_attested_svid(&real, stranger.trust_bundle(), &exact, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn verified_launch_names_the_spiffe_id_and_measurement() {
+        let ca = SelfSignedCa::new("test.local").unwrap();
+        let (real, identity, att) = attested(&ca).await;
+        let leaf = pem::parse(&real).unwrap();
+        let v = VerifiedLaunch::verify(leaf.contents(), ca.trust_bundle()).unwrap();
+        AttestationRequirements::exact(*att.kernel_hash(), *att.rootfs_hash(), *att.config_hash())
+            .verify(v.launch())
+            .expect("the measurement it carries");
+        assert_eq!(v.spiffe_id(), identity.to_spiffe_uri());
     }
 }

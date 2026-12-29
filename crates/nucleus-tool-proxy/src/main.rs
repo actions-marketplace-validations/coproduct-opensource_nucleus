@@ -1,76 +1,186 @@
 #![allow(clippy::disallowed_types)] // #1216 exempt: pod setup, web client init, spec loading (infrastructure)
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::{to_bytes, Body};
+use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{middleware, Json, Router};
+use axum::{Json, Router, middleware};
 use clap::Parser;
 use nucleus::portcullis::escalation::{EscalationError, SpiffeTraceChain, SpiffeTraceLink};
-use nucleus::portcullis::kernel::{DecisionToken, Kernel};
+use nucleus::portcullis::kernel::Kernel;
 use nucleus::portcullis::{CapabilityLevel, NodeKind, Operation, PermissionLattice};
-use nucleus::{ApprovalRequest, CallbackApprover, NucleusError, PodRuntime};
-use nucleus_permission_market::{PermissionBid, PermissionGrant, PermissionMarket};
+use nucleus::{NucleusError, PodRuntime};
+use nucleus_authority_exchange::{Charger, RoundScheduler};
+use nucleus_permission_market::{PermissionDimension, PermissionGrant, PermissionMarket};
 use nucleus_spec::PodSpec;
 use portcullis::flow_graph::FlowGraph;
 use portcullis::verdict_sink::{ActorIdentity, VerdictContext, VerdictOutcome};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
+mod api_error;
+mod approval;
 mod art12;
 mod art12_shipper;
 mod art12_sink;
 mod attestation;
+mod audit_log;
 mod auth;
+mod authority_ledger;
+mod authority_round;
+mod boot_report;
 mod broker_client;
 mod cert_bridge;
+mod child_reach;
+mod decision_gate;
 mod declassify;
 mod dlc_admission;
+mod drand_setup;
+mod effect_gate;
 mod egress;
 mod escalate;
 mod exit_report;
+mod guest_request_proof;
+mod host_decide;
+mod host_socket;
 mod identity_fusion;
 mod ingest;
 mod lockdown_client;
+mod lockdown_signal;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod mediation;
 mod memory;
-mod mtls;
+mod memory_store;
 mod node_client;
+mod node_identity;
+mod owner_decision;
+mod pod_cert;
 mod pod_mgmt;
 mod policy;
+mod proposal;
+mod retired;
 mod run_gate;
 mod sandbox_proof;
+mod secret_census;
 mod session_token;
+mod spend_shipper;
+mod startup_trace;
 mod telemetry;
 #[allow(dead_code)]
 mod unicode_audit;
+mod url_allow;
 mod validation;
+mod workload_request_proof;
+
+use crate::api_error::ApiError;
+mod artifact;
 mod verdict_sink;
 mod web_fetch_policy;
 mod workload;
+mod workload_door;
+mod workload_supervisor;
 
-use attestation::{AttestationConfig, AttestationVerifier};
-use auth::{AuthConfig, AuthError};
-use base64::Engine as _;
-use mtls::{ClientCertInfo, MtlsConfig, MtlsConnectInfo, MtlsListener};
+use approval::{
+    ApprovalNonceCache, ApprovalRateLimiter, ApprovalRegistry, approval_lapsed, approve_operation,
+    load_approval_bundle,
+};
+use attestation::AttestationVerifier;
+use audit_log::AuditLog;
 use nucleus_client::drand::{DrandConfig, DrandFailMode};
-use nucleus_identity::approval_bundle::{compute_manifest_hash, ApprovalBundleVerifier};
+use nucleus_identity::mtls::{ClientCertInfo, MtlsConfig, MtlsConnectInfo, MtlsListener};
 use policy::PolicyEngine;
 
+/// `--unsandboxed` as the typed opt-in it is (ADR 0007 A): the flag's
+/// presence is the only thing that maps to `Explicit`.
+fn unsandboxed_opt_in(given: bool) -> nucleus::UnsandboxedOptIn {
+    if given {
+        nucleus::UnsandboxedOptIn::Explicit
+    } else {
+        nucleus::UnsandboxedOptIn::Absent
+    }
+}
+
+/// `--subordinate-ids UID:GID` (Program C, C2), resolved against the opt-in
+/// it realizes: only the bare-tier opt-in carries them, and they must be
+/// delegated to this runtime's user (`nucleus::SubordinateIds::delegated`).
+/// A node that asked for separated children and cannot have them is refused,
+/// never run at the runtime's uid in their place.
+fn subordinate_opt_in(
+    opt_in: nucleus::UnsandboxedOptIn,
+    ids: Option<&str>,
+) -> Result<nucleus::UnsandboxedOptIn, String> {
+    let Some(given) = ids else {
+        return Ok(opt_in);
+    };
+    let (uid, gid) = given
+        .split_once(':')
+        .and_then(|(u, g)| Some((u.parse::<u32>().ok()?, g.parse::<u32>().ok()?)))
+        .ok_or_else(|| format!("--subordinate-ids {given:?} is not UID:GID"))?;
+    match opt_in {
+        nucleus::UnsandboxedOptIn::Explicit => nucleus::SubordinateIds::delegated(uid, gid)
+            .map(nucleus::UnsandboxedOptIn::Subordinate)
+            .map_err(|e| format!("--subordinate-ids {uid}:{gid}: {e}")),
+        nucleus::UnsandboxedOptIn::Absent | nucleus::UnsandboxedOptIn::Subordinate(_) => {
+            Err("--subordinate-ids requires --unsandboxed".to_string())
+        }
+    }
+}
+
+/// `--workload-without-landlock` as the typed waiver it is (ADR 0007 A).
+fn landlock_waiver(given: bool) -> nucleus::LandlockWaiver {
+    if given {
+        nucleus::LandlockWaiver::Explicit
+    } else {
+        nucleus::LandlockWaiver::Absent
+    }
+}
+
+/// `--workload-network-isolated` as the confirmation it is (#3493): the flag's
+/// presence, put there by guest-init from the node's command line, is the only
+/// thing that maps to `NodeConfirmedIsolated`.
+fn workload_network(given: bool) -> ingest::WorkloadNetwork {
+    if given {
+        ingest::WorkloadNetwork::NodeConfirmedIsolated
+    } else {
+        ingest::WorkloadNetwork::Unconfirmed
+    }
+}
+
+/// What this runtime's children's filesystem confinement is, as the console
+/// verdict the node reads (#2696 P3c). Asked of the same decider every spawn
+/// asks, so the line cannot claim a posture the children do not get. `None`
+/// when the decision refuses for another reason (a runtime that cannot drop):
+/// no line, which the node reports as unreported, and the spawn names the
+/// refusal itself.
+fn workload_landlock_verdict(
+    containment: nucleus::ContainmentMode,
+    opt_in: nucleus::UnsandboxedOptIn,
+    landlock: nucleus::LandlockWaiver,
+) -> Option<nucleus_spec::guest_layout::WorkloadLandlockVerdict> {
+    match nucleus::ChildConfinement::for_containment(containment, opt_in, landlock) {
+        Ok(c) => Some(c.filesystem().verdict()),
+        Err(nucleus::NucleusError::LandlockUnavailable { kernel, .. }) => {
+            Some(nucleus_spec::guest_layout::WorkloadLandlockVerdict::Refused { kernel })
+        }
+        Err(_) => None,
+    }
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "nucleus-tool-proxy")]
+#[command(name = "nucleus-tool-proxy", mut_args = |a| a.hide_env_values(true))]
 #[command(about = "Tool proxy server running inside nucleus pods")]
 struct Args {
+    #[command(flatten)]
+    memory: memory_store::MemoryStoreArgs,
+    #[command(flatten)]
+    decisions: owner_decision::DecisionArgs,
     /// Pod spec YAML path.
     #[arg(long, env = "NUCLEUS_POD_SPEC")]
     spec: PathBuf,
@@ -80,20 +190,47 @@ struct Args {
     /// Optional path to write the bound address for discovery.
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_ANNOUNCE")]
     announce_path: Option<PathBuf>,
+    /// Serve on a Unix socket whose peers the kernel identifies (#2446): the
+    /// container driver's host-verified transport. Exclusive with vsock.
+    #[arg(long, env = "NUCLEUS_TOOL_PROXY_LISTEN_UNIX")]
+    listen_unix: Option<PathBuf>,
+    /// Extra in-namespace peer uids admitted on `--listen-unix` (own uid is
+    /// always admitted; an out-of-namespace peer is the host).
+    #[arg(long, env = "NUCLEUS_TOOL_PROXY_PEER_UIDS", value_delimiter = ',')]
+    peer_uids: Vec<u32>,
+    /// The local driver's node (Program C, C2): `--listen-unix` admits this
+    /// process alone, while it is this proxy's parent, instead of every
+    /// process at an admitted uid. A flag only, and it must be the parent.
+    #[arg(long = "node-peer-pid")]
+    node_peer_pid: Option<u32>,
+    /// The subordinate host ids, `UID:GID`, this proxy's bare-tier children
+    /// run at (Program C, C2): handed over by a local-driver node whose user
+    /// is delegated them. Requires `--unsandboxed`. A flag only.
+    #[arg(long = "subordinate-ids")]
+    subordinate_ids: Option<String>,
+    /// Where to bind the workload door: the Unix socket on which this proxy
+    /// serves its workload's tool calls and egress, and nothing else (#3031
+    /// option B). Bound only when the pod spec has a workload. The default is
+    /// the guest's `guest_layout::WORKLOAD_DOOR`; a proxy outside a guest names
+    /// a directory it can write.
+    #[arg(
+        long,
+        env = "NUCLEUS_TOOL_PROXY_WORKLOAD_DOOR",
+        default_value = nucleus_spec::guest_layout::WORKLOAD_DOOR
+    )]
+    workload_door: PathBuf,
     /// Optional vsock CID override.
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_VSOCK_CID")]
     vsock_cid: Option<u32>,
     /// Optional vsock port override.
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_VSOCK_PORT")]
     vsock_port: Option<u32>,
-    /// Shared secret for HMAC request signing.
-    /// HMAC key for the shared-secret auth tier.
-    ///
-    /// Defaults to empty because a host-verified vsock listener does not use it
-    /// — see `enforce_hmac_key_quality`, which still refuses an empty key on
-    /// every transport that can actually select the HMAC tier.
-    #[arg(long, env = "NUCLEUS_TOOL_PROXY_AUTH_SECRET", default_value = "")]
-    auth_secret: String,
+    /// RETIRED (#2446 step 3). It keyed the shared-secret tier and the tier-3
+    /// sandbox token, and both are deleted. Declared only so that a launcher
+    /// still passing it (flag or env) is refused by name at startup
+    /// (`retired::refuse_auth_secret`) instead of being silently ignored.
+    #[arg(long, env = "NUCLEUS_TOOL_PROXY_AUTH_SECRET", hide = true)]
+    auth_secret: Option<String>,
     /// Maximum allowed clock skew (seconds) for signed requests.
     #[arg(
         long,
@@ -108,7 +245,18 @@ struct Args {
         default_value = "/var/log/nucleus/audit.log"
     )]
     audit_log: PathBuf,
-    /// Optional audit log signing secret (defaults to auth secret if omitted).
+    /// Privileged workload proof state, outside the workload tree. The default
+    /// survives proxy restarts within a guest boot; use a private persistent
+    /// mount when recovery across guest boots is required.
+    #[arg(
+        long,
+        env = "NUCLEUS_WORKLOAD_PROOF_STATE",
+        default_value = "/run/nucleus-workload-proof"
+    )]
+    workload_proof_state: PathBuf,
+    /// HMAC secret for the Article 12 shipper's channel to the host. It keys
+    /// neither log: the audit log (#3293) and the Article 12 log (#3309) are
+    /// signed with an Ed25519 key this process generates and holds (`audit_log`).
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_AUDIT_SECRET")]
     audit_secret: Option<String>,
     /// Path for the EU AI Act Article 12 record-keeping log (JSONL, hash-chained).
@@ -127,17 +275,22 @@ struct Args {
     /// See `art12_shipper` for why this is fail-closed and why it matters.
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_ART12_SHIP_URL")]
     art12_ship_url: Option<String>,
-    /// Approval authority secret (separate from tool auth). Legacy: superseded
-    /// by `--approval-pubkeys` wherever that is set. Empty means "not
-    /// provisioned", which is fatal at startup unless pubkeys are.
-    #[arg(long, env = "NUCLEUS_TOOL_PROXY_APPROVAL_SECRET", default_value = "")]
-    approval_secret: String,
-    /// Comma-separated 64-char-hex Ed25519 approver PUBLIC keys. When set,
-    /// `/v1/approve` accepts ONLY an approver's signature (drand-anchored);
-    /// no approval secret exists in the guest to steal. This is how
-    /// Firecracker pods are provisioned (`nucleus.approval_pubkeys` — a
-    /// verification key is safe on the world-readable cmdline, and it is
-    /// per-node config, so it does not block a snapshot base).
+    /// RETIRED (2026-11-21, zero static secrets item 1). It keyed the legacy
+    /// approval HMAC, which the tool-proxy could recompute and so forge, and
+    /// which the workload could read from the guest command line. Declared
+    /// only so that a launcher still passing it (flag or env) is refused by
+    /// name at startup (`retired::refuse_approval_secret`) instead of being
+    /// silently ignored.
+    #[arg(long, env = "NUCLEUS_TOOL_PROXY_APPROVAL_SECRET", hide = true)]
+    approval_secret: Option<String>,
+    /// Comma-separated 64-char-hex Ed25519 approver PUBLIC keys. Required:
+    /// `/v1/approve` accepts ONLY an approver's signature (drand-anchored),
+    /// and a proxy without keys does not start
+    /// (`retired::require_approval_pubkeys`). No approval secret exists in
+    /// the guest to steal. This is how Firecracker pods are provisioned
+    /// (`nucleus.approval_pubkeys` — a verification key is safe on the
+    /// world-readable cmdline, and it is per-node config, so it does not block
+    /// a snapshot base).
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_APPROVAL_PUBKEYS")]
     approval_pubkeys: Option<String>,
     /// Optional webhook URL for remote audit log delivery.
@@ -177,9 +330,64 @@ struct Args {
     )]
     web_fetch_max_bytes: usize,
     /// Require attestation for all requests.
-    /// When enabled, requests must include valid VM attestation.
+    /// When enabled, a network caller must present an mTLS client certificate
+    /// whose launch chains to `--trust-bundle`; without `--mtls` every request
+    /// outside the workload door is refused.
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_REQUIRE_ATTESTATION")]
     require_attestation: bool,
+    /// Explicit opt-in to the bare host tier (owner decisions, 2026-10-02):
+    /// on a non-root runtime whose containment is `Unsandboxed`, run `/v1/run`
+    /// children and the pod workload as this process's own uid, where they
+    /// can read every per-pod secret in this process's environment. Without
+    /// it every such child is refused by name. A root runtime drops its
+    /// children regardless, and no other containment is affected.
+    ///
+    /// A flag only, never an env var: ambient configuration is not an
+    /// explicit opt-in. `nucleus run --local`, `nucleus shell` and a node's
+    /// allowed local driver pass it.
+    #[arg(
+        long = "unsandboxed",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::TypedValueParser::map(
+            clap::builder::BoolValueParser::new(),
+            unsandboxed_opt_in
+        )
+    )]
+    unsandboxed: nucleus::UnsandboxedOptIn,
+    /// The node operator's waiver of Landlock (#2696 P3c): on a kernel that
+    /// cannot enforce Landlock ABI 2, start the workload and `/v1/run`
+    /// children anyway, filesystem-unconfined, and record that in the launch
+    /// receipt. Without it every such child is refused by name. It changes
+    /// nothing on a kernel that has Landlock. guest-init passes it when the
+    /// node put `nucleus.workload_landlock=waived` on the command line.
+    ///
+    /// A flag only, never an env var: ambient configuration is not a waiver.
+    #[arg(
+        long = "workload-without-landlock",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::TypedValueParser::map(
+            clap::builder::BoolValueParser::new(),
+            landlock_waiver
+        )
+    )]
+    workload_without_landlock: nucleus::LandlockWaiver,
+    /// The node's confirmation that this VM has no network interface, no
+    /// egress proxy and no credentialed upstream (#3493). With it, a `run`
+    /// command the egress classifier flags does not label the session
+    /// adversarial: it cannot have reached anything outside. guest-init passes it when the node put
+    /// `nucleus.workload_network=isolated` on the command line.
+    ///
+    /// A flag only, never an env var: ambient configuration is not a
+    /// confirmation.
+    #[arg(
+        long = "workload-network-isolated",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::TypedValueParser::map(
+            clap::builder::BoolValueParser::new(),
+            workload_network
+        )
+    )]
+    workload_network_isolated: ingest::WorkloadNetwork,
     /// Comma-separated list of allowed kernel hashes (SHA-256, hex).
     /// If empty, any kernel hash is accepted when attestation is present.
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_ALLOWED_KERNEL_HASHES")]
@@ -267,22 +475,77 @@ struct Args {
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_ENABLE_POD_MGMT")]
     enable_pod_mgmt: bool,
 
-    /// nucleus-node HTTP endpoint for pod management.
+    /// nucleus-node HTTP endpoint for pod management. mTLS-only — the node's
+    /// HTTP listener no longer accepts plaintext (Move B), so this must be an
+    /// `https://` URL.
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_NODE_URL")]
     node_url: Option<String>,
-
-    /// Auth secret for requests to nucleus-node (HMAC).
-    #[arg(long, env = "NUCLEUS_TOOL_PROXY_NODE_AUTH_SECRET")]
-    node_auth_secret: Option<String>,
 
     /// gRPC endpoint of nucleus-node for streaming lockdown commands.
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_NODE_GRPC_URL")]
     node_grpc_url: Option<String>,
 
+    /// Private key matching `--identity-cert`, used as this pod's client
+    /// identity when calling nucleus-node's pod-management HTTP API and
+    /// lockdown gRPC stream over mTLS. Guest-init exports this alongside
+    /// the cert it already fetches for sandbox proof (tier 1/2).
+    #[arg(long, env = "NUCLEUS_IDENTITY_KEY")]
+    identity_key: Option<std::path::PathBuf>,
+
+    /// The pod's private key arrives on stdin instead (#3471): the launcher
+    /// wrote it whole and closed the pipe. Read to its end once, at startup,
+    /// after the runtime sealed itself and before anything is spawned, and
+    /// held only in this process's memory. The local driver hands an
+    /// orchestrator pod its key this way, so no key file exists at a uid the
+    /// proxy's children share.
+    #[arg(
+        long,
+        env = nucleus_identity::pod_files::KEY_ON_STDIN_ENV,
+        conflicts_with = "identity_key"
+    )]
+    identity_key_on_stdin: bool,
+
+    /// Trust bundle (the node's CA root) used to validate nucleus-node's
+    /// server certificate when calling its pod-management HTTP API and
+    /// lockdown gRPC stream over mTLS. Falls back to `--trust-bundle` if not
+    /// specified, mirroring `--identity-cert`'s fallback to `--tls-cert`.
+    #[arg(long, env = "NUCLEUS_IDENTITY_TRUST_BUNDLE")]
+    identity_trust_bundle: Option<std::path::PathBuf>,
+
     /// Delegation ceiling for sub-pod permissions (JSON-serialized PermissionLattice).
     /// Sub-pods cannot exceed this ceiling via delegate_to().
     #[arg(long, env = "NUCLEUS_TOOL_PROXY_DELEGATION_CEILING")]
     delegation_ceiling: Option<String>,
+
+    /// Scarce-authority dimensions cleared by a truthful auction instead of the
+    /// Lagrangian screen. Comma-separated, from `filesystem`, `command_exec`,
+    /// `network_egress`, `approval`.
+    ///
+    /// Empty (the default) changes nothing: every dimension keeps the posted-price
+    /// path. A named dimension holds each request for `--clearing-window-ms`,
+    /// clears the group with the proven VCG kernel, and charges the winner the
+    /// Clarke pivot against this pod's delegated budget. A request for a named
+    /// dimension that arrives WITHOUT a verified delegation certificate is
+    /// refused: the bid ceiling comes from the certificate, and a bid the
+    /// principal did not authorise is not a bid.
+    #[arg(long, env = "NUCLEUS_CLEARING_DIMENSIONS", value_delimiter = ',')]
+    clearing: Vec<String>,
+
+    /// How long a clearing round collects bids before it closes, in
+    /// milliseconds. This is added latency on every request for a cleared
+    /// dimension, paid to make a second price exist at all.
+    #[arg(long, env = "NUCLEUS_CLEARING_WINDOW_MS", default_value_t = 50)]
+    clearing_window_ms: u64,
+
+    /// Where cleared rounds are written down: one signed, hash-chained edge per
+    /// participant, each bound to the round's receipt hash.
+    ///
+    /// Required whenever `--clearing` names a dimension. Clearing without a
+    /// record would produce a price nothing can check afterwards, which is the
+    /// opposite of the reason to run an auction at all — so a missing ledger is
+    /// a refusal at startup, not a silent degradation.
+    #[arg(long, env = "NUCLEUS_AUTHORITY_LEDGER")]
+    authority_ledger: Option<PathBuf>,
 
     // === Delegation Certificate Configuration ===
     /// Hex-encoded Ed25519 public key of the root delegation authority.
@@ -290,6 +553,32 @@ struct Args {
     /// and verifies delegation certificates against this root key.
     #[arg(long, env = "NUCLEUS_CERT_ROOT_PUBKEY")]
     cert_root_pubkey: Option<String>,
+
+    /// This pod's certificate of authority (base64 `AttenuationToken`),
+    /// issued by the node at pod-create. Verified ONCE at boot against
+    /// `--cert-root-pubkey` — never against the token's own embedded key.
+    /// Present-but-invalid is fatal (EX_CONFIG); absent falls back to the
+    /// spec policy as this pod's own ceiling. See `pod_cert.rs`.
+    #[arg(long, env = "NUCLEUS_POD_CERT")]
+    pod_cert: Option<String>,
+
+    /// The sealed task grant this pod runs under (a `SealedTaskGrant` JSON
+    /// path, as `nucleus run --save-grant` writes).
+    ///
+    /// Optional, and only ever used to make a refusal more useful. The
+    /// certificate says what this pod may do; the grant says what a person was
+    /// ASKED to approve — the goal in their words, the ceiling they chose, the
+    /// effects the compiler proposed. With it, a denial can carry the
+    /// escalation proposal that until now existed only after the run had ended
+    /// and only at the CLI: what was attempted, why, the least authority that
+    /// would allow it, what new risk that would add, and the one command that
+    /// grants it.
+    ///
+    /// Verified against `--cert-root-pubkey` like the certificate is. Absent,
+    /// or failing verification, means denials read exactly as they do today —
+    /// this can make a refusal more informative and can never make one allow.
+    #[arg(long, env = "NUCLEUS_POD_GRANT")]
+    pod_grant: Option<PathBuf>,
 
     // === Live-Path Session Task Token (PR-2, present-not-consumed) ===
     // Host-minted session capability token injected on the SAME host-controlled
@@ -328,6 +617,8 @@ struct Args {
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    guest_proof: Option<Arc<guest_request_proof::Gate>>,
+    workload_proof: Option<Arc<workload_request_proof::Gate>>,
     pub(crate) runtime: Arc<PodRuntime>,
     approvals: Arc<ApprovalRegistry>,
     audit: Arc<AuditLog>,
@@ -346,14 +637,11 @@ pub(crate) struct AppState {
     /// expressible. It becomes real when the log gains durable backing. See
     /// `docs/production-delta.md`, "Receipt log resilience (FM-3)".
     receipts: Arc<portcullis_effects::receipt::ReceiptLog>,
-    auth: AuthConfig,
-    approval_auth: AuthConfig,
-    /// Approver PUBLIC keys for signature-based approvals. `Some` makes the
-    /// Ed25519 tier the ONLY way into `/v1/approve` (the HMAC approval tier
-    /// becomes unreachable — see `auth::select_auth_tier`); `None` keeps the
-    /// legacy shared-secret tier for env-provisioned container pods. Holding
-    /// only verifying keys, the guest cannot forge what it checks.
-    approval_verifier: Option<auth::ApprovalVerifier>,
+    /// Approver PUBLIC keys: the only way into `/v1/approve`. Not an
+    /// `Option`: the legacy shared-secret tier that `None` used to select is
+    /// deleted, and a proxy without keys does not start. Holding only
+    /// verifying keys, the guest cannot forge what it checks.
+    approval_verifier: auth::ApprovalVerifier,
     /// True when this server was started on a vsock listener that accepts only
     /// the host (`pod_mgmt::peer_is_host`).
     ///
@@ -362,6 +650,10 @@ pub(crate) struct AppState {
     /// fallback is not consulted. It is a fact about how the server was bound,
     /// never something a request can claim.
     host_verified_transport: bool,
+    /// What the node confirmed about the workload's network (#3493), from the
+    /// `--workload-network-isolated` flag only. Decides the integrity label of
+    /// `run` output (`ingest::CommandIngest`).
+    pub(crate) workload_network: ingest::WorkloadNetwork,
     approval_nonces: Arc<ApprovalNonceCache>,
     approval_rate_limiter: Arc<ApprovalRateLimiter>,
     pub(crate) web_client: reqwest::Client,
@@ -379,22 +671,62 @@ pub(crate) struct AppState {
     policy_engine: PolicyEngine,
     /// Node client for pod management (orchestrator mode only).
     node_client: Option<Arc<node_client::NodeClient>>,
-    /// Delegation ceiling: sub-pod permissions cannot exceed this.
-    delegation_ceiling: Option<Arc<PermissionLattice>>,
+    /// Delegation ceiling: sub-pod permissions cannot exceed this. ALWAYS
+    /// present — derived from this pod's own certificate (or resolved policy),
+    /// with the operator flag as an extra meet, never a substitute (#2440).
+    delegation_ceiling: Arc<PermissionLattice>,
+    /// This pod's certificate of authority, verified once at boot
+    /// (`pod_cert.rs`). `None` only for a pod created before its node issued
+    /// certificates.
+    pod_cert: Option<Arc<pod_cert::PodCertificate>>,
+    /// The same chain as a sealed `VerifiedPermissions`: the ceiling a process
+    /// inside this pod bids under in the authority exchange (#2988). A pod
+    /// peer holds no certificate of its own; it acts under the pod's, and a
+    /// pod without one cannot bid at all.
+    pod_verified: Option<Arc<portcullis::certificate::VerifiedPermissions>>,
+    /// What a denial needs to explain itself: the grant a person approved, the
+    /// ceiling they chose, and the effect catalog. `None` for a profile run,
+    /// and then refusals read exactly as they did before.
+    proposals: Option<Arc<proposal::ProposalContext>>,
+    /// The certificate's granted effects, read with the catalog: per-effect
+    /// egress enforcement (ADR 0004, `effect_gate.rs`).
+    effect_gate: Arc<effect_gate::EffectGate>,
     /// Credentials loaded from orchestrator environment for injection into sub-pods.
     orchestrator_credentials: std::collections::BTreeMap<String, String>,
     /// Permission market for Lagrangian pricing of capability dimensions.
     permission_market: Arc<Mutex<PermissionMarket>>,
+    /// Dimensions whose slots are auctioned rather than posted-priced. Empty by
+    /// default, so this is inert until an operator names a dimension.
+    clearing_dimensions: std::collections::BTreeSet<PermissionDimension>,
+    /// The round scheduler, present exactly when `clearing_dimensions` is not
+    /// empty. `Box<dyn Charger>` so the charger is chosen at startup.
+    authority_exchange: Option<Arc<RoundScheduler<Box<dyn Charger>>>>,
+    /// Where cleared rounds are recorded. Present exactly when
+    /// `authority_exchange` is.
+    authority_ledger: Option<Arc<authority_ledger::AuthorityLedger>>,
+    /// Signs and ships a `SpendReceipt` for every charge the exchange makes, so
+    /// the node — not this guest — decides how much of the allocation was spent
+    /// (#2541). `None` when the exchange is off or the plumbing is absent; the
+    /// node then folds the full allocation, which is the conservative default.
+    spend_shipper: Option<Arc<spend_shipper::SpendShipper>>,
     /// Cryptographic proof that this process is inside a managed sandbox.
-    sandbox_proof: sandbox_proof::SandboxProof,
+    sandbox_proof: Arc<sandbox_proof::SandboxProof>,
     /// Root authority Ed25519 public key for delegation certificate verification.
     cert_root_pubkey: Option<Arc<Vec<u8>>>,
     /// Session exposure guard for exit report (set when MCP server starts).
     exposure_guard: Arc<std::sync::RwLock<Option<Arc<portcullis::GradedExposureGuard>>>>,
+    /// Mirror of the kernel's accumulated `ExposureSet`, updated at the one site
+    /// that holds the kernel lock. The sink and the exit report read this when
+    /// `exposure_guard` is `None`, which on an HTTP pod is always.
+    kernel_exposure: Arc<std::sync::RwLock<portcullis::guard::ExposureSet>>,
     /// File-based lockdown flag. Set by the signal file watcher.
     file_lockdown: Arc<std::sync::atomic::AtomicBool>,
     /// gRPC stream-based lockdown flag. Set by the lockdown streaming client.
     stream_lockdown: Arc<std::sync::atomic::AtomicBool>,
+    /// The denial circuit breaker's lockdown. Its own flag: the signal-file watcher
+    /// clears the file's flag whenever no file exists, and sharing it lifted every
+    /// breaker lockdown within 500 ms (`lockdown_signal`).
+    breaker_lockdown: Arc<std::sync::atomic::AtomicBool>,
     /// SHA-256 checksum of the permission lattice for telemetry correlation.
     /// Kept for future audit-log integration in VerdictSink (PR 3).
     #[allow(dead_code)]
@@ -453,15 +785,17 @@ pub(crate) struct AppState {
     /// into the single authoritative `flow_graph` so the IFC gate governs whether it
     /// may inform an action. Process-wide, same per-pod-session rationale as the
     /// shared kernel.
-    pub(crate) provenance_memory:
-        Arc<tokio::sync::Mutex<nucleus_provenance_memory::ProvenanceMemorySet>>,
+    pub(crate) provenance_memory: Arc<tokio::sync::Mutex<memory_store::Store>>,
     /// Deterministic transforms used to recompute-verify `Deterministic` memory
     /// records. Empty by default ⇒ deterministic records fail closed (`Invalid`).
     pub(crate) memory_transforms: Arc<nucleus_provenance_memory::TransformRegistry>,
-    /// Trusted Ed25519 verifying keys (32-byte) that may cosign a memory
-    /// declassification. From `NUCLEUS_DECLASSIFY_TRUSTED_KEYS`; empty ⇒ every
-    /// declassify fails closed (no quorum possible).
-    pub(crate) declassify_trusted_keys: Arc<Vec<[u8; 32]>>,
+    /// Verified owner decisions (`owner_decision.rs`). `None` when no trust roots are
+    /// provisioned, and then the decision routes do not exist.
+    pub(crate) decisions: Option<Arc<owner_decision::DecisionDesk>>,
+    /// The governor keys that verify a token or cosign a memory declassification
+    /// (`NUCLEUS_DECLASSIFY_TRUSTED_KEYS`); empty or withheld from an eval cell ⇒
+    /// every declassify fails closed (ADR 0013 rule 8).
+    pub(crate) governor_keys: Arc<declassify::GovernorKeys>,
     /// k-of-n threshold for memory declassification. From
     /// `NUCLEUS_DECLASSIFY_THRESHOLD` (default 1); with empty trusted keys this
     /// is unsatisfiable, so declassification is fail-closed until configured.
@@ -472,6 +806,9 @@ pub(crate) struct AppState {
     /// RunBash-gating PR to DENY. Consumed by that later PR, hence unused today.
     #[allow(dead_code)]
     pub(crate) session_task_token: session_token::SessionTaskToken,
+    /// The host's shadow decision service (#2702, P8): every kernel decision is
+    /// also put to the host, whose answer is counted and never enforced.
+    pub(crate) host_decide: Arc<host_decide::HostDecide>,
 }
 
 /// OR-semantics: locked if EITHER signal file OR gRPC stream says locked.
@@ -482,6 +819,9 @@ fn is_locked(state: &AppState) -> bool {
         .load(std::sync::atomic::Ordering::Acquire)
         || state
             .stream_lockdown
+            .load(std::sync::atomic::Ordering::Acquire)
+        || state
+            .breaker_lockdown
             .load(std::sync::atomic::Ordering::Acquire)
 }
 
@@ -514,47 +854,27 @@ pub(crate) fn core_capabilities(
 }
 
 /// Extract an ActorIdentity from the auth context for verdict recording.
-/// Refuse a world-known HMAC key — but only on transports that can select the
-/// HMAC tier.
-///
-/// An EMPTY `auth_secret` satisfies "present" while being a key anyone can
-/// compute: an attacker signs with `HMAC(∅, msg)` and every signed request and
-/// sandbox token becomes forgeable. That has always been fail-closed here.
-///
-/// What changed is that on a **host-verified vsock listener** the HMAC tier is
-/// unreachable — `auth::select_auth_tier` returns `HostVsock`, and the peer's
-/// identity comes from a CID the guest kernel sets and no guest process can
-/// forge. On that transport the key is not weak, it is *unused*, and demanding
-/// one would force a secret onto the kernel command line for nothing. That
-/// command line is world-readable inside the guest, which is the exposure this
-/// whole change exists to remove.
-///
-/// So: still fail closed wherever the key can be reached, and stay silent only
-/// where it provably cannot be.
-fn enforce_hmac_key_quality(auth_secret: &str, host_verified_transport: bool) {
-    if host_verified_transport {
-        if !auth_secret.trim().is_empty() {
-            warn!(
-                "an HMAC auth secret was supplied but this server is bound to a host-verified \
-                 vsock listener, where the HMAC tier is unreachable — the secret is unused"
-            );
-        }
-        return;
-    }
-    if auth_secret.trim().is_empty() {
-        error!(
-            "NUCLEUS_TOOL_PROXY_AUTH_SECRET is empty — refusing to start: an empty HMAC key is \
-             world-known and makes sandbox tokens and request auth forgeable (fail-closed)"
-        );
-        std::process::exit(1);
-    }
-    if auth_secret.len() < nucleus_client::MIN_AUTH_SECRET_LEN {
-        warn!(
-            secret_len = auth_secret.len(),
-            min = nucleus_client::MIN_AUTH_SECRET_LEN,
-            "NUCLEUS_TOOL_PROXY_AUTH_SECRET is shorter than the recommended minimum — weak HMAC key"
-        );
-    }
+/// Thin adapter from `Args`' individual path fields to `node_identity::require`,
+/// which takes plain paths so it can be unit-tested without a full `Args`.
+fn require_node_identity(
+    args: &Args,
+    delivered: Option<&node_identity::DeliveredKey>,
+    flag_hint: &str,
+) -> node_identity::NodeIdentityPem {
+    // `--identity-key` and `--identity-key-on-stdin` conflict (clap), so at
+    // most one of these is set.
+    let key = delivered.map(node_identity::KeySource::Delivered).or(args
+        .identity_key
+        .as_ref()
+        .map(node_identity::KeySource::File));
+    node_identity::require(
+        args.identity_cert.as_ref(),
+        args.tls_cert.as_ref(),
+        key,
+        args.identity_trust_bundle.as_ref(),
+        args.trust_bundle.as_ref(),
+        flag_hint,
+    )
 }
 
 pub(crate) fn actor_from_auth(auth: Option<&auth::AuthContext>) -> ActorIdentity {
@@ -571,364 +891,12 @@ pub(crate) fn actor_from_auth(auth: Option<&auth::AuthContext>) -> ActorIdentity
     }
 }
 
-#[derive(Default)]
-struct ApprovalRegistry {
-    approvals: Mutex<HashMap<String, ApprovalEntry>>,
-}
-
-#[derive(Default)]
-struct ApprovalNonceCache {
-    entries: Mutex<HashMap<String, u64>>,
-}
-
-impl ApprovalNonceCache {
-    fn check_and_insert(&self, nonce: &str, expires_at_unix: u64, now: u64) -> bool {
-        let mut guard = self.entries.lock().unwrap();
-        guard.retain(|_, exp| *exp > now);
-        if guard.contains_key(nonce) {
-            return false;
-        }
-        guard.insert(nonce.to_string(), expires_at_unix);
-        true
-    }
-}
-
-/// Simple token bucket rate limiter for the approval endpoint.
-/// Prevents DoS attacks by limiting approval requests per second.
-struct ApprovalRateLimiter {
-    /// Maximum tokens (burst capacity)
-    max_tokens: u32,
-    /// Tokens added per second
-    refill_rate: u32,
-    /// Current token count and last refill timestamp
-    state: Mutex<(u32, u64)>,
-}
-
-impl ApprovalRateLimiter {
-    fn new(max_tokens: u32, refill_rate: u32) -> Self {
-        Self {
-            max_tokens,
-            refill_rate,
-            state: Mutex::new((max_tokens, now_unix())),
-        }
-    }
-
-    /// Try to consume a token. Returns true if allowed, false if rate limited.
-    fn try_acquire(&self) -> bool {
-        let mut guard = self.state.lock().unwrap();
-        let (tokens, last_refill) = &mut *guard;
-        let now = now_unix();
-
-        // Refill tokens based on elapsed time
-        let elapsed = now.saturating_sub(*last_refill);
-        if elapsed > 0 {
-            let refill = (elapsed as u32).saturating_mul(self.refill_rate);
-            *tokens = (*tokens).saturating_add(refill).min(self.max_tokens);
-            *last_refill = now;
-        }
-
-        // Try to consume a token
-        if *tokens > 0 {
-            *tokens -= 1;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl Default for ApprovalRateLimiter {
-    fn default() -> Self {
-        // Allow 10 approvals per second with burst of 20
-        Self::new(20, 10)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ApprovalEntry {
-    count: usize,
-    expires_at_unix: Option<u64>,
-}
-
-impl ApprovalRegistry {
-    fn approve(&self, operation: &str, count: usize, expires_at_unix: Option<u64>) {
-        let mut guard = self.approvals.lock().unwrap();
-        let entry = guard.entry(operation.to_string()).or_insert(ApprovalEntry {
-            count: 0,
-            expires_at_unix,
-        });
-        entry.count += count;
-        entry.expires_at_unix = merge_expiry(entry.expires_at_unix, expires_at_unix);
-    }
-
-    fn consume(&self, operation: &str) -> bool {
-        let mut guard = self.approvals.lock().unwrap();
-        if let Some(entry) = guard.get_mut(operation) {
-            if is_expired(entry.expires_at_unix) {
-                guard.remove(operation);
-                return false;
-            }
-            if entry.count > 0 {
-                entry.count -= 1;
-                if entry.count == 0 {
-                    guard.remove(operation);
-                }
-                return true;
-            }
-        }
-        false
-    }
-}
-
-fn merge_expiry(existing: Option<u64>, incoming: Option<u64>) -> Option<u64> {
-    match (existing, incoming) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-fn is_expired(expires_at_unix: Option<u64>) -> bool {
-    match expires_at_unix {
-        Some(ts) => ts <= now_unix(),
-        None => false,
-    }
-}
-
-/// Simple URL glob matcher for `url_allow` patterns.
-///
-/// - `*` matches any sequence of characters except `/`
-/// - `**` matches any sequence of characters including `/`
-/// - All other characters match literally.
-pub(crate) fn url_glob_match(pattern: &str, url: &str) -> bool {
-    url_glob_match_inner(pattern.as_bytes(), url.as_bytes())
-}
-
-fn url_glob_match_inner(pattern: &[u8], text: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return text.is_empty();
-    }
-    if pattern.len() >= 2 && pattern[0] == b'*' && pattern[1] == b'*' {
-        // `**` — match any number of chars (including `/`)
-        let rest = &pattern[2..];
-        for i in 0..=text.len() {
-            if url_glob_match_inner(rest, &text[i..]) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if pattern[0] == b'*' {
-        // `*` — match any number of non-`/` chars
-        let rest = &pattern[1..];
-        for i in 0..=text.len() {
-            if i > 0 && text[i - 1] == b'/' {
-                break;
-            }
-            if url_glob_match_inner(rest, &text[i..]) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if text.is_empty() {
-        return false;
-    }
-    if pattern[0] == text[0] {
-        return url_glob_match_inner(&pattern[1..], &text[1..]);
-    }
-    false
-}
-
-/// Load and verify a signed approval bundle from the NUCLEUS_APPROVAL_BUNDLE env var.
-///
-/// If present and valid, populates the ApprovalRegistry with the approved operations.
-/// If `require` is true, the function returns an error when the env var is missing.
-fn load_approval_bundle(
-    spec_contents: &str,
-    approvals: &ApprovalRegistry,
-    require: bool,
-) -> Result<(), ApiError> {
-    let jws = match std::env::var("NUCLEUS_APPROVAL_BUNDLE") {
-        Ok(val) if !val.is_empty() => val,
-        _ => {
-            if require {
-                return Err(ApiError::Spec(
-                    "--require-approval-bundle is set but NUCLEUS_APPROVAL_BUNDLE is not set"
-                        .to_string(),
-                ));
-            }
-            return Ok(());
-        }
-    };
-
-    let trusted_keys = parse_approval_trusted_keys();
-    verify_and_load_approval_bundle(&jws, spec_contents, approvals, &trusted_keys)
-}
-
-/// Parse the pinned trusted approver keys from `NUCLEUS_APPROVAL_TRUSTED_KEYS`
-/// (a JSON array of JWKs). Unset / empty / parse-error ⇒ empty set ⇒ approval
-/// bundles are refused fail-closed. Mirrors the `NUCLEUS_DECLASSIFY_TRUSTED_KEYS`
-/// pinned-trust-anchor pattern.
-fn parse_approval_trusted_keys() -> Vec<nucleus_identity::did::JsonWebKey> {
-    match std::env::var("NUCLEUS_APPROVAL_TRUSTED_KEYS") {
-        Ok(val) if !val.trim().is_empty() => {
-            match serde_json::from_str::<Vec<nucleus_identity::did::JsonWebKey>>(&val) {
-                Ok(keys) => keys,
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        "NUCLEUS_APPROVAL_TRUSTED_KEYS is set but is not a valid JSON array of \
-                         JWKs — treating as empty (approval bundles will be refused fail-closed)"
-                    );
-                    Vec::new()
-                }
-            }
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Verify a JWS approval bundle against a PINNED set of trusted approver keys and
-/// populate the ApprovalRegistry.
-///
-/// SECURITY: the bundle is verified against `trusted_keys` (the pinned approver
-/// trust anchors), NOT against the key embedded in the JWS header. Trusting the
-/// header's own JWK would be vacuous — an attacker could sign a bundle with their
-/// own key, embed that key in the header, and self-verify, bypassing the
-/// human-in-the-loop approval gate. Fail-closed: if no trusted approver key is
-/// configured, the bundle is refused.
-fn verify_and_load_approval_bundle(
-    jws: &str,
-    spec_contents: &str,
-    approvals: &ApprovalRegistry,
-    trusted_keys: &[nucleus_identity::did::JsonWebKey],
-) -> Result<(), ApiError> {
-    let manifest_hash = compute_manifest_hash(spec_contents.as_bytes());
-
-    // Fail-closed: never self-trust the bundle's embedded key. Without a pinned
-    // trusted approver key there is no authority to check against, so refuse.
-    if trusted_keys.is_empty() {
-        return Err(ApiError::Spec(
-            "no trusted approver keys configured (set NUCLEUS_APPROVAL_TRUSTED_KEYS) — refusing \
-             to load an approval bundle fail-closed (the embedded JWS key is never self-trusted)"
-                .to_string(),
-        ));
-    }
-
-    let verifier = ApprovalBundleVerifier::new();
-    // Verify against each PINNED trusted approver key; accept the first that the
-    // bundle validly matches (correct key + valid signature + manifest binding).
-    // A bundle signed by any non-trusted key is rejected.
-    let claims = trusted_keys
-        .iter()
-        .find_map(|tk| verifier.verify(jws, tk, &manifest_hash).ok())
-        .ok_or_else(|| {
-            ApiError::Spec(
-                "approval bundle signer is not a trusted approver key (or the signature / \
-                 manifest binding is invalid)"
-                    .to_string(),
-            )
-        })?;
-
-    // Populate the ApprovalRegistry with the approved operations
-    let count = claims.max_uses.map(|n| n as usize).unwrap_or(usize::MAX);
-    let expiry = Some(claims.exp as u64);
-    for op in &claims.approved_operations {
-        approvals.approve(op, count, expiry);
-        info!(
-            operation = %op,
-            count = count,
-            expires_at = claims.exp,
-            event = "approval_bundle_loaded",
-            "pre-approved operation from signed bundle"
-        );
-    }
-
-    info!(
-        issuer = %claims.iss,
-        jti = %claims.jti,
-        operations = ?claims.approved_operations,
-        manifest_hash = %claims.manifest_hash,
-        event = "approval_bundle_verified",
-        "signed approval bundle verified and loaded"
-    );
-
-    Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-struct ReadRequest {
-    path: String,
-}
-
-#[derive(Debug, Serialize)]
-struct ReadResponse {
-    contents: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct WriteRequest {
-    path: String,
-    contents: String,
-}
-
-#[derive(Debug, Serialize)]
-struct WriteResponse {
-    ok: bool,
-}
-
-/// Run command request using secure array-based format.
-///
-/// The array form prevents shell injection by executing commands directly
-/// without shell interpretation. Each array element is passed as a separate
-/// argument to the process.
-#[derive(Debug, Deserialize)]
-struct RunRequest {
-    /// Command as array, e.g. ["ls", "-la", "/tmp"]
-    args: Vec<String>,
-    /// Optional input to pass to command stdin
-    #[serde(default)]
-    stdin: Option<String>,
-    /// Optional working directory (relative to sandbox)
-    #[serde(default)]
-    directory: Option<String>,
-    /// Optional timeout in seconds (clamped to policy limit)
-    #[serde(default)]
-    #[allow(dead_code)] // Reserved for future timeout implementation
-    timeout_seconds: Option<u64>,
-}
-
-#[derive(Debug, Serialize)]
-struct RunResponse {
-    status: i32,
-    success: bool,
-    stdout: String,
-    stderr: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ApproveRequest {
-    operation: String,
-    #[serde(default = "default_approve_count")]
-    count: usize,
-    #[serde(default)]
-    expires_at_unix: Option<u64>,
-    #[serde(default)]
-    nonce: Option<String>,
-}
-
-fn default_approve_count() -> usize {
-    1
-}
-
-const MAX_APPROVAL_TTL_SECS: u64 = 300;
-
-#[derive(Debug, Serialize)]
-struct ApproveResponse {
-    ok: bool,
-}
+// The file and command bodies are `nucleus_client::wire`'s, the single
+// declaration every client serializes: a private copy here drifted from
+// nucleus-mcp's and made every MCP `run` a 422 (2026-09-29).
+use nucleus_client::wire::{
+    ReadRequest, ReadResponse, RunRequest, RunResponse, WriteRequest, WriteResponse,
+};
 
 #[derive(Debug, Deserialize)]
 struct WebFetchRequest {
@@ -1128,189 +1096,6 @@ pub(crate) struct EscalateResponse {
     error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct ErrorBody {
-    error: String,
-    kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operation: Option<String>,
-    /// Payment metadata for 402 responses (vendor-agnostic).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payment: Option<nucleus_spec::PaymentRequiredInfo>,
-}
-
-#[derive(Debug, thiserror::Error)]
-enum ApiError {
-    #[error("spec error: {0}")]
-    Spec(String),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("serde error: {0}")]
-    Serde(#[from] serde_yaml::Error),
-    #[error("nucleus error: {0}")]
-    Nucleus(#[from] NucleusError),
-    #[error("auth error: {0}")]
-    Auth(#[from] AuthError),
-    #[error("request body error: {0}")]
-    Body(String),
-    #[error("rate limited: too many approval requests")]
-    RateLimited,
-    #[error("web fetch error: {0}")]
-    WebFetch(String),
-    #[error("url not in dns_allow list: {0}")]
-    DnsNotAllowed(String),
-    #[error("attestation verification failed: {0}")]
-    AttestationFailed(String),
-    #[error("escalation error: {0}")]
-    Escalation(String),
-    /// The permission kernel refused, for a reason that is not a capability
-    /// level. Carries the kernel's own reason rather than flattening every
-    /// refusal into "capability is Never".
-    #[error("kernel denied: {0}")]
-    KernelDenied(String),
-    #[error("validation error: {0}")]
-    Validation(#[from] validation::ValidationError),
-    #[error("permission bid denied: insufficient value")]
-    PermissionDenied(#[allow(unused)] nucleus_spec::PaymentRequiredInfo),
-    /// Operation denied by the information-flow control monitor: the session has
-    /// ingested adversarial (untrusted/web) content and this is an outbound
-    /// action that could exfiltrate or act on it (the lethal-trifecta guard,
-    /// #1633). Wired into the HTTP path so it has parity with the MCP server.
-    #[error("ifc denied: {0}")]
-    IfcDenied(String),
-    /// A governor declassification token was rejected (bad/absent signature,
-    /// no trusted keys, expired, precondition unmet, or node not found).
-    #[error("declassification denied: {0}")]
-    Declassification(String),
-    /// A governor declassification token was well-formed and signed but cannot
-    /// take effect because its one-shot authority is spent or the node is
-    /// already declassified. Distinct from a rejection so a governor can tell
-    /// "already done" from "refused".
-    #[error("declassification conflict: {0}")]
-    DeclassificationConflict(String),
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let (status, kind, operation, payment) = match &self {
-            ApiError::Nucleus(NucleusError::ApprovalRequired { operation }) => (
-                StatusCode::FORBIDDEN,
-                "approval_required",
-                Some(operation.clone()),
-                None,
-            ),
-            ApiError::Nucleus(NucleusError::BudgetExhausted {
-                requested,
-                remaining,
-            }) => {
-                let payment_info = nucleus_spec::PaymentRequiredInfo {
-                    amount_usd: *requested,
-                    reason: format!(
-                        "budget exhausted: requested ${requested:.4}, remaining ${remaining:.4}"
-                    ),
-                    kind: nucleus_spec::PaymentRequiredKind::BudgetExhausted {
-                        requested: *requested,
-                        remaining: *remaining,
-                    },
-                    recipient: std::env::var("NUCLEUS_PAYMENT_RECIPIENT").ok(),
-                    resource: None,
-                };
-                (
-                    StatusCode::PAYMENT_REQUIRED,
-                    "budget_exhausted",
-                    None,
-                    Some(payment_info),
-                )
-            }
-            ApiError::Nucleus(NucleusError::CommandDenied { .. }) => {
-                (StatusCode::FORBIDDEN, "command_denied", None, None)
-            }
-            // An authority earned for a different action was presented. FORBIDDEN
-            // rather than 400: the request was well-formed, the authority was not
-            // valid for it.
-            ApiError::Nucleus(NucleusError::ScopeMismatch { .. }) => {
-                (StatusCode::FORBIDDEN, "scope_mismatch", None, None)
-            }
-            ApiError::Nucleus(NucleusError::PathDenied { .. }) => {
-                (StatusCode::FORBIDDEN, "path_denied", None, None)
-            }
-            ApiError::Nucleus(NucleusError::SandboxEscape { .. }) => {
-                (StatusCode::FORBIDDEN, "sandbox_escape", None, None)
-            }
-            ApiError::KernelDenied(_) => (StatusCode::FORBIDDEN, "kernel_denied", None, None),
-            ApiError::Nucleus(NucleusError::Io(_)) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "io_error", None, None)
-            }
-            ApiError::Nucleus(NucleusError::TimeViolation { .. }) => {
-                (StatusCode::REQUEST_TIMEOUT, "time_violation", None, None)
-            }
-            ApiError::Nucleus(NucleusError::StateBlocked { .. }) => {
-                (StatusCode::FORBIDDEN, "uninhabitable_blocked", None, None)
-            }
-            ApiError::Nucleus(NucleusError::InsufficientCapability { .. }) => {
-                (StatusCode::FORBIDDEN, "insufficient_capability", None, None)
-            }
-            ApiError::Nucleus(NucleusError::IsolationNotConfigured)
-            | ApiError::Nucleus(NucleusError::IsolationInsufficient { .. })
-            | ApiError::Nucleus(NucleusError::HardeningUnavailable { .. }) => {
-                (StatusCode::FORBIDDEN, "isolation_denied", None, None)
-            }
-            ApiError::Nucleus(NucleusError::ProvenanceUnverified { .. }) => {
-                (StatusCode::FORBIDDEN, "provenance_unverified", None, None)
-            }
-            ApiError::Nucleus(NucleusError::InvalidApproval { operation }) => (
-                StatusCode::FORBIDDEN,
-                "invalid_approval",
-                Some(operation.clone()),
-                None,
-            ),
-            ApiError::Nucleus(NucleusError::InvalidCharge { .. }) => {
-                (StatusCode::BAD_REQUEST, "invalid_charge", None, None)
-            }
-            ApiError::Spec(_) => (StatusCode::BAD_REQUEST, "spec_error", None, None),
-            ApiError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error", None, None),
-            ApiError::Serde(_) => (StatusCode::BAD_REQUEST, "serde_error", None, None),
-            ApiError::Auth(_) => (StatusCode::UNAUTHORIZED, "auth_error", None, None),
-            ApiError::Body(_) => (StatusCode::BAD_REQUEST, "body_error", None, None),
-            ApiError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", None, None),
-            ApiError::WebFetch(_) => (StatusCode::BAD_GATEWAY, "web_fetch_error", None, None),
-            ApiError::DnsNotAllowed(_) => (StatusCode::FORBIDDEN, "dns_not_allowed", None, None),
-            ApiError::AttestationFailed(_) => {
-                (StatusCode::FORBIDDEN, "attestation_failed", None, None)
-            }
-            ApiError::Escalation(_) => (StatusCode::FORBIDDEN, "escalation_denied", None, None),
-            ApiError::Validation(_) => (StatusCode::BAD_REQUEST, "validation_error", None, None),
-            ApiError::PermissionDenied(ref info) => (
-                StatusCode::PAYMENT_REQUIRED,
-                "permission_denied",
-                None,
-                Some(info.clone()),
-            ),
-            ApiError::IfcDenied(_) => (StatusCode::FORBIDDEN, "ifc_denied", None, None),
-            ApiError::Declassification(_) => {
-                (StatusCode::FORBIDDEN, "declassification_denied", None, None)
-            }
-            ApiError::DeclassificationConflict(_) => (
-                StatusCode::CONFLICT,
-                "declassification_conflict",
-                None,
-                None,
-            ),
-        };
-
-        // Sanitize error message to prevent information disclosure
-        let sanitized_error = validation::sanitize_error_message(&self.to_string(), None);
-
-        let body = Json(ErrorBody {
-            error: sanitized_error,
-            kind: kind.to_string(),
-            operation,
-            payment,
-        });
-        (status, body).into_response()
-    }
-}
-
 /// Write one line to the guest console log (`firecracker.log`), the sink
 /// `nucleus verify` reads back, so workload output (e.g. an in-guest probe's
 /// verdict) surfaces on the host. This process's inherited stdio does NOT reach
@@ -1325,71 +1110,41 @@ impl IntoResponse for ApiError {
 /// separate log record, and the run-4 boot showed `writeln!`'s per-fragment
 /// writes splitting a single message across three records. A sentinel the host
 /// greps for must arrive as one record.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#1216: writes the operator console device, not agent-directed I/O"
+)]
 fn console_line(msg: &str) {
     use std::io::Write;
     let line = format!("{msg}\n");
     for dev in ["/dev/kmsg", "/dev/console"] {
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(dev) {
-            if f.write_all(line.as_bytes()).is_ok() {
-                return;
-            }
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(dev)
+            && f.write_all(line.as_bytes()).is_ok()
+        {
+            return;
         }
     }
     eprint!("{line}");
 }
 
-/// Start the pod's workload (if configured) and drain its piped stdout/stderr
-/// to the guest console log, line-attributed as `[workload] ...`.
-///
-/// Called on BOTH serve paths — vsock and TCP — and it must stay that way. In a
-/// real guest the proxy serves over VSOCK and `main` RETURNS from that branch;
-/// run 4 of the phase-2b boot gate found the spawn sitting below that early
-/// return, on the TCP-only path, so the in-guest workload never started at all:
-/// the console channels were proven live at 0.9s by the startup diagnostics,
-/// verify's checks were served over vsock, and yet not even the `[workload]`
-/// start line appeared — the code was simply unreachable in the guest.
-///
-/// Draining BOTH streams also keeps a chatty workload from blocking on a full
-/// pipe nobody reads. The returned child must be held for the pod's lifetime
-/// (`kill_on_drop`).
-fn start_and_drain_workload(
-    spec: &nucleus_spec::PodSpec,
-    bound: workload::BoundProxy,
-    auth_secret: &str,
-) -> Result<Option<(tokio::process::Child, workload::LaunchReceipt)>, ApiError> {
-    let mut started = workload::start_if_configured(spec, bound, auth_secret)?;
-    match started.as_mut() {
-        Some((child, _receipt)) => {
-            console_line(&format!("[workload] started (pid={:?})", child.id()));
-            if let Some(out) = child.stdout.take() {
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(out).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        console_line(&format!("[workload] {line}"));
-                    }
-                });
-            }
-            if let Some(err) = child.stderr.take() {
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(err).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        console_line(&format!("[workload] {line}"));
-                    }
-                });
-            }
-        }
-        // Not an error: most pods run no workload. Logged so a boot that expected
-        // one (the probe pod) can tell "no workload configured" — a spec/POD_SPEC
-        // problem — apart from "workload ran but produced nothing".
-        None => console_line("[workload] no workload configured in pod spec"),
-    }
-    Ok(started)
-}
-
 #[tokio::main]
 async fn main() -> Result<(), ApiError> {
+    // First, before a secret is read or a child spawned (#3461): no process at
+    // this uid may open /proc/<pid>/environ, mem or fd. (No descriptor this
+    // process holds survives into a child: every spawn sweeps them.)
+    let seal = match nucleus::seal_runtime() {
+        Ok(seal) => seal,
+        Err(e) => {
+            eprintln!("FATAL: could not seal the runtime against its own children: {e}");
+            std::process::exit(78);
+        }
+    };
     // Install rustls crypto provider before any TLS connections (web_fetch, etc.).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut st = startup_trace::Startup::new();
+    let _ = nucleus_tls_provider::ring_provider().install_default();
+    // Eager on purpose -- rustls panics on first TLS use if no provider is
+    // installed, so this cannot simply be deferred to save boot time.
+    st.mark("crypto_provider");
 
     {
         use tracing_subscriber::prelude::*;
@@ -1408,67 +1163,205 @@ async fn main() -> Result<(), ApiError> {
             )
             .init();
     }
+    st.mark("tracing_init");
+    #[cfg(feature = "otel")]
+    let _memory_metrics = telemetry::init_memory_metrics().map_err(ApiError::Spec)?;
 
-    let args = Args::parse();
+    // The matches are kept: where clap found a secret (flag or environment)
+    // decides who can read it (`secret_census`).
+    let matches = <Args as clap::CommandFactory>::command().get_matches();
+    let mut args =
+        <Args as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    st.mark("args_parse");
+    args.unsandboxed = subordinate_opt_in(args.unsandboxed, args.subordinate_ids.as_deref())
+        .unwrap_or_else(|why| {
+            eprintln!("FATAL: {why}");
+            std::process::exit(78);
+        });
 
-    // === Auth-secret sanity (fail-closed on a world-known key) ===
-    // `auth_secret` is a required arg, but an EMPTY string satisfies "present"
-    // while being a world-known HMAC key — an empty key makes sandbox tokens and
-    // signed requests trivially forgeable (an attacker computes HMAC(∅, msg)).
-    // Refuse to start rather than authenticate against it. Legit deployments
-    // always provide a real secret, so this never affects them.
-    // `.trim().is_empty()` (matching nucleus-node) also rejects a whitespace-only
-    // secret, which is effectively unset.
-    // MOVED, not removed — see `enforce_hmac_key_quality` below. The check needs
-    // to know whether this server will be bound to a host-verified vsock
-    // listener, and that is only known once the spec is loaded. Refusing an
-    // empty key here would make the secretless vsock path impossible; refusing
-    // it nowhere would fail open on the transports that still need HMAC.
-    // The node-auth secret defaults to `auth_secret` when unset, but an explicitly
-    // provided EMPTY `--node-auth-secret` would be a world-known key for node
-    // requests — refuse it too (fail-closed).
-    if let Some(ref node_secret) = args.node_auth_secret {
-        if node_secret.trim().is_empty() {
-            error!(
-                "NUCLEUS_TOOL_PROXY_NODE_AUTH_SECRET is empty — refusing to start: an empty HMAC \
-                 key makes node request auth forgeable (fail-closed). Unset it to inherit \
-                 the main auth secret instead."
-            );
-            std::process::exit(1);
+    // The pod key a launcher delivered on stdin (#3471), read now: the runtime
+    // is sealed, and nothing has been spawned to inherit stdin.
+    let delivered_key = match node_identity::DeliveredKey::from_stdin(args.identity_key_on_stdin) {
+        Ok(key) => key,
+        Err(why) => {
+            eprintln!("FATAL: {why}");
+            std::process::exit(78);
         }
+    };
+
+    // === Retired shared secret (#2446 step 3) ===
+    // The shared-secret tier and the tier-3 token it keyed are deleted. A
+    // launcher still handing this process a secret is refused by name rather
+    // than started with a credential that does nothing.
+    if let Err(why) = retired::refuse_auth_secret(args.auth_secret.as_deref()) {
+        eprintln!("FATAL: {why}");
+        std::process::exit(78);
     }
+    // === Retired approval HMAC (2026-11-21) ===
+    // The same for the approval tier's shared key: refused by name, before
+    // anything could hold it.
+    if let Err(why) = retired::refuse_approval_secret(args.approval_secret.as_deref()) {
+        eprintln!("FATAL: {why}");
+        std::process::exit(78);
+    }
+    // On stderr, like the other startup notices: it must reach the boot log
+    // whatever the tracing filter is.
+    if let Some(notice) = sandbox_proof::retired_token_notice(
+        std::env::var(sandbox_proof::RETIRED_SANDBOX_TOKEN_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        eprintln!("WARNING: {notice}");
+    }
+    // Move B: requests to nucleus-node (pod management HTTP, lockdown gRPC)
+    // now authenticate over mTLS with this pod's own SVID — there is no
+    // node-auth secret left to sanity-check here. See `load_node_identity`.
 
     // === Sandbox Proof Gate ===
     // Refuse to start unless we can cryptographically prove we're in a managed sandbox.
     let sandbox_proof_config = sandbox_proof::SandboxProofConfig {
         identity_cert_path: args.identity_cert.clone().or_else(|| args.tls_cert.clone()),
+        trust_bundle_path: args
+            .identity_trust_bundle
+            .clone()
+            .or_else(|| args.trust_bundle.clone()),
         spire_socket: args
             .spire_socket
             .clone()
             .or_else(|| std::env::var("SPIFFE_ENDPOINT_SOCKET").ok()),
-        sandbox_token: std::env::var("NUCLEUS_SANDBOX_TOKEN").ok(),
-        auth_secret: args.auth_secret.as_bytes().to_vec(),
     };
-    let sandbox_proof = match sandbox_proof::verify_sandbox(&sandbox_proof_config).await {
-        Ok(proof) => {
-            info!(
-                "sandbox proof verified: tier={} label={}",
-                proof.tier(),
-                proof.tier_label()
-            );
-            proof
-        }
+    let sandbox_proof = match st
+        .timed(
+            "sandbox_proof",
+            sandbox_proof::verify_sandbox(&sandbox_proof_config),
+        )
+        .await
+    {
+        // `verify_sandbox` logs the tier and the containment it decides.
+        Ok(proof) => proof,
         Err(e) => {
             eprintln!("FATAL: {e}");
             std::process::exit(78); // EX_CONFIG
         }
     };
 
-    let spec_contents = tokio::fs::read_to_string(&args.spec).await?;
-    let spec: PodSpec =
-        serde_yaml::from_str(&spec_contents).map_err(|e| ApiError::Spec(e.to_string()))?;
+    let spec_contents = st
+        .timed("spec_read", tokio::fs::read_to_string(&args.spec))
+        .await?;
+    let mut spec: PodSpec =
+        nucleus_yaml::from_str(&spec_contents).map_err(|e| ApiError::Spec(e.to_string()))?;
 
-    let runtime = pod_mgmt::build_runtime(&spec)?;
+    let guest_proof_config = guest_request_proof::Config::from_spec(&spec)?;
+    let guest_proof_path = args.audit_log.with_extension("request-proofs.olog");
+
+    // This pod's certificate of authority: verified ONCE, against the pinned
+    // anchor (never the token's own embedded key). Present-but-invalid is
+    // fatal (EX_CONFIG); absent leaves the spec's policy as the ceiling.
+    let pod_cert = match pod_cert::resolve_pod_certificate(
+        args.pod_cert.as_deref(),
+        args.cert_root_pubkey.as_deref(),
+        chrono::Utc::now(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("FATAL: pod certificate: {e}");
+            std::process::exit(78);
+        }
+    };
+    if let Some((_, summary)) = &pod_cert {
+        // The certificate IS this pod's policy. On the local and container
+        // drivers the spec on disk is the node's own copy (policy already
+        // replaced by the issued lattice, so this is a no-op); on Firecracker
+        // the guest's /etc/nucleus/pod.yaml is the IMAGE's template, not this
+        // pod's spec, and the certificate is the only per-pod policy that
+        // reaches the guest at all. Either way the runtime, the kernel and the
+        // delegation ceiling below all derive from the one signed lattice.
+        let on_disk = spec.spec.resolve_policy().ok();
+        let same = on_disk
+            .as_ref()
+            .is_some_and(|p| p.leq(&summary.effective) && summary.effective.leq(p));
+        if !same {
+            tracing::warn!(
+                leaf = %summary.leaf_identity,
+                "the spec's on-disk policy is not the issued lattice; running under the certificate"
+            );
+        }
+        spec.spec.policy = nucleus_spec::PolicySpec::Inline {
+            lattice: Box::new(summary.effective.clone()),
+        };
+    }
+
+    // Copied out once: the executor's children and the workload are confined
+    // under the same containment, and `sandbox_proof` moves into the state.
+    let containment = sandbox_proof.containment();
+    if let nucleus::UnsandboxedOptIn::Subordinate(ids) = args.unsandboxed {
+        console_line(&format!(
+            "[nucleus-tool-proxy] --unsandboxed --subordinate-ids: bare host tier, separated. \
+             Commands and a workload run at subordinate host uid {} / gid {} in their own user \
+             namespace, not at this process's uid ({}).",
+            ids.uid(),
+            ids.gid(),
+            nucleus::runtime_uid()
+        ));
+    }
+    if args.unsandboxed == nucleus::UnsandboxedOptIn::Explicit {
+        console_line(&format!(
+            "[nucleus-tool-proxy] --unsandboxed: bare host tier opted in (containment {containment:?}, \
+             runtime uid {}). Commands and a workload on this tier run as this process's uid and \
+             can read its secrets; a root runtime still drops them.",
+            nucleus::runtime_uid()
+        ));
+    }
+    // The filesystem posture every child will get, said once on the console
+    // for the node to report (#2696 P3c), from the decider the spawns use.
+    if let Some(verdict) = workload_landlock_verdict(
+        containment,
+        args.unsandboxed,
+        args.workload_without_landlock,
+    ) {
+        console_line(&verdict.line());
+    }
+    // The children this proxy can spawn, from the deciders their spawns ask,
+    // and everything it holds that they must not reach (#3454, #3461). Before
+    // any of it is opened or created: a refusal names the item.
+    let children = child_reach::ChildReach::of(
+        spec.spec.workload.as_ref(),
+        containment,
+        args.unsandboxed,
+        args.workload_without_landlock,
+    );
+    let env_set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let held = secret_census::held(
+        &args,
+        &matches,
+        &secret_census::Facts {
+            guest_proof: guest_proof_config.is_some(),
+            workload: spec.spec.workload.is_some(),
+            env_set: &env_set,
+        },
+    );
+    if let Err(why) = children.admit(&held, &seal) {
+        eprintln!("FATAL: {why}");
+        std::process::exit(78);
+    }
+    let declared = children.declared(&held);
+    if !declared.is_empty() {
+        console_line(&format!(
+            "[nucleus-tool-proxy] bare host tier: a child at this proxy's uid can read or \
+             replace {}",
+            declared
+                .iter()
+                .map(|h| h.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let runtime = pod_mgmt::build_runtime(
+        &spec,
+        containment,
+        args.unsandboxed,
+        args.workload_without_landlock,
+    )?;
     let approvals = Arc::new(ApprovalRegistry::default());
 
     // Load signed approval bundle if present
@@ -1477,16 +1370,34 @@ async fn main() -> Result<(), ApiError> {
         std::process::exit(78);
     }
 
-    let approver = CallbackApprover::new({
-        let approvals = approvals.clone();
-        move |request: &ApprovalRequest| approvals.consume(request.operation())
-    });
-    let runtime = runtime.with_approver(Arc::new(approver))?;
+    let runtime = runtime.with_approver(Arc::new(approval::effect_approver(approvals.clone())))?;
+    // Every refusal from here on is redacted against this root (#2402).
+    api_error::register_sandbox_root(runtime.sandbox().root_path())
+        .map_err(|e| ApiError::Spec(e.to_string()))?;
+    st.mark("runtime_build");
 
-    let auth = AuthConfig::new(
-        args.auth_secret.as_bytes(),
-        Duration::from_secs(args.auth_max_skew_secs),
-    );
+    // Split the verified certificate: the sealed permissions go into the
+    // kernel, the summary into AppState — and a second handle on the sealed
+    // permissions stays in AppState as the ceiling a pod peer bids under
+    // (#2988). Same verified value; nothing is re-derived.
+    let (mut pod_cert_verified, pod_cert, pod_verified) = match pod_cert {
+        Some((verified, summary)) => {
+            tracing::info!(
+                leaf = %summary.leaf_identity,
+                root = %summary.root_identity,
+                chain_depth = summary.chain_depth,
+                "pod certificate verified; kernel and delegation ceiling derive from it"
+            );
+            let fingerprint = summary.fingerprint;
+            let pod_verified = Arc::new(verified.clone());
+            (
+                Some((verified, fingerprint)),
+                Some(Arc::new(summary)),
+                Some(pod_verified),
+            )
+        }
+        None => (None, None, None),
+    };
 
     // Build drand config for approval signatures
     let drand_config = if args.drand_enabled {
@@ -1507,59 +1418,36 @@ async fn main() -> Result<(), ApiError> {
         None
     };
 
-    let approval_auth = {
-        let config = AuthConfig::new(
-            args.approval_secret.as_bytes(),
-            Duration::from_secs(args.auth_max_skew_secs),
-        );
-        if let Some(ref drand) = drand_config {
-            config.with_drand(drand.clone())
-        } else {
-            config
-        }
-    };
-
-    // Signature-based approvals: approver PUBLIC keys, drand-anchored. A
-    // malformed key list is fatal HERE, not skipped — silently verifying
-    // against fewer keys than configured surfaces as unexplained refusals far
-    // from the cause. And a pod with NEITHER pubkeys nor a secret has an
-    // approval endpoint nobody can authenticate to; that is a provisioning
-    // error, and startup is where it should stop.
-    let approval_verifier = match args.approval_pubkeys.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
-            match auth::ApprovalVerifier::from_hex_list(
+    // Approvals: approver PUBLIC keys, drand-anchored, and nothing else (the
+    // shared-key tier is deleted, and its key was refused above). A pod with
+    // no keys has an approval endpoint nobody can authenticate to; that is a
+    // provisioning error, and startup is where it should stop. A malformed
+    // key list is fatal HERE too, not skipped — silently verifying against
+    // fewer keys than configured surfaces as unexplained refusals far from
+    // the cause.
+    let verifier =
+        retired::require_approval_pubkeys(args.approval_pubkeys.as_deref()).and_then(|raw| {
+            auth::ApprovalVerifier::from_hex_list(
                 raw,
                 Duration::from_secs(args.auth_max_skew_secs),
-                drand_config.clone(),
-            ) {
-                Ok(v) => {
-                    eprintln!(
-                        "approvals are signature-based: {} approver key(s), no shared secret \
-                         in this guest",
-                        v.key_count()
-                    );
-                    Some(v)
-                }
-                Err(e) => {
-                    eprintln!("FATAL: NUCLEUS_TOOL_PROXY_APPROVAL_PUBKEYS: {e}");
-                    std::process::exit(78);
-                }
-            }
+                drand_config,
+            )
+            .map_err(|e| format!("NUCLEUS_TOOL_PROXY_APPROVAL_PUBKEYS: {e}"))
+        });
+    let approval_verifier = match verifier {
+        Ok(v) => {
+            eprintln!(
+                "approvals are signature-based: {} approver key(s), no shared secret in this \
+                 guest",
+                v.key_count()
+            );
+            v
         }
-        _ => {
-            if args.approval_secret.trim().is_empty() {
-                eprintln!(
-                    "FATAL: no approval authority is provisioned — set \
-                     NUCLEUS_TOOL_PROXY_APPROVAL_PUBKEYS (signature-based) or \
-                     NUCLEUS_TOOL_PROXY_APPROVAL_SECRET (legacy shared secret)"
-                );
-                std::process::exit(78);
-            }
-            None
+        Err(why) => {
+            eprintln!("FATAL: {why}");
+            std::process::exit(78);
         }
     };
-
-    let audit = build_audit_log(&args, &auth).await?;
 
     // Resolve all web_fetch enforcement inputs (DNS/URL allowlists + per-pod
     // MIME and response-cap overrides) BEFORE building the client, so its
@@ -1573,6 +1461,10 @@ async fn main() -> Result<(), ApiError> {
     let web_fetch_mime_allow = web_fetch_cfg.mime_allow;
     let web_fetch_max_bytes = web_fetch_cfg.max_bytes;
 
+    let audit = st
+        .timed("audit_log", audit_log::build_audit_log(&args, &dns_allow))
+        .await?;
+
     // Client re-checks every redirect hop against the allowlists (see
     // `web_fetch_policy::build_web_fetch_client`) — closes the SSRF/exfil hop.
     let web_client = web_fetch_policy::build_web_fetch_client(
@@ -1582,26 +1474,18 @@ async fn main() -> Result<(), ApiError> {
     )
     .map_err(|e| ApiError::Spec(format!("failed to build HTTP client: {e}")))?;
 
-    // Build attestation verifier
-    let attestation_config = {
-        let mut config = if args.require_attestation {
-            AttestationConfig::required()
-        } else {
-            AttestationConfig::default()
-        };
-        if let Some(ref hashes) = args.allowed_kernel_hashes {
-            config = config.with_kernel_hashes(hashes);
-        }
-        if let Some(ref hashes) = args.allowed_rootfs_hashes {
-            config = config.with_rootfs_hashes(hashes);
-        }
-        if let Some(ref hashes) = args.allowed_config_hashes {
-            config = config.with_config_hashes(hashes);
-        }
-        config = config.with_min_assurance(args.min_assurance); // C9 floor (>L0 ⇒ required)
-        config
+    // The mTLS listener's config, built once: the listener verifies client
+    // certificates against its trust bundle, and the attestation requirement
+    // checks a client certificate's launch against the same bundle (G-1).
+    let mtls_config = if args.mtls {
+        Some(build_mtls_config(&args).await?)
+    } else {
+        None
     };
-    let attestation_verifier = AttestationVerifier::new(attestation_config);
+    let attestation_verifier = AttestationVerifier::new(
+        startup_trace::attestation_config(&args),
+        attestation::LaunchRoots::of(mtls_config.as_ref()),
+    );
 
     // Build policy engine for identity-based authorization
     let policy_engine = if let Some(policy_path) = &args.policy_file {
@@ -1610,13 +1494,16 @@ async fn main() -> Result<(), ApiError> {
                 "policy file specified but --zero-prompt not enabled; policy will not be enforced"
             );
         }
-        let policy_config = policy::load_policy_file(policy_path).await.map_err(|e| {
-            ApiError::Spec(format!(
-                "failed to load policy file {}: {}",
-                policy_path.display(),
-                e
-            ))
-        })?;
+        let policy_config = st
+            .timed("policy_load", policy::load_policy_file(policy_path))
+            .await
+            .map_err(|e| {
+                ApiError::Spec(format!(
+                    "failed to load policy file {}: {}",
+                    policy_path.display(),
+                    e
+                ))
+            })?;
         info!(
             "loaded policy file with {} rules (zero_prompt={})",
             policy_config.policies.len(),
@@ -1652,30 +1539,76 @@ async fn main() -> Result<(), ApiError> {
         );
     }
 
-    // Build node client for pod management (orchestrator mode)
+    // The single authoritative information-flow graph the egress verdict reads.
+    //
+    // Declared HERE, ahead of the node client, because the client observes into
+    // it. It used to be built ~170 lines further down, which is why
+    // `NodeClient` had no way to reach it and every node response arrived
+    // unobserved. The graph has no dependencies of its own, so moving it up is
+    // ordering, not restructuring.
+    let flow_graph = Arc::new(tokio::sync::Mutex::new(FlowGraph::new()));
+
+    // Build node client for pod management (orchestrator mode). mTLS-only:
+    // the node's HTTP listener requires a client cert unconditionally.
     let node_client = if args.enable_pod_mgmt {
-        let node_url = args.node_url.as_deref().unwrap_or("http://127.0.0.1:3000");
-        let node_secret = args
-            .node_auth_secret
-            .clone()
-            .unwrap_or_else(|| args.auth_secret.clone());
+        let node_url = args.node_url.as_deref().unwrap_or("https://127.0.0.1:3000");
+        let identity = require_node_identity(&args, delivered_key.as_ref(), "--enable-pod-mgmt");
+        // cert then key, concatenated — the convention `reqwest::Identity::from_pem`
+        // expects, matching `nucleus-cli`'s `load_mtls_config`.
+        let mut identity_pem = identity.cert_pem.into_bytes();
+        identity_pem.push(b'\n');
+        identity_pem.extend_from_slice(identity.key_pem.as_bytes());
+        let bundle_pem = identity.bundle_pem.into_bytes();
         info!("pod management enabled (node_url={})", node_url);
-        Some(Arc::new(node_client::NodeClient::new(
+        match node_client::NodeClient::new(
             node_url.to_string(),
-            node_secret,
-        )))
+            &identity_pem,
+            &bundle_pem,
+            flow_graph.clone(),
+        ) {
+            Ok(client) => Some(Arc::new(client)),
+            Err(e) => {
+                error!("failed to build node client: {e}");
+                std::process::exit(1);
+            }
+        }
     } else {
         None
     };
 
-    // Parse delegation ceiling for orchestrator mode
-    let delegation_ceiling = if let Some(ref ceiling_json) = args.delegation_ceiling {
-        let lattice: PermissionLattice = serde_json::from_str(ceiling_json)
-            .map_err(|e| ApiError::Spec(format!("invalid delegation ceiling JSON: {e}")))?;
-        Some(Arc::new(lattice))
-    } else {
-        None
+    // The delegation ceiling is ALWAYS this pod's own authority — the
+    // certificate's effective lattice, or the resolved policy when none was
+    // issued. The operator flag is an additional meet, never a substitute
+    // (#2440): with it unset, sub-pod narrowing used to be skipped entirely,
+    // and the Firecracker driver never set it.
+    let delegation_ceiling = {
+        let own = pod_cert
+            .as_ref()
+            .map(|c| c.effective.clone())
+            .unwrap_or_else(|| runtime.policy().clone());
+        Arc::new(match args.delegation_ceiling.as_deref() {
+            Some(json) => {
+                let extra: PermissionLattice = serde_json::from_str(json)
+                    .map_err(|e| ApiError::Spec(format!("invalid delegation ceiling JSON: {e}")))?;
+                own.meet(&extra)
+            }
+            None => own,
+        })
     };
+
+    // The authority exchange: inert with an empty `--clearing`, fail-closed
+    // without a ledger otherwise. See `authority_round::build`.
+    let authority_round::Exchange {
+        clearing_dimensions,
+        scheduler: authority_exchange,
+        ledger: authority_ledger,
+        spend_shipper,
+    } = authority_round::build(
+        &args.clearing,
+        args.clearing_window_ms,
+        args.authority_ledger.as_ref(),
+        &delegation_ceiling,
+    )?;
 
     // Load orchestrator credentials from environment for sub-pod injection
     let orchestrator_credentials = {
@@ -1694,8 +1627,18 @@ async fn main() -> Result<(), ApiError> {
     // Pre-create shared state for lockdown + exposure so VerdictSink can share them.
     let file_lockdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stream_lockdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let breaker_lockdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exposure_guard: Arc<std::sync::RwLock<Option<Arc<portcullis::GradedExposureGuard>>>> =
         Arc::new(std::sync::RwLock::new(None));
+    // The kernel's accumulated exposure, mirrored out of `decide_and_record`
+    // while it holds the kernel lock. `exposure_guard` above is written only by
+    // `NucleusMcpServer::new`, and the transports are mutually exclusive, so on
+    // an HTTP pod it stays `None` and the telemetry read four false flags. The
+    // kernel is the thing that actually accumulates exposure and gates on it;
+    // this is how the reporting side gets to see the same set.
+    let kernel_exposure: Arc<std::sync::RwLock<portcullis::guard::ExposureSet>> = Arc::new(
+        std::sync::RwLock::new(portcullis::guard::ExposureSet::empty()),
+    );
 
     // DLC-D verified admission: provisioned from NUCLEUS_DLC_* env (inert when
     // unset). The SAME provisioning is applied to both transports' kernels, and
@@ -1705,13 +1648,8 @@ async fn main() -> Result<(), ApiError> {
     // are made against a chain that is missing it.
     let art12_log = match args.art12_log.as_ref() {
         Some(path) => Some(
-            art12_sink::open_log(
-                path,
-                args.audit_secret.as_deref(),
-                &spec.spec.work_dir,
-                &session_id,
-            )
-            .map_err(ApiError::Spec)?,
+            art12_sink::open_log(path, audit.signer(), &spec.spec.work_dir, &session_id)
+                .map_err(ApiError::Spec)?,
         ),
         None => None,
     };
@@ -1744,7 +1682,9 @@ async fn main() -> Result<(), ApiError> {
     // upstream error minutes into a run.
     egress::reject_egress_without_a_broker(
         &spec.spec.credentialed_egress,
-        std::env::var("NUCLEUS_TOOL_PROXY_BROKER_SECRET").is_ok_and(|v| !v.is_empty()),
+        // The whole capability, key AND endpoint (#2906): a key with no
+        // transport, or two transports, can never be used.
+        egress::broker_capability().is_some(),
     )
     .map_err(ApiError::Spec)?;
 
@@ -1757,21 +1697,30 @@ async fn main() -> Result<(), ApiError> {
     let (verdict_sink, trace_monitor) = verdict_sink::build_monitored_sink(
         file_lockdown.clone(),
         stream_lockdown.clone(),
+        breaker_lockdown.clone(),
         runtime.policy().capabilities.clone(),
         exposure_guard.clone(),
         policy_checksum.clone(),
         session_id.clone(),
         dlc_provisioned,
+        kernel_exposure.clone(),
         art12_log.clone(),
         art12_shipper.clone(),
         art12_sink::mediation_receipt_log_path(args.art12_log.as_deref(), &spec.spec.work_dir),
+        pod_cert.as_deref().map(art12_sink::AuthorityBinding::from),
     );
 
     if dlc_provisioned {
         tracing::info!("DLC-D verified admission provisioned from NUCLEUS_DLC_* env");
     }
+    let governor_keys = Arc::new(declassify::GovernorKeys::from_env(&spec));
     let kernel = Arc::new(tokio::sync::Mutex::new({
-        let mut k = Kernel::new(runtime.policy().clone());
+        // From the certificate when there is one: same lattice (checked
+        // above), plus provenance on every decision.
+        let mut k = match pod_cert_verified.take() {
+            Some((verified, fingerprint)) => Kernel::from_certificate(verified, fingerprint),
+            None => Kernel::new(runtime.policy().clone()),
+        };
         if let Some(admission) = dlc_admission {
             k.set_dlc_admission(admission);
         }
@@ -1779,40 +1728,34 @@ async fn main() -> Result<(), ApiError> {
         // place the trusted-key set is written, and it comes from the
         // node-controlled env — never from a request handler — which is what
         // keeps declassification robust (the workload cannot enroll its own
-        // key). Absent/empty ⇒ every token is refused fail-closed.
-        let governor_keys = declassify::governor_keys_from_env(
-            std::env::var("NUCLEUS_DECLASSIFY_TRUSTED_KEYS")
-                .ok()
-                .as_deref(),
-        );
-        if !governor_keys.is_empty() {
+        // key). Absent/empty ⇒ every token is refused fail-closed; an eval
+        // cell holds none whatever the env says (ADR 0013 rule 8).
+        if !governor_keys.keys().is_empty() {
             tracing::info!(
-                count = governor_keys.len(),
+                count = governor_keys.keys().len(),
                 "declassification governor keys provisioned from NUCLEUS_DECLASSIFY_TRUSTED_KEYS"
             );
-            k.set_trusted_keys(governor_keys);
+            k.set_trusted_keys(governor_keys.keys().to_vec());
         }
         k
     }));
 
-    // The single authoritative information-flow graph the egress verdict reads.
-    let flow_graph = Arc::new(tokio::sync::Mutex::new(FlowGraph::new()));
-
     // Provenance-memory state (next-bet #1). Trusted declassify keys + threshold
     // come from env; absent ⇒ empty/1 ⇒ declassification is fail-closed.
-    let provenance_memory = Arc::new(tokio::sync::Mutex::new(
-        nucleus_provenance_memory::ProvenanceMemorySet::new(),
-    ));
     let memory_transforms = Arc::new(nucleus_provenance_memory::TransformRegistry::new());
-    let declassify_trusted_keys = Arc::new(memory::parse_trusted_keys_env(
-        std::env::var("NUCLEUS_DECLASSIFY_TRUSTED_KEYS")
-            .ok()
-            .as_deref(),
-    ));
-    let declassify_threshold = std::env::var("NUCLEUS_DECLASSIFY_THRESHOLD")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1);
+    let provenance_memory = Arc::new(tokio::sync::Mutex::new(args.memory.open(
+        &spec.spec.work_dir,
+        memory_transforms.as_ref(),
+        // The children the journal must be closed to (#3454): every
+        // `/v1/run` child and the workload, as their spawns decide them.
+        &children,
+    )?));
+    let declassify_threshold = startup_trace::declassify_threshold();
+    let decisions =
+        decision_gate::arm(args.decisions.open(&spec.spec.work_dir)?, &spec.spec)?.map(Arc::new);
+    if let Some(d) = &decisions {
+        eprintln!("owner decisions: {} trust root(s) pinned", d.root_count());
+    }
 
     // Live-path session task token (PR-2, present-not-consumed). Read the
     // host-injected token/nonce/issuer off the boot channel and verify ONCE.
@@ -1826,6 +1769,7 @@ async fn main() -> Result<(), ApiError> {
             args.task_token_nonce.as_deref(),
             args.task_token_issuer.as_deref(),
             elapsed.as_secs(),
+            pod_cert.as_ref().map(|c| c.fingerprint),
         ),
         // Clock before the epoch ⇒ cannot evaluate freshness ⇒ fail closed.
         Err(_) => session_token::SessionTaskToken::Invalid,
@@ -1839,22 +1783,58 @@ async fn main() -> Result<(), ApiError> {
     // describe how this server will actually be bound, not be patched in later.
     // A request can never influence it.
     let vsock_binding = pod_mgmt::resolve_vsock(&args, &spec)?;
+    let unix_binding = host_socket::resolve_unix(
+        args.listen_unix.as_deref(),
+        &args.peer_uids,
+        args.node_peer_pid,
+    )?;
+    let host_verified = vsock_binding.is_some() || unix_binding.is_some();
 
-    // === Auth-secret sanity, transport-aware (fail-closed where it matters) ===
-    enforce_hmac_key_quality(&args.auth_secret, vsock_binding.is_some());
+    // === A transport that can authenticate something (#2446 step 3) ===
+    // With the shared-secret tier deleted, plain TCP without mTLS proves no
+    // caller: every route but /v1/health would be refused. Refuse to start
+    // instead, by name, rather than serve a proxy nothing can use.
+    if let Err(why) = retired::require_proven_transport(host_verified, args.mtls) {
+        eprintln!("FATAL: {why}");
+        std::process::exit(78);
+    }
+
+    // The grant a person approved, so a denial can explain itself. Verified
+    // against the same root the certificate is, and simply absent on any
+    // failure — a refusal that cannot be explained is still a refusal, and
+    // this must never be a reason not to start.
+    let proposals = args.pod_grant.as_deref().and_then(|path| {
+        match proposal::load(path, args.cert_root_pubkey.as_deref()) {
+            Ok(ctx) => {
+                tracing::info!(path = %path.display(), "denials will carry an escalation proposal");
+                Some(Arc::new(ctx))
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "--pod-grant was not usable; denials will not carry a proposal");
+                None
+            }
+        }
+    });
 
     let receipts = Arc::new(portcullis_effects::receipt::ReceiptLog::new());
+    let guest_proof = guest_proof_config
+        .map(|c| c.open(&guest_proof_path).map(Arc::new))
+        .transpose()?;
+    let workload_proof =
+        workload_request_proof::provision_runtime(&spec, &args.workload_proof_state)?.map(Arc::new);
     let state = AppState {
+        guest_proof,
+        workload_proof,
         receipts: Arc::clone(&receipts),
         path_provenance: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         dlc_provisioned,
         runtime: Arc::new(runtime),
         approvals,
         audit,
-        auth,
-        approval_auth,
         approval_verifier,
-        host_verified_transport: vsock_binding.is_some(),
+        host_verified_transport: host_verified,
+        workload_network: args.workload_network_isolated,
         approval_nonces: Arc::new(ApprovalNonceCache::default()),
         approval_rate_limiter: Arc::new(ApprovalRateLimiter::default()),
         web_client,
@@ -1868,15 +1848,25 @@ async fn main() -> Result<(), ApiError> {
         delegation_ceiling,
         orchestrator_credentials,
         permission_market: Arc::new(Mutex::new(PermissionMarket::new())),
-        sandbox_proof,
+        clearing_dimensions: clearing_dimensions.clone(),
+        authority_exchange,
+        authority_ledger,
+        spend_shipper,
+        sandbox_proof: Arc::new(sandbox_proof),
         cert_root_pubkey: args
             .cert_root_pubkey
             .as_deref()
             .and_then(|hex_str| hex::decode(hex_str).ok())
             .map(Arc::new),
+        effect_gate: effect_gate::EffectGate::new(pod_cert.as_deref(), &spec.spec.work_dir),
+        pod_cert,
+        pod_verified,
+        proposals,
         exposure_guard,
+        kernel_exposure: kernel_exposure.clone(),
         file_lockdown,
         stream_lockdown,
+        breaker_lockdown,
         policy_checksum,
         session_id,
         credentialed_egress: spec.spec.credentialed_egress.clone(),
@@ -1887,60 +1877,50 @@ async fn main() -> Result<(), ApiError> {
         flow_graph,
         provenance_memory,
         memory_transforms,
-        declassify_trusted_keys,
+        decisions,
+        governor_keys,
         declassify_threshold,
         session_task_token,
+        host_decide: Arc::new(host_decide::HostDecide::for_transport(
+            vsock_binding.is_some(),
+        )),
     };
 
-    if let Err(err) = emit_boot_report(&state).await {
+    st.mark("state_build");
+    if let Err(err) = st
+        .timed("boot_report", boot_report::emit_boot_report_bounded(&state))
+        .await
+    {
         warn!("failed to emit boot report: {err}");
     }
 
     // Lockdown signal watcher: polls the signal file every 500ms.
-    // Verifies HMAC before acting — prevents privilege escalation via
-    // world-writable signal file (red team finding).
+    // Legacy files can only latch a lock; restoration requires the node stream.
     {
         let lockdown_flag = state.file_lockdown.clone();
+        let breaker_flag = state.breaker_lockdown.clone();
         tokio::spawn(async move {
-            // Same path logic as the CLI
+            // The legacy CLI signal location (new CLI commands use mTLS).
             let signal_path = dirs::runtime_dir()
                 .or_else(dirs::data_local_dir)
                 .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
                 .join("nucleus")
                 .join("lockdown.json");
 
-            // Fail-closed lockdown: on ANY verification failure (bad HMAC, parse
-            // error, read error), preserve the current lockdown state rather than
-            // defaulting to unlocked. Only a verified signal can change the state.
+            // Files only latch the local lock. Only the authenticated node
+            // stream can restore permissions (see `lockdown_client`).
             loop {
-                let current = lockdown_flag.load(std::sync::atomic::Ordering::Acquire);
-                let should_lock = if signal_path.exists() {
-                    match tokio::fs::read_to_string(&signal_path).await {
-                        Ok(content) => parse_and_verify_lockdown_signal(&content, current),
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "Failed to read lockdown signal file — preserving current state"
-                            );
-                            current // fail-closed: preserve current state
-                        }
-                    }
+                let signal = if signal_path.exists() {
+                    Some(tokio::fs::read_to_string(&signal_path).await)
                 } else {
-                    false // no file = no lockdown (file must exist to lock)
+                    None
                 };
-
-                if should_lock != current {
-                    lockdown_flag.store(should_lock, std::sync::atomic::Ordering::Release);
-                    if should_lock {
-                        tracing::warn!(
-                            "LOCKDOWN ACTIVATED via verified signal file \
-                             — meet(current, read_only) applied, forensic reads still allowed"
-                        );
-                    } else {
-                        tracing::info!("Lockdown lifted via verified signal file");
-                    }
-                }
-
+                let now = lockdown_flag.load(std::sync::atomic::Ordering::Acquire);
+                lockdown_signal::apply(
+                    lockdown_signal::tick(signal, now),
+                    &lockdown_flag,
+                    &breaker_flag,
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         });
@@ -1949,14 +1929,21 @@ async fn main() -> Result<(), ApiError> {
     // Streaming lockdown watcher: connects to nucleus-node gRPC and receives
     // LockdownCommand messages with sub-second latency.
     if let Some(ref grpc_url) = args.node_grpc_url {
+        let identity = require_node_identity(&args, delivered_key.as_ref(), "--node-grpc-url");
         let stream_flag = state.stream_lockdown.clone();
-        let auth_secret = args
-            .node_auth_secret
+        // "nucleus.local" matches this codebase's pervasive default trust
+        // domain (e.g. `SelfSignedCa::new`'s doc examples) — used only when
+        // `--trust-domain` isn't explicitly set.
+        let trust_domain = args
+            .trust_domain
             .clone()
-            .unwrap_or_else(|| args.auth_secret.clone());
+            .unwrap_or_else(|| "nucleus.local".to_string());
         let config = lockdown_client::LockdownWatcherConfig {
             node_grpc_url: grpc_url.clone(),
-            auth_secret,
+            client_cert_pem: identity.cert_pem,
+            client_key_pem: identity.key_pem,
+            trust_bundle_pem: identity.bundle_pem,
+            trust_domain,
             proxy_id: format!(
                 "{}:{}",
                 whoami::hostname().unwrap_or_else(|_| "unknown".into()),
@@ -1964,8 +1951,9 @@ async fn main() -> Result<(), ApiError> {
             ),
             pod_id: std::env::var("NUCLEUS_POD_ID").ok(),
         };
+        let local_locks = vec![state.file_lockdown.clone(), state.breaker_lockdown.clone()];
         tokio::spawn(async move {
-            lockdown_client::run_lockdown_watcher(config, stream_flag).await;
+            lockdown_client::run_lockdown_watcher(config, stream_flag, local_locks).await;
         });
     }
 
@@ -1975,27 +1963,40 @@ async fn main() -> Result<(), ApiError> {
         return mcp::run_mcp_server(Arc::new(state)).await;
     }
 
+    let (completion_writer, completion_reader) = workload_supervisor::channel();
     let mut app = Router::new()
+        .route("/v1/workload/result", get(workload_supervisor::result))
+        .route("/v1/workload/logs/stdout", get(workload_supervisor::stdout))
+        .route("/v1/workload/logs/stderr", get(workload_supervisor::stderr))
+        .layer(axum::Extension(completion_reader))
         .route(
             "/v1/egress/{name}/{*path}",
-            post(egress::credentialed_egress),
+            get(egress::credentialed_egress).post(egress::credentialed_egress),
         )
         .route("/v1/health", get(health))
         .route("/v1/read", post(read_file))
+        .route("/v1/artifact", post(artifact::read))
         .route("/v1/write", post(write_file))
         .route("/v1/run", post(run_command))
         .route("/v1/web_fetch", post(web_fetch))
         .route("/v1/glob", post(glob_search))
         .route("/v1/grep", post(grep_search))
         .route("/v1/web_search", post(web_search))
-        .route("/v1/memory/write", post(memory_write))
-        .route("/v1/memory/recall", post(memory_recall))
+        .route("/v1/memory/write", post(memory::memory_write))
+        .route("/v1/memory/recall", post(memory::memory_recall))
         .route("/v1/approve", post(approve_operation))
         .route("/v1/escalate", post(escalate::escalate_permissions))
         // Governor declassification: signature-gated, one-shot, sink-scoped.
         // Safe on the workload-facing surface because the Ed25519 signature —
         // not the transport — is the authority (see declassify.rs).
         .route("/v1/declassify", post(declassify::apply_declassification));
+
+    // Owner decisions exist only on a pod with trust roots (owner_decision.rs).
+    if state.decisions.is_some() {
+        app = app
+            .route("/v1/decision/read", post(owner_decision::decision_read))
+            .route("/v1/decision/list", post(owner_decision::decision_list));
+    }
 
     // Conditionally add pod management routes for orchestrator mode
     if state.node_client.is_some() {
@@ -2008,11 +2009,18 @@ async fn main() -> Result<(), ApiError> {
     }
 
     // Keep references for the exit report after shutdown
+    let exit_spend = state.spend_shipper.clone();
     let exit_audit = state.audit.clone();
     let exit_work_dir = spec.spec.work_dir.clone();
     let exit_exposure = state.exposure_guard.clone();
     let exit_monitor = state.trace_monitor.clone();
     let exit_art12 = state.art12_log.clone();
+    let exit_kernel = state.kernel.clone();
+    let exit_grant = spec.metadata.task_grant_id.clone();
+
+    // Built from the same state and the same middleware, before `state` moves
+    // into the main router below. Served only if the pod has a workload.
+    let door_app = workload_door::router(state.clone());
 
     let app = app
         .with_state(state.clone())
@@ -2026,35 +2034,70 @@ async fn main() -> Result<(), ApiError> {
             fail_closed_panic_response,
         ));
 
-    if let Some(vsock) = vsock_binding {
-        // THE GUEST PATH. In a booted microVM the proxy serves over vsock and
+    // BEFORE the transport branch on purpose, so it covers both.
+    //
+    // The earlier `serve_prep` sits in front of `TcpListener::bind`, which a
+    // booted microVM never reaches — it serves over vsock and returns inside the
+    // block below. So the router build, the watcher spawns and the layer stack
+    // went unmeasured on the only path that matters for guest boot, and showed
+    // up as a 36ms hole before `vsock_bind` — the largest single gap left in the
+    // trace.
+    st.mark("router_build");
+    if let Some(bound) = host_socket::bind_host_verified(
+        vsock_binding,
+        unix_binding,
+        args.announce_path.clone(),
+        &mut st,
+    )
+    .await?
+    {
+        // THE GUEST PATH: vsock in a microVM, a peer-verified Unix socket in a
+        // container (#2446). The proxy serves the host-verified transport and
         // `main` returns right here — everything below this block is host/TCP
-        // only. The workload therefore starts on this path (between bind and
-        // serve, so its proxy URL names a socket that exists); before run 4's
-        // diagnosis it started only below, and an in-guest pod's workload never
-        // ran at all.
-        let bound = pod_mgmt::bind_vsock(vsock, args.announce_path).await?;
-        let _workload = start_and_drain_workload(
+        // only. The workload therefore starts on this path, between bind and
+        // serve; before run 4's diagnosis it started only below, and an
+        // in-guest pod's workload never ran at all. It does not call this
+        // listener (nothing in the guest can connect to it): it is pointed at
+        // its own door, bound inside `start` (`workload::start_if_configured`).
+        let _workload = workload_supervisor::start(
             &spec,
-            workload::BoundProxy::Vsock {
-                cid: bound.cid(),
-                port: bound.port(),
-            },
-            &args.auth_secret,
+            &args.workload_door,
+            door_app,
+            containment,
+            args.unsandboxed,
+            args.workload_without_landlock,
+            completion_writer,
+            Some(spend_shipper::SpendShipper::before_exit(
+                exit_spend.clone(),
+                exit_report::on_workload_exit(
+                    exit_audit.clone(),
+                    exit_work_dir.clone(),
+                    exit_exposure.clone(),
+                    exit_monitor.clone(),
+                    exit_art12.clone(),
+                    exit_kernel.clone(),
+                    exit_grant.clone(),
+                ),
+            )),
         )?;
-        pod_mgmt::serve_vsock(app, bound).await?;
-        write_exit_report(
+        st.report();
+        bound.serve(app).await?;
+        exit_report::write_exit_report(
             &exit_audit,
             &exit_work_dir,
             &exit_exposure,
             &exit_monitor,
             exit_art12.as_ref(),
+            &exit_kernel,
+            exit_grant.clone(),
         )
         .await;
         return Ok(());
     }
 
-    let listener = TcpListener::bind(&args.listen).await?;
+    st.mark("serve_prep");
+    let listener = st.timed("bind", TcpListener::bind(&args.listen)).await?;
+    st.report();
     let addr = listener.local_addr()?;
 
     if let Some(path) = args.announce_path.as_ref() {
@@ -2062,10 +2105,29 @@ async fn main() -> Result<(), ApiError> {
     }
 
     // Started here and not earlier; `workload::start_if_configured` explains why.
-    // `start_and_drain_workload` explains why the same call also sits on the
+    // The supervisor owns the child on both transports. The same call sits on the
     // vsock branch above — this line alone is unreachable in a real guest.
-    let _workload =
-        start_and_drain_workload(&spec, workload::BoundProxy::Tcp(addr), &args.auth_secret)?;
+    let _workload = workload_supervisor::start(
+        &spec,
+        &args.workload_door,
+        door_app,
+        containment,
+        args.unsandboxed,
+        args.workload_without_landlock,
+        completion_writer,
+        Some(spend_shipper::SpendShipper::before_exit(
+            exit_spend.clone(),
+            exit_report::on_workload_exit(
+                exit_audit.clone(),
+                exit_work_dir.clone(),
+                exit_exposure.clone(),
+                exit_monitor.clone(),
+                exit_art12.clone(),
+                exit_kernel.clone(),
+                exit_grant.clone(),
+            ),
+        )),
+    )?;
 
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -2073,8 +2135,7 @@ async fn main() -> Result<(), ApiError> {
     };
 
     // Check if mTLS is enabled
-    if args.mtls {
-        let mtls_config = build_mtls_config(&args).await?;
+    if let Some(mtls_config) = mtls_config {
         let mtls_listener = MtlsListener::new(listener, &mtls_config)
             .map_err(|e| ApiError::Spec(format!("failed to create mTLS listener: {}", e)))?;
 
@@ -2103,12 +2164,14 @@ async fn main() -> Result<(), ApiError> {
     #[cfg(feature = "otel")]
     telemetry::shutdown_otel();
 
-    write_exit_report(
+    exit_report::write_exit_report(
         &exit_audit,
         &exit_work_dir,
         &exit_exposure,
         &exit_monitor,
         exit_art12.as_ref(),
+        &exit_kernel,
+        exit_grant,
     )
     .await;
 
@@ -2140,57 +2203,6 @@ fn fail_closed_panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> R
         "denied: internal enforcement error (fail-closed)",
     )
         .into_response()
-}
-
-/// Write the exit report on shutdown (including verified exposure data).
-async fn write_exit_report(
-    audit: &AuditLog,
-    work_dir_path: &Path,
-    exposure_guard: &std::sync::RwLock<Option<Arc<portcullis::GradedExposureGuard>>>,
-    monitor: &portcullis::trace_monitor::TraceMonitor,
-    art12_log: Option<&Arc<crate::art12::Art12Log>>,
-) {
-    let workspace_hash = match exit_report::hash_workspace(work_dir_path).await {
-        Ok(h) => h,
-        Err(e) => {
-            warn!("failed to hash workspace for exit report: {e}");
-            return;
-        }
-    };
-
-    let (tail_hash, count) = audit.tail_hash_and_count();
-    let mut report =
-        exit_report::build_exit_report(workspace_hash, tail_hash, count, None, monitor);
-    if !report.monitor_violations.is_empty() || report.monitor_violations_dropped > 0 {
-        warn!(
-            violations = ?report.monitor_violations,
-            dropped = report.monitor_violations_dropped,
-            "exit report: decision-stream properties were violated during this session"
-        );
-    }
-
-    exit_report::apply_exposure(&mut report, exposure_guard);
-    exit_report::apply_art12(&mut report, art12_log);
-
-    let report_path = work_dir_path.join(".nucleus-exit-report.json");
-    match serde_json::to_string_pretty(&report) {
-        Ok(json) => {
-            if let Err(e) = tokio::fs::write(&report_path, json).await {
-                warn!(
-                    "failed to write exit report to {}: {e}",
-                    report_path.display()
-                );
-            } else {
-                info!(
-                    path = %report_path.display(),
-                    entries = count,
-                    event = "exit_report_written",
-                    "exit report written"
-                );
-            }
-        }
-        Err(e) => warn!("failed to serialize exit report: {e}"),
-    }
 }
 
 /// Builds mTLS configuration from CLI arguments.
@@ -2244,12 +2256,18 @@ const HEALTH_PATH: &str = "/v1/health";
 /// (i.e., `read_files`, `glob_search`, `grep_search` all at `Always`) pass
 /// through, while every mutating operation is blocked.
 fn is_allowed_during_lockdown(path: &str) -> bool {
-    matches!(path, "/v1/read" | "/v1/glob" | "/v1/grep" | "/v1/health")
+    matches!(
+        path,
+        "/v1/read"
+            | "/v1/artifact"
+            | "/v1/glob"
+            | "/v1/grep"
+            | "/v1/health"
+            | "/v1/workload/result"
+            | "/v1/workload/logs/stdout"
+            | "/v1/workload/logs/stderr"
+    )
 }
-
-const HEADER_ATTESTATION: &str = "x-nucleus-attestation";
-const HEADER_PERMISSION_BID: &str = "x-nucleus-permission-bid";
-const HEADER_DELEGATION_CERT: &str = "x-nucleus-delegation-cert";
 
 async fn auth_middleware(
     State(state): State<AppState>,
@@ -2260,6 +2278,22 @@ async fn auth_middleware(
     let bytes = to_bytes(body, MAX_AUTH_BODY_BYTES)
         .await
         .map_err(|e| ApiError::Body(e.to_string()))?;
+
+    if let Some(gate) = &state.guest_proof {
+        let evidence = attestation::TransportEvidence::of(&parts.extensions)
+            .map_err(ApiError::AttestationFailed)?;
+        // Only the sealed workload-door admission distinguishes local workload
+        // requests. No caller-controlled header can bypass the host proof gate.
+        if matches!(evidence.ingress(), auth::Ingress::WorkloadDoor { .. }) {
+            state
+                .workload_proof
+                .as_ref()
+                .ok_or(ApiError::Auth(auth::AuthError::InvalidHeader("dpop")))?
+                .verify(&parts.headers, parts.method.as_str(), &parts.uri, &bytes)?;
+        } else {
+            gate.verify(&parts.headers, parts.method.as_str(), &parts.uri, &bytes)?;
+        }
+    }
 
     // Skip attestation check for health endpoint
     if parts.uri.path() == HEALTH_PATH {
@@ -2272,115 +2306,44 @@ async fn auth_middleware(
     // Read-only operations (read, glob, grep) continue working during lockdown
     // to enable forensic investigation. All mutating operations are blocked.
     if is_locked(&state) && !is_allowed_during_lockdown(parts.uri.path()) {
-        return Err(ApiError::Body(
+        return Err(ApiError::Lockdown(
             "LOCKDOWN ACTIVE: mutating operations are blocked (read/glob/grep still allowed). \
              Use `nucleus lockdown --restore` to lift the lockdown."
                 .to_string(),
         ));
     }
 
-    // Verify attestation if required
-    if state.attestation_verifier.is_required() {
-        // Try to get client certificate from mTLS connection first
-        // Check both direct ClientCertInfo and MtlsConnectInfo
-        let client_cert_der = parts
-            .extensions
-            .get::<MtlsConnectInfo>()
-            .and_then(|info| info.client_cert.as_ref())
-            .or_else(|| parts.extensions.get::<ClientCertInfo>())
-            .map(|cert| cert.der());
-
-        let attestation_result = if let Some(cert_der) = client_cert_der {
-            // mTLS mode: extract attestation from client certificate
-            let spiffe_id = parts
-                .extensions
-                .get::<MtlsConnectInfo>()
-                .and_then(|info| info.client_cert.as_ref())
-                .and_then(|cert| cert.spiffe_id.clone());
-            tracing::info!(
-                spiffe_id = ?spiffe_id,
-                path = %parts.uri.path(),
-                method = %parts.method,
-                event = "attestation_verify_mtls",
-                "verifying attestation from client certificate"
-            );
-            state.attestation_verifier.verify_certificate(cert_der)
-        } else if let Some(att_header) = parts.headers.get(HEADER_ATTESTATION) {
-            // Fallback: attestation passed via header (base64-encoded DER)
-            // This is less secure as headers can be spoofed
-            tracing::warn!(
-                path = %parts.uri.path(),
-                method = %parts.method,
-                event = "attestation_verify_header",
-                "attestation via header (not mTLS) - consider enabling mTLS for production"
-            );
-            let att_value = att_header.to_str().map_err(|_| {
-                ApiError::AttestationFailed("invalid attestation header encoding".to_string())
-            })?;
-            state.attestation_verifier.verify_header(att_value)
-        } else {
-            // No attestation provided
-            attestation::AttestationResult {
-                attestation_present: false,
-                attestation: None,
-                matches_requirements: false,
-                rejection_reason: Some("attestation required but not provided (enable mTLS or send x-nucleus-attestation header)".to_string()),
-            }
-        };
-
-        if !attestation_result.matches_requirements {
-            let reason = attestation_result
-                .rejection_reason
-                .unwrap_or_else(|| "unknown attestation failure".to_string());
-            return Err(ApiError::AttestationFailed(reason));
-        }
-
-        // North Star C9 — enforce the assurance floor on the live path (fail-closed
-        // on absent/invalid/replayed residency evidence). No-op when the floor is
-        // L0Bearer. Logic lives in `AttestationVerifier::enforce_floor` (unit-tested).
-        state
-            .attestation_verifier
-            .enforce_floor(client_cert_der, &attestation_result)
-            .map_err(ApiError::AttestationFailed)?;
-
-        // Log successful attestation verification
-        if let Some(ref info) = attestation_result.attestation {
-            tracing::debug!(
-                kernel_hash = %&info.kernel_hash[..16],
-                rootfs_hash = %&info.rootfs_hash[..16],
-                "attestation verified"
-            );
-        }
-    }
+    // What the transport proved, read once: it decides the attestation
+    // requirement here and the ingress below. Only the workload door's accept
+    // path and route layer produce `DoorPeer`, so a main-listener request can
+    // never be read as the door's, nor the reverse. The requirement and the
+    // assurance floor live in `AttestationVerifier::admit` (unit-tested).
+    let evidence = attestation::TransportEvidence::of(&parts.extensions)
+        .map_err(ApiError::AttestationFailed)?;
+    state
+        .attestation_verifier
+        .admit(&evidence)
+        .map_err(ApiError::AttestationFailed)?;
 
     // Determine authentication context (unified flow — no early returns).
-    // SPIFFE mTLS is most secure, then HMAC+drand for approvals, then HMAC.
-    // Precedence is decided by `auth::select_auth_tier`, which is unit-tested;
-    // this match only performs the chosen tier. Keeping the order in one
-    // testable place is deliberate — an invisible reordering here would make
-    // the transport tier dead and silently reinstate the readable-key HMAC.
-    debug_assert_eq!(
-        auth::select_auth_tier(
-            auth::extract_spiffe_id_from_extensions(&parts.extensions).is_some(),
-            parts.uri.path() == APPROVE_PATH,
-            state.approval_verifier.is_some(),
-            state.host_verified_transport,
-        ),
-        if auth::extract_spiffe_id_from_extensions(&parts.extensions).is_some() {
-            auth::AuthTier::SpiffeMtls
-        } else if parts.uri.path() == APPROVE_PATH && state.approval_verifier.is_some() {
-            auth::AuthTier::ApprovalEd25519Drand
-        } else if parts.uri.path() == APPROVE_PATH {
-            auth::AuthTier::ApprovalHmacDrand
-        } else if state.host_verified_transport {
-            auth::AuthTier::HostVsock
-        } else {
-            auth::AuthTier::Hmac
-        },
-        "the inline chain has diverged from select_auth_tier"
+    // Precedence is decided by `auth::select_auth_tier` alone, which is
+    // unit-tested; this match only performs the chosen tier. It used to be an
+    // inline if-chain beside a `debug_assert_eq!` restating the same order —
+    // two copies of one fact (ADR 0007 G-1), which agreed with each other on
+    // the SPIFFE-before-approval order and so could not catch it. Now there is
+    // one.
+    let spiffe_id = auth::extract_spiffe_id_from_extensions(&parts.extensions);
+    // The one per-connection fact, stamped by the kernel at accept (#2988).
+    let pod_peer = host_socket::pod_peer_of(&parts.extensions);
+    let tier = auth::tier_of(
+        evidence.ingress(),
+        spiffe_id.is_some(),
+        parts.uri.path() == APPROVE_PATH,
+        state.host_verified_transport,
+        pod_peer.is_some(),
     );
-    let mut context =
-        if let Some(spiffe_id) = auth::extract_spiffe_id_from_extensions(&parts.extensions) {
+    let mut context = match (tier, spiffe_id) {
+        (auth::AuthTier::SpiffeMtls, Some(spiffe_id)) => {
             tracing::info!(
                 spiffe_id = %spiffe_id,
                 path = %parts.uri.path(),
@@ -2389,16 +2352,20 @@ async fn auth_middleware(
                 "request authenticated via SPIFFE mTLS"
             );
             auth::verify_spiffe_mtls(&spiffe_id)
-        } else if parts.uri.path() == APPROVE_PATH {
-            // Signature tier FIRST, and exclusively: when approver public keys
-            // are configured, the shared-secret HMAC must not remain an
-            // alternative way in — any residual copy of the old secret would
-            // still forge approvals and the keys would have removed nothing.
-            let ctx = if let Some(ref verifier) = state.approval_verifier {
-                auth::verify_http_with_ed25519_drand(&parts.headers, &bytes, verifier)?
-            } else {
-                auth::verify_http_with_drand(&parts.headers, &bytes, &state.approval_auth)?
-            };
+        }
+        (auth::AuthTier::SpiffeMtls, None) => {
+            return Err(ApiError::Spec(
+                "SPIFFE tier selected without a SPIFFE identity".to_string(),
+            ));
+        }
+        // An approver's signature, on every transport and whatever certificate
+        // the caller holds, checked against the approver PUBLIC keys: the
+        // shared-key HMAC tier is deleted, so an HMAC-signed request fails here
+        // as an invalid signature. This is authentication only: the handler
+        // mints its `VerifiedApproval` from the same check — see `approval`'s
+        // module doc.
+        (auth::AuthTier::ApprovalEd25519Drand, _) => {
+            let ctx = approval::ApprovalKeys::of(&state).authenticate(&parts.headers, &bytes)?;
             if ctx.drand_round.is_some() {
                 tracing::info!(
                     drand_round = ctx.drand_round,
@@ -2407,15 +2374,32 @@ async fn auth_middleware(
                 );
             }
             ctx
-        } else if state.host_verified_transport {
-            // The listener already dropped every non-host peer, so this request
-            // provably came from the host. No shared secret is involved, which
-            // is the point: the HMAC key it replaces was readable by the agent
-            // from /proc/cmdline.
-            auth::verify_host_vsock()
-        } else {
-            auth::verify_http(&parts.headers, &bytes, &state.auth)?
-        };
+        }
+        // A process inside the pod, over the peer-verified Unix socket: the
+        // kernel named it at accept. No secret and no certificate (#2988).
+        (auth::AuthTier::PodPeer, _) => match pod_peer {
+            Some(peer) => auth::verify_pod_peer(peer),
+            None => {
+                return Err(ApiError::Spec(
+                    "pod-peer tier selected without a pod peer".to_string(),
+                ));
+            }
+        },
+        // The listener already dropped every non-host peer, so this request
+        // provably came from the host. No shared secret is involved, which
+        // is the point: the HMAC key it replaces was readable by the agent
+        // from /proc/cmdline.
+        (auth::AuthTier::HostVsock, _) => auth::verify_host_vsock(),
+        // The door's listener admitted this peer by its kernel-reported uid
+        // before the stream reached the router. The workload holds no secret;
+        // being that uid on that socket is the authentication.
+        (auth::AuthTier::WorkloadDoor { uid }, _) => auth::verify_workload_door(uid),
+        // Nothing proves this caller, and there is no secret left to ask
+        // for one (#2446 step 3): refused, by name.
+        (auth::AuthTier::Unproven, _) => {
+            return Err(auth::AuthError::UnprovenTransport.into());
+        }
+    };
 
     // Extract client cert DER for Layer 3 (fused identity fingerprint extraction).
     let client_cert_der: Option<Vec<u8>> = parts
@@ -2430,16 +2414,17 @@ async fn auth_middleware(
                 .map(|cert| cert.cert_der.clone())
         });
 
-    // Evaluate delegation certificate for ALL auth methods (not just HMAC).
-    // This fixes the security gap where mTLS requests couldn't use delegation certs.
-    // Identity binding: when mTLS is active, leaf_identity must match SPIFFE ID.
+    // A request-borne delegation certificate is honoured only on a tier that
+    // binds an identity (SPIFFE mTLS), and every failure is a refusal — never
+    // a downgrade to the unsigned bid (#2427, #2431). See pod_cert.rs.
     let (permission_grant, certified_perms) = if let Some((grant, certified, fused)) =
-        evaluate_delegation_cert_with_identity(
+        pod_cert::evaluate_request_cert(
             &parts.headers,
-            &state,
+            pod_cert::RequestAuthority::from(&state),
+            &context.auth_method,
             context.spiffe_id.as_deref(),
             client_cert_der.as_deref(),
-        ) {
+        )? {
         if let Some(ref fi) = fused {
             if fi.fingerprint_verified {
                 context.identity_binding = auth::IdentityBinding::Fused {
@@ -2447,48 +2432,68 @@ async fn auth_middleware(
                 };
             } else {
                 context.identity_binding = auth::IdentityBinding::DelegationVerified {
-                    leaf_identity: certified.verified.leaf_identity.clone(),
+                    leaf_identity: certified.verified.leaf_identity().to_string(),
                 };
             }
         } else {
             context.identity_binding = auth::IdentityBinding::DelegationVerified {
-                leaf_identity: certified.verified.leaf_identity.clone(),
+                leaf_identity: certified.verified.leaf_identity().to_string(),
             };
         }
         (Some(grant), Some(certified))
     } else {
-        (evaluate_permission_bid(&parts.headers, &state), None)
+        // No certificate, no grant. This arm used to parse a self-declared
+        // `x-nucleus-permission-bid` header — value estimate and trust tier
+        // included — and evaluate it as if it were a bid (#2526). A
+        // `PermissionBid` is now constructible only from a
+        // `VerifiedPermissions`, so the honest answer here is none, and the
+        // gates downstream that need a grant refuse.
+        (None, None)
     };
 
-    // If the bid was fully denied (no dimensions granted), return 402 with pricing
-    if let Some(ref grant) = permission_grant {
-        if !grant.denied.is_empty() && grant.granted.is_empty() {
-            let total_price: f64 = grant.denied.iter().map(|d| d.price).sum();
-            let denied_dims = grant
-                .denied
-                .iter()
-                .map(|d| nucleus_spec::DeniedDimensionInfo {
-                    dimension: d.dimension.label().to_string(),
-                    price_usd: d.price,
-                })
-                .collect();
-            let reason = grant
-                .denied
-                .iter()
-                .map(|d| format!("{} λ={:.2}", d.dimension.label(), d.price))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let payment_info = nucleus_spec::PaymentRequiredInfo {
-                amount_usd: total_price,
-                reason,
-                kind: nucleus_spec::PaymentRequiredKind::PermissionDenied {
-                    denied_dimensions: denied_dims,
-                },
-                recipient: std::env::var("NUCLEUS_PAYMENT_RECIPIENT").ok(),
-                resource: Some(parts.uri.path().to_string()),
-            };
-            return Err(ApiError::PermissionDenied(payment_info));
-        }
+    // ── The authority exchange ───────────────────────────────────────────
+    // An auctioned dimension is decided by a round, BEFORE the posted-price
+    // screen below: the two are alternative mechanisms for the same decision
+    // and running both would price the slot twice. See `authority_round`.
+    // Who bids is decided here, from facts the request cannot claim: a verified
+    // certificate chain (mTLS), or a kernel-attributed process inside the pod.
+    let bidder = match (certified_perms.as_ref(), pod_peer) {
+        (Some(c), _) => authority_round::Bidder::Certified(c),
+        (None, Some(peer)) => authority_round::Bidder::PodPeer(peer),
+        (None, None) => authority_round::Bidder::Nobody,
+    };
+    let auction =
+        authority_round::join_if_auctioned(&state, parts.uri.path(), bidder, &parts.headers)
+            .await?;
+    if let authority_round::AuctionOutcome::Outbid { message } = &auction {
+        return Ok(auction.stamp(
+            ApiError::KernelDenied {
+                message: message.clone(),
+                code: None,
+            }
+            .into_response(),
+        ));
+    }
+
+    // Refuse the endpoint when its dimension is denied, including partial grants.
+    if let Some(ref grant) = permission_grant
+        && run_gate::grant_denies_endpoint(grant, parts.uri.path())
+    {
+        return Err(ApiError::PermissionDenied(run_gate::payment_required(
+            grant,
+            parts.uri.path(),
+        )));
+    }
+
+    // Core endpoints without sealed effect preflight (glob/grep/pods) check the same ceiling.
+    if let Some(ref certified) = certified_perms
+        && let Some(why) =
+            run_gate::certificate_denies_endpoint(&state, certified, parts.uri.path())
+    {
+        return Err(ApiError::KernelDenied {
+            message: why,
+            code: None,
+        });
     }
 
     let mut req = axum::http::Request::from_parts(parts, Body::from(bytes));
@@ -2499,159 +2504,7 @@ async fn auth_middleware(
     if let Some(certified) = certified_perms {
         req.extensions_mut().insert(certified);
     }
-    Ok(next.run(req).await)
-}
-
-/// Parse and evaluate a permission bid from request headers.
-///
-/// Returns `Some(PermissionGrant)` if a valid bid was present, `None` otherwise.
-/// Invalid bid JSON is silently ignored (logged at warn level).
-fn evaluate_permission_bid(headers: &HeaderMap, state: &AppState) -> Option<PermissionGrant> {
-    let bid_header = headers.get(HEADER_PERMISSION_BID)?;
-    let bid_str = bid_header.to_str().ok()?;
-    let bid: PermissionBid = match serde_json::from_str(bid_str) {
-        Ok(b) => b,
-        Err(e) => {
-            warn!(error = %e, "invalid permission bid header");
-            return None;
-        }
-    };
-
-    let market = state.permission_market.lock().unwrap();
-    let grant = market.evaluate_bid(&bid);
-
-    tracing::info!(
-        skill_id = %bid.skill_id,
-        granted = grant.granted.len(),
-        denied = grant.denied.len(),
-        total_cost = grant.total_cost,
-        event = "permission_bid_evaluated",
-        "permission market evaluated bid"
-    );
-
-    Some(grant)
-}
-
-/// Verified delegation certificate permissions, inserted into request extensions.
-/// Downstream handlers read these to enforce the intersection of
-/// certificate attestation and market pricing.
-#[derive(Clone)]
-#[allow(dead_code)] // Fields consumed by downstream handlers
-pub(crate) struct CertifiedPermissions {
-    pub(crate) verified: portcullis::certificate::VerifiedPermissions,
-    pub(crate) effective: PermissionLattice,
-}
-
-/// Parse, verify, and evaluate a delegation certificate from request headers,
-/// enforcing identity binding when an authenticated SPIFFE ID is present.
-///
-/// Flow:
-/// 1. Decode base64 certificate from `x-nucleus-delegation-cert`
-/// 2. Verify Ed25519 chain against root public key
-/// 3. **Identity binding**: if `authenticated_spiffe_id` is Some, reject if
-///    `verified.leaf_identity != spiffe_id` (prevents privilege escalation)
-/// 4. Convert `VerifiedPermissions` → `PermissionBid` via α
-/// 5. Evaluate bid against market → `PermissionGrant`
-/// 6. Intersect grant with certificate → effective `PermissionLattice`
-fn evaluate_delegation_cert_with_identity(
-    headers: &HeaderMap,
-    state: &AppState,
-    authenticated_spiffe_id: Option<&str>,
-    client_cert_der: Option<&[u8]>,
-) -> Option<(
-    PermissionGrant,
-    CertifiedPermissions,
-    Option<identity_fusion::FusedIdentity>,
-)> {
-    let cert_header = headers.get(HEADER_DELEGATION_CERT)?;
-    let cert_b64 = cert_header.to_str().ok()?;
-
-    let root_pubkey = state.cert_root_pubkey.as_ref()?;
-
-    let cert_bytes = match base64::engine::general_purpose::STANDARD.decode(cert_b64) {
-        Ok(b) => b,
-        Err(e) => {
-            warn!(error = %e, "invalid delegation cert base64");
-            return None;
-        }
-    };
-
-    let cert: portcullis::LatticeCertificate = match serde_json::from_slice(&cert_bytes) {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(error = %e, "invalid delegation cert JSON");
-            return None;
-        }
-    };
-
-    let verified = match portcullis::verify_certificate(
-        &cert,
-        root_pubkey,
-        chrono::Utc::now(),
-        portcullis::certificate::DEFAULT_MAX_CHAIN_DEPTH,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(error = %e, "delegation cert verification failed");
-            return None;
-        }
-    };
-
-    // CRITICAL SECURITY CHECK (Layer 1): If we have an authenticated identity (mTLS),
-    // verify that the delegation certificate's leaf identity matches.
-    // This prevents privilege escalation where agent-A presents agent-B's cert.
-    if let Some(spiffe_id) = authenticated_spiffe_id {
-        if verified.leaf_identity != spiffe_id {
-            tracing::warn!(
-                authenticated_id = %spiffe_id,
-                cert_leaf_id = %verified.leaf_identity,
-                event = "identity_mismatch_rejected",
-                "delegation cert leaf_identity does not match authenticated SPIFFE ID"
-            );
-            return None;
-        }
-    }
-
-    // Layer 3: Extract fused identity from X.509 permission fingerprint extension.
-    let mut fused = client_cert_der.and_then(|der| {
-        authenticated_spiffe_id.and_then(|sid| identity_fusion::extract_fused_identity(der, sid))
-    });
-
-    let bid = cert_bridge::certificate_to_bid(&verified);
-
-    let market = state.permission_market.lock().unwrap();
-    let mut grant = market.evaluate_bid(&bid);
-
-    // Layer 3: If fused identity present, verify fingerprint and elevate trust.
-    if let Some(ref mut fi) = fused {
-        if identity_fusion::verify_delegation_against_fingerprint(fi, &cert, &verified) {
-            grant = identity_fusion::elevate_grant_trust(&grant);
-        }
-    }
-
-    let effective = cert_bridge::intersect_grant_with_certificate(&grant, &verified);
-
-    tracing::info!(
-        leaf_identity = %verified.leaf_identity,
-        chain_depth = verified.chain_depth,
-        trust_tier = ?bid.trust_tier,
-        granted = grant.granted.len(),
-        denied = grant.denied.len(),
-        total_cost = grant.total_cost,
-        identity_verified = authenticated_spiffe_id.is_some(),
-        fused_verified = fused.as_ref().is_some_and(|f| f.fingerprint_verified),
-        event = "delegation_cert_evaluated",
-        "delegation certificate verified and evaluated against market"
-    );
-
-    Some((
-        grant,
-        CertifiedPermissions {
-            verified,
-            effective,
-        },
-        fused,
-    ))
+    Ok(auction.stamp(next.run(req).await))
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -2671,7 +2524,8 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "violations": state.trace_monitor.violations().len(),
             "violations_dropped": state.trace_monitor.violations_dropped(),
         },
-        "art12": art12_sink::health_json(state.art12_log.as_ref())
+        "art12": art12_sink::health_json(state.art12_log.as_ref()),
+        "host_decide": state.host_decide.health_json(),
     }))
 }
 
@@ -2740,54 +2594,6 @@ fn check_identity_policy(
     !requires_approval
 }
 
-/// POST `/v1/memory/write` — provenance-verified memory admission (next-bet #1).
-/// A write maps to `WriteFiles` (so it is itself subject to the egress gate),
-/// then goes through `verified_admit`: a forged label is rejected; an honest
-/// web-ingest record is admitted-but-quarantined.
-async fn memory_write(
-    State(state): State<AppState>,
-    _auth: Option<axum::Extension<auth::AuthContext>>,
-    Json(req): Json<memory::MemoryWriteReq>,
-) -> Result<Json<memory::MemoryWriteResp>, ApiError> {
-    let _dt = http_kernel_decide(&state, Operation::WriteFiles, "memory://write").await?;
-    let mut set = state.provenance_memory.lock().await;
-    Ok(Json(memory::memory_write_core(
-        &mut set,
-        state.memory_transforms.as_ref(),
-        req,
-    )))
-}
-
-/// POST `/v1/memory/recall` — taint-labeled recall gated through the IFC flow
-/// tracker (next-bet #1). Recall maps to `ReadFiles` (a read, never an outbound
-/// action) so it always runs and injects the recalled record's own label into
-/// the session: an un-declassified adversarial record taints the session, so the
-/// agent's NEXT privileged tool call is denied by the existing egress gate.
-async fn memory_recall(
-    State(state): State<AppState>,
-    _auth: Option<axum::Extension<auth::AuthContext>>,
-    Json(req): Json<memory::MemoryRecallReq>,
-) -> Result<Json<memory::MemoryRecallResp>, ApiError> {
-    let _dt = http_kernel_decide(&state, Operation::ReadFiles, "memory://recall").await?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let set = state.provenance_memory.lock().await;
-    // Project the recall's effective label onto the single authoritative graph
-    // the egress verdict reads.
-    let mut graph = state.flow_graph.lock().await;
-    let resp = memory::memory_recall_core(
-        &set,
-        &mut graph,
-        state.declassify_trusted_keys.as_ref(),
-        state.declassify_threshold,
-        now,
-        req,
-    )?;
-    Ok(Json(resp))
-}
-
 /// HTTP enforcement chokepoint: locks the kernel THEN the flow graph (same
 /// order as the MCP server) and runs the reference monitor. Both guards are
 /// dropped before the caller performs any sandbox/executor I/O.
@@ -2800,21 +2606,60 @@ async fn http_kernel_decide(
     state: &AppState,
     operation: Operation,
     subject: &str,
-) -> Result<DecisionToken, ApiError> {
+    auth_ctx: Option<&auth::AuthContext>,
+) -> Result<mediation::Admitted, ApiError> {
     let mut kernel = state.kernel.lock().await;
     // The single authoritative FlowGraph is the live verdict source (Phase 2
     // retirement: the FlowTracker oracle is gone). Lock order (kernel, graph)
     // matches ingest.
     let graph = state.flow_graph.lock().await;
-    mediation::decide_and_record(
-        state.verdict_sink.as_ref(),
+    // The kernel-decision record names the same actor the handler's own
+    // records do; it used to hardcode `Unknown` while the sibling record in
+    // the same handler carried the SPIFFE ID.
+    // Mirror the kernel's exposure out for the reporting side. PRE-state first:
+    // the verdict `decide_and_record` is about to write should carry the exposure
+    // the decision was made AGAINST, which is what `exposure_transition`'s
+    // `pre_count` in the same record means. POST-state after, so the exit report
+    // and the next verdict see this decision's own contribution. Two writes
+    // rather than one because those are two different questions and a single
+    // mirror would answer the wrong one for whichever consumer read it.
+    if let Ok(mut cell) = state.kernel_exposure.write() {
+        *cell = kernel.exposure().clone();
+    }
+    let decided = mediation::decide_and_record(
+        mediation::MediationEnv {
+            sink: state.verdict_sink.as_ref(),
+            actor: actor_from_auth(auth_ctx),
+            transport: "http",
+            grants: state.approvals.as_ref(),
+            shadow: &state.host_decide,
+        },
         &mut kernel,
         &graph,
         operation,
         subject,
-        ActorIdentity::Unknown,
-        "http",
-    )
+    );
+
+    // POST-state. The kernel has applied this operation's contribution, so the
+    // exit report and the next verdict see it.
+    if let Ok(mut cell) = state.kernel_exposure.write() {
+        *cell = kernel.exposure().clone();
+    }
+
+    // The moment of denial is the only moment the affordance is useful. The
+    // proposal used to be rebuilt after the run, from a trace file, at the CLI
+    // — so the agent got a sentence and gave up, and the person got the one
+    // command that would have helped once it no longer mattered.
+    //
+    // Nothing here can turn a refusal into an allowance: `Refused` reports the
+    // status, kind and message of the error it wraps.
+    decided.map_err(|d| match (state.proposals.as_ref(), &d.reason) {
+        (Some(ctx), Some(reason)) => ApiError::Refused {
+            proposal: Box::new(ctx.propose(operation, subject, reason)),
+            inner: Box::new(d.error),
+        },
+        _ => d.error,
+    })
 }
 
 /// Content-address the *actual ingested bytes* of an agent input (InputsAuthorized
@@ -2836,6 +2681,7 @@ async fn read_file(
     State(state): State<AppState>,
     _headers: HeaderMap,
     auth: Option<axum::Extension<auth::AuthContext>>,
+    certified: Option<axum::Extension<pod_cert::CertifiedPermissions>>,
     Json(req): Json<ReadRequest>,
 ) -> Result<Json<ReadResponse>, ApiError> {
     let sink = &state.verdict_sink;
@@ -2860,8 +2706,9 @@ async fn read_file(
         return Err(ApiError::Validation(e));
     }
 
-    // Kernel mediation + IFC flow consult — obtain DecisionToken for sandbox I/O
-    let decision_token = http_kernel_decide(&state, operation, &req.path).await?;
+    // Kernel mediation + IFC flow consult: the admission carries the token for
+    // sandbox I/O and any approval the decision relied on.
+    let admitted = http_kernel_decide(&state, operation, &req.path, auth_ctx.as_ref()).await?;
 
     let path = req.path.clone();
     // Survives the sink record below, which consumes `path`.
@@ -2871,85 +2718,50 @@ async fn read_file(
     // unmediated on this path: it went from `http_kernel_decide` straight to the
     // sandbox, so a read never cleared the obligations that `FileEffect::read`
     // enforces on the other filesystem path.
-    macro_rules! read_authority {
-        () => {{
-            use nucleus_ifc_kernel::discharge::PreflightResult;
-            let verified_scope = state.session_task_token.verified_scope();
-            let ceiling = state.runtime.policy().capabilities.read_files;
-            let flow = state.flow_graph.lock().await;
-            let r = run_gate::preflight_read_fs(verified_scope, ceiling, &path, &flow);
-            drop(flow);
-            match r {
-                PreflightResult::Allowed(b) => portcullis_effects::authority::Authority::new(b),
-                PreflightResult::Denied { reason, .. }
-                | PreflightResult::RequiresApproval { reason } => {
-                    return Err(ApiError::IfcDenied(format!("discharge denied: {reason}")));
-                }
+    let authority = {
+        use nucleus_ifc_kernel::discharge::PreflightResult;
+        let verified_scope = state.session_task_token.verified_scope();
+        let ceiling = state.ceiling(Operation::ReadFiles, certified.as_ref());
+        let flow = state.flow_graph.lock().await;
+        let r = run_gate::preflight_read_fs(verified_scope, ceiling, &path, &flow);
+        drop(flow);
+        match r {
+            PreflightResult::Allowed(b) => portcullis_effects::authority::Authority::new(b),
+            PreflightResult::Denied { reason, .. }
+            | PreflightResult::RequiresApproval { reason } => {
+                return Err(ApiError::IfcDenied(format!("discharge denied: {reason}")));
             }
-        }};
-    }
-    let first_authority = read_authority!();
+        }
+    };
 
-    let contents =
-        match state
-            .runtime
-            .sandbox()
-            .read_to_string(&path, &decision_token, first_authority)
-        {
-            Ok(contents) => contents,
-            Err(NucleusError::ApprovalRequired { operation: op }) => {
-                // Check if policy allows this operation (zero-prompt mode) or if approval was pre-granted
-                if check_identity_policy(&state, auth_ctx.as_ref(), &format!("read {}", path))
-                    || state.approvals.consume(&op)
-                {
-                    let approval = state.runtime.sandbox().request_approval(op.clone())?;
-                    let approved_dt = {
-                        let mut kernel = state.kernel.lock().await;
-                        kernel.issue_approved_token(operation, &format!("approved: read {}", path))
-                    };
-                    // A fresh discharge for the approved retry: one discharge
-                    // authorizes one attempt.
-                    let retry_authority = read_authority!();
-                    state.runtime.sandbox().read_to_string_approved(
-                        &path,
-                        &approved_dt,
-                        &approval,
-                        retry_authority,
-                    )?
-                } else {
-                    if let Err(e) = sink.record(VerdictContext {
-                        operation,
-                        subject: path.clone(),
-                        outcome: VerdictOutcome::Deny {
-                            reason: "approval_required".to_string(),
-                        },
-                        actor,
-                        policy_rule: None,
-                        extensions: BTreeMap::new(),
-                    }) {
-                        warn!(error = %e, "verdict recording failed -- audit gap");
-                    }
-                    return Err(ApiError::Nucleus(NucleusError::ApprovalRequired {
-                        operation: op,
-                    }));
-                }
-            }
-            Err(err) => {
-                if let Err(e) = sink.record(VerdictContext {
-                    operation,
-                    subject: path.clone(),
-                    outcome: VerdictOutcome::Error {
-                        error: format!("{err:?}"),
-                    },
-                    actor,
-                    policy_rule: None,
-                    extensions: BTreeMap::new(),
-                }) {
-                    warn!(error = %e, "verdict recording failed -- audit gap");
-                }
-                return Err(ApiError::Nucleus(err));
-            }
-        };
+    // Every approval this read needs, the monitor's and the sandbox's own,
+    // spent once, all or none, immediately before the read (#3446). The
+    // sandbox is asked which approval it will want BEFORE anything is spent;
+    // it used to be found out by attempting the read, refused, and retried.
+    let sandbox = state.runtime.sandbox();
+    let consented = approval::consent_for_effect(
+        &state,
+        admitted,
+        sandbox.read_consent(&path),
+        |key| sandbox.request_approval(key),
+        (operation, &path, actor.clone()),
+    )?;
+    let read = match consented.approval {
+        Some(approval) => {
+            sandbox.read_to_string_approved(&path, consented.token, &approval, authority)
+        }
+        None => sandbox.read_to_string(&path, consented.token, authority),
+    };
+    let contents = match read {
+        Ok(contents) => contents,
+        Err(err) => {
+            return Err(approval::effect_failed(
+                sink.as_ref(),
+                (operation, &path, actor),
+                err,
+            ));
+        }
+    };
 
     if let Err(e) = sink.record(VerdictContext {
         operation,
@@ -2990,10 +2802,18 @@ async fn write_file(
     State(state): State<AppState>,
     _headers: HeaderMap,
     auth: Option<axum::Extension<auth::AuthContext>>,
+    certified: Option<axum::Extension<pod_cert::CertifiedPermissions>>,
     Json(req): Json<WriteRequest>,
 ) -> Result<Json<WriteResponse>, ApiError> {
     let sink = &state.verdict_sink;
-    let operation = Operation::WriteFiles;
+    // Which capability this write is actually checked against — `EditFiles`
+    // when the path exists, `WriteFiles` when it does not — asked of the
+    // sandbox that will enforce it rather than assumed here. Assuming
+    // `WriteFiles` meant the kernel decided about one operation and the
+    // sandbox enforced another, so an approval the caller was told to get did
+    // not satisfy the retry, and every overwrite was recorded in the audit
+    // trail as a create.
+    let operation = state.runtime.sandbox().write_operation_for(&req.path);
     let auth_ctx = auth.map(|e| e.0);
     let actor = actor_from_auth(auth_ctx.as_ref());
 
@@ -3017,7 +2837,7 @@ async fn write_file(
     // Kernel mediation + IFC flow consult — obtain DecisionToken for sandbox I/O.
     // WriteFiles is an OutboundAction: denied with IfcUnsafe once the session is
     // tainted by web content (lethal-trifecta guard, #1633).
-    let decision_token = http_kernel_decide(&state, operation, &req.path).await?;
+    let admitted = http_kernel_decide(&state, operation, &req.path, auth_ctx.as_ref()).await?;
 
     let path = req.path.clone();
     // Survives the sink record below, which consumes `path`.
@@ -3036,15 +2856,9 @@ async fn write_file(
     let discharge_bundle = {
         use nucleus_ifc_kernel::discharge::PreflightResult;
         let verified_scope = state.session_task_token.verified_scope();
-        let fs_ceiling = state.runtime.policy().capabilities.write_files;
+        let fs_ceiling = state.ceiling(operation, certified.as_ref());
         let flow = state.flow_graph.lock().await;
-        let result = run_gate::preflight_fs(
-            Operation::WriteFiles,
-            verified_scope,
-            fs_ceiling,
-            &path,
-            &flow,
-        );
+        let result = run_gate::preflight_fs(operation, verified_scope, fs_ceiling, &path, &flow);
         drop(flow);
         match result {
             PreflightResult::Allowed(bundle) => bundle,
@@ -3068,89 +2882,45 @@ async fn write_file(
     };
     let _discharge_note = run_gate::discharge_witness(&discharge_bundle);
 
-    match state.runtime.sandbox().write(
-        &path,
-        contents.as_bytes(),
-        &decision_token,
-        portcullis_effects::authority::Authority::new(discharge_bundle),
-    ) {
-        Ok(()) => {}
-        Err(NucleusError::ApprovalRequired { operation: op }) => {
-            // Check if policy allows this operation (zero-prompt mode) or if approval was pre-granted
-            if check_identity_policy(&state, auth_ctx.as_ref(), &format!("write {}", path))
-                || state.approvals.consume(&op)
-            {
-                let approval = state.runtime.sandbox().request_approval(op.clone())?;
-                let approved_dt = {
-                    let mut kernel = state.kernel.lock().await;
-                    kernel.issue_approved_token(operation, &format!("approved: write {}", path))
-                };
-                // A fresh discharge for the approved retry: the first attempt
-                // spent the authority minted above. One discharge authorizes one
-                // attempt, and the approved write is a distinct action that must
-                // clear the obligations on its own.
-                let retry_bundle = {
-                    use nucleus_ifc_kernel::discharge::PreflightResult;
-                    let verified_scope = state.session_task_token.verified_scope();
-                    let fs_ceiling = state.runtime.policy().capabilities.write_files;
-                    let flow = state.flow_graph.lock().await;
-                    let r = run_gate::preflight_fs(
-                        Operation::WriteFiles,
-                        verified_scope,
-                        fs_ceiling,
-                        &path,
-                        &flow,
-                    );
-                    drop(flow);
-                    match r {
-                        PreflightResult::Allowed(b) => b,
-                        _ => {
-                            return Err(ApiError::IfcDenied(
-                                "approved write failed re-discharge".to_string(),
-                            ))
-                        }
-                    }
-                };
-                state.runtime.sandbox().write_approved(
-                    &path,
-                    contents.as_bytes(),
-                    &approved_dt,
-                    &approval,
-                    portcullis_effects::authority::Authority::new(retry_bundle),
-                )?;
-            } else {
-                if let Err(e) = sink.record(VerdictContext {
-                    operation,
-                    subject: path.clone(),
-                    outcome: VerdictOutcome::Deny {
-                        reason: "approval_required".to_string(),
-                    },
-                    actor,
-                    policy_rule: None,
-                    extensions: BTreeMap::new(),
-                }) {
-                    warn!(error = %e, "verdict recording failed -- audit gap");
-                }
-                return Err(ApiError::Nucleus(NucleusError::ApprovalRequired {
-                    operation: op,
-                }));
-            }
-        }
-        Err(err) => {
-            if let Err(e) = sink.record(VerdictContext {
-                operation,
-                subject: path.clone(),
-                outcome: VerdictOutcome::Error {
-                    error: format!("{err:?}"),
-                },
-                actor,
-                policy_rule: None,
-                extensions: BTreeMap::new(),
-            }) {
-                warn!(error = %e, "verdict recording failed -- audit gap");
-            }
-            return Err(ApiError::Nucleus(err));
-        }
+    // Every approval this write needs, spent once, all or none, immediately
+    // before the write (#3446): the one the monitor relied on, whichever gate
+    // asked for it (a static obligation, a policy rule, the exposure gate),
+    // and the one the sandbox will ask for, which is the same name when both
+    // ask, so it costs one approval. The monitor's used to be left for the
+    // sandbox's approver to spend, and the sandbox asks only for a static
+    // obligation or an execute-on-consume path, so an approval that cleared
+    // an exposure-gate or policy-rule hold was never spent: it authorized the
+    // same write again on every retry until it expired.
+    //
+    // The sandbox is asked which approval it will want BEFORE anything is
+    // spent. It used to be found out by attempting the write, being refused,
+    // re-discharging and retrying, which minted a second decision token and
+    // counted the write twice in the exposure accumulator.
+    let sandbox = state.runtime.sandbox();
+    let consented = approval::consent_for_effect(
+        &state,
+        admitted,
+        sandbox.write_consent(&path),
+        |key| sandbox.request_approval(key),
+        (operation, &path, actor.clone()),
+    )?;
+    let authority = portcullis_effects::authority::Authority::new(discharge_bundle);
+    let written = match consented.approval {
+        Some(approval) => sandbox.write_approved(
+            &path,
+            contents.as_bytes(),
+            consented.token,
+            &approval,
+            authority,
+        ),
+        None => sandbox.write(&path, contents.as_bytes(), consented.token, authority),
+    };
+    if let Err(err) = written {
+        return Err(approval::effect_failed(
+            sink.as_ref(),
+            (operation, &path, actor),
+            err,
+        ));
     }
 
     if let Err(e) = sink.record(VerdictContext {
@@ -3196,6 +2966,7 @@ async fn run_command(
     State(state): State<AppState>,
     _headers: HeaderMap,
     auth: Option<axum::Extension<auth::AuthContext>>,
+    certified: Option<axum::Extension<pod_cert::CertifiedPermissions>>,
     Json(req): Json<RunRequest>,
 ) -> Result<Json<RunResponse>, ApiError> {
     let sink = &state.verdict_sink;
@@ -3237,28 +3008,29 @@ async fn run_command(
         }
         return Err(ApiError::Validation(e));
     }
-    if let Some(ref dir) = req.directory {
-        if let Err(e) = validation::validate_path(dir) {
-            if let Err(e) = sink.record(VerdictContext {
-                operation,
-                subject: display_command.clone(),
-                outcome: VerdictOutcome::Deny {
-                    reason: format!("validation: {e}"),
-                },
-                actor,
-                policy_rule: None,
-                extensions: BTreeMap::new(),
-            }) {
-                warn!(error = %e, "verdict recording failed -- audit gap");
-            }
-            return Err(ApiError::Validation(e));
+    if let Some(ref dir) = req.directory
+        && let Err(e) = validation::validate_path(dir)
+    {
+        if let Err(e) = sink.record(VerdictContext {
+            operation,
+            subject: display_command.clone(),
+            outcome: VerdictOutcome::Deny {
+                reason: format!("validation: {e}"),
+            },
+            actor,
+            policy_rule: None,
+            extensions: BTreeMap::new(),
+        }) {
+            warn!(error = %e, "verdict recording failed -- audit gap");
         }
+        return Err(ApiError::Validation(e));
     }
 
     // Kernel mediation + IFC flow consult — obtain DecisionToken for executor I/O.
     // RunBash is an OutboundAction: denied with IfcUnsafe once the session is
     // tainted by web content (lethal-trifecta guard, #1633).
-    let decision_token = http_kernel_decide(&state, operation, &display_command).await?;
+    let admitted =
+        http_kernel_decide(&state, operation, &display_command, auth_ctx.as_ref()).await?;
 
     let executor = state.runtime.executor();
 
@@ -3276,7 +3048,7 @@ async fn run_command(
     let discharge_bundle = {
         use nucleus_ifc_kernel::discharge::PreflightResult;
         let verified_scope = state.session_task_token.verified_scope();
-        let run_bash_ceiling = state.runtime.policy().capabilities.run_bash;
+        let run_bash_ceiling = state.ceiling(Operation::RunBash, certified.as_ref());
         let flow = state.flow_graph.lock().await;
         let result =
             run_gate::preflight_runbash(verified_scope, run_bash_ceiling, &display_command, &flow);
@@ -3321,80 +3093,31 @@ async fn run_command(
     // handler's `discharge_bundle` verdict extension).
     let discharge_note = run_gate::discharge_witness(&discharge_bundle);
 
-    let output = match executor.run_args(
-        &req.args,
-        stdin,
-        directory,
-        &decision_token,
-        portcullis_effects::authority::Authority::new(discharge_bundle),
-    ) {
+    // Every approval this run needs, the monitor's and the executor's own,
+    // spent once, all or none, immediately before the spawn (#3446). The
+    // executor is asked which approval it will want before anything is
+    // spent, rather than found out by a refused first attempt and a retry.
+    let consented = approval::consent_for_effect(
+        &state,
+        admitted,
+        executor.consent(&req.args),
+        |key| executor.request_approval(key),
+        (operation, &display_command, actor.clone()),
+    )?;
+    let authority = portcullis_effects::authority::Authority::new(discharge_bundle);
+    let ran = match consented.approval {
+        Some(approval) => executor.run_args_with_approval(
+            &req.args,
+            stdin,
+            directory,
+            consented.token,
+            &approval,
+            authority,
+        ),
+        None => executor.run_args(&req.args, stdin, directory, consented.token, authority),
+    };
+    let output = match ran {
         Ok(output) => output,
-        Err(NucleusError::ApprovalRequired { operation: op }) => {
-            // Check if policy allows this operation (zero-prompt mode) or if approval was pre-granted
-            if check_identity_policy(
-                &state,
-                auth_ctx.as_ref(),
-                &format!("execute {}", display_command),
-            ) || state.approvals.consume(&op)
-            {
-                let approval = executor.request_approval(&op)?;
-                let approved_dt = {
-                    let mut kernel = state.kernel.lock().await;
-                    kernel.issue_approved_token(
-                        operation,
-                        &format!("approved: execute {}", display_command),
-                    )
-                };
-                executor.run_args_with_approval(
-                    &req.args,
-                    stdin,
-                    directory,
-                    &approved_dt,
-                    &approval,
-                    // A fresh discharge for the retry. The first attempt spent
-                    // the authority minted above — one discharge authorizes one
-                    // attempt, and the approved retry is a distinct action that
-                    // must clear the obligations on its own.
-                    portcullis_effects::authority::Authority::new({
-                        use nucleus_ifc_kernel::discharge::PreflightResult;
-                        let verified_scope = state.session_task_token.verified_scope();
-                        let ceiling = state.runtime.policy().capabilities.run_bash;
-                        let flow = state.flow_graph.lock().await;
-                        let r = run_gate::preflight_runbash(
-                            verified_scope,
-                            ceiling,
-                            &display_command,
-                            &flow,
-                        );
-                        drop(flow);
-                        match r {
-                            PreflightResult::Allowed(b) => b,
-                            _ => {
-                                return Err(ApiError::Body(
-                                    "approved retry failed re-discharge".to_string(),
-                                ))
-                            }
-                        }
-                    }),
-                )?
-            } else {
-                if let Err(e) = sink.record(VerdictContext {
-                    operation,
-                    subject: display_command.clone(),
-                    outcome: VerdictOutcome::Deny {
-                        reason: "approval_required".to_string(),
-                    },
-                    actor,
-                    policy_rule: None,
-                    extensions: BTreeMap::new(),
-                }) {
-                    warn!(error = %e, "verdict recording failed -- audit gap");
-                }
-                return Err(ApiError::Nucleus(NucleusError::ApprovalRequired {
-                    operation: op,
-                }));
-            }
-        }
         Err(err) => {
             if let Err(e) = sink.record(VerdictContext {
                 operation,
@@ -3415,17 +3138,21 @@ async fn run_command(
         }
     };
 
+    // Classified before the record, so the record carries the egress verdict (#3493).
+    let command_ingest = ingest::CommandIngest::classify(&display_command, state.workload_network);
+    let mut extensions = BTreeMap::from([("discharge_bundle".to_string(), discharge_note)]);
+    extensions.extend(command_ingest.audit_extension());
     if let Err(e) = sink.record(VerdictContext {
         operation,
-        subject: display_command,
+        subject: display_command.clone(),
         outcome: VerdictOutcome::Allow,
         actor,
         policy_rule: None,
-        extensions: BTreeMap::from([("discharge_bundle".to_string(), discharge_note)]),
+        extensions,
     }) {
         warn!(error = %e, "verdict recording failed -- audit gap");
     }
-    ingest::http_observe_command_output(&state, &output.stdout, &output.stderr).await;
+    ingest::http_observe_command_output(&state, &command_ingest, &output).await;
 
     Ok(Json(RunResponse {
         status: output.status.code().unwrap_or(-1),
@@ -3439,6 +3166,7 @@ async fn web_fetch(
     State(state): State<AppState>,
     _headers: HeaderMap,
     auth: Option<axum::Extension<auth::AuthContext>>,
+    certified: Option<axum::Extension<pod_cert::CertifiedPermissions>>,
     Json(req): Json<WebFetchRequest>,
 ) -> Result<Json<WebFetchResponse>, ApiError> {
     let sink = &state.verdict_sink;
@@ -3466,7 +3194,9 @@ async fn web_fetch(
 
     // Kernel mediation + IFC flow consult. WebFetch is itself a taint source
     // (observed below on success); the consult still runs for capability/exposure.
-    let _ = http_kernel_decide(&state, operation, &url_str).await?;
+    // The admission's approvals (a hold the monitor released with a grant)
+    // join this handler's own and are spent with them at the effect (#3446).
+    let monitor = http_kernel_decide(&state, operation, &url_str, auth_ctx.as_ref()).await?;
 
     // Check web_fetch capability
     let policy = state.runtime.policy();
@@ -3491,13 +3221,24 @@ async fn web_fetch(
         }));
     }
 
+    // Approvals this fetch needs are checked here and spent only immediately
+    // before the fetch, so a refusal by any check in between leaves them
+    // unspent (#3443). The monitor's are among them (#3446).
+    let mut consent = monitor.into_consent();
+
     // Check if uninhabitable_state requires approval for web_fetch
     if policy.requires_approval(Operation::WebFetch) {
         // Check if policy allows this operation (zero-prompt mode)
         let policy_allows =
             check_identity_policy(&state, auth_ctx.as_ref(), &format!("web_fetch {}", url_str));
 
-        if !policy_allows && !state.approvals.consume("web_fetch") {
+        // The name the monitor asked for and the name spent are one name.
+        let required = if policy_allows {
+            Ok(())
+        } else {
+            consent.require(&state.approvals, operation, &url_str)
+        };
+        if let Err(approval_key) = required {
             if let Err(e) = sink.record(VerdictContext {
                 operation,
                 subject: url_str.clone(),
@@ -3511,7 +3252,7 @@ async fn web_fetch(
                 warn!(error = %e, "verdict recording failed -- audit gap");
             }
             return Err(ApiError::Nucleus(NucleusError::ApprovalRequired {
-                operation: format!("web_fetch {}", url_str),
+                operation: approval_key,
             }));
         }
     }
@@ -3520,14 +3261,46 @@ async fn web_fetch(
     let url =
         url::Url::parse(&url_str).map_err(|e| ApiError::WebFetch(format!("invalid URL: {e}")))?;
 
-    // Check DNS allow list (if configured) — shared with MCP path
+    // Host admission — shared with MCP path. The session's confidentiality ceiling
+    // decides whether it holds private data, honoring declassification scopes.
     {
         let host = url
             .host_str()
             .ok_or_else(|| ApiError::WebFetch("URL has no host".into()))?;
         let port = url.port_or_known_default().unwrap_or(443);
-        web_fetch_policy::check_dns_allowlist(&state.dns_allow, host, port)
-            .map_err(ApiError::DnsNotAllowed)?;
+        let holds_private = state
+            .flow_graph
+            .lock()
+            .await
+            .effective_exfiltration_check(
+                Operation::WebFetch,
+                nucleus_ifc_kernel::ConfLevel::Public,
+            )
+            .is_denied();
+        match web_fetch_policy::admit_host(&state.dns_allow, host, port, holds_private)
+            .map_err(ApiError::DnsNotAllowed)?
+        {
+            web_fetch_policy::HostAdmission::Declared | web_fetch_policy::HostAdmission::Open => {}
+            web_fetch_policy::HostAdmission::NeedsApproval(key) => {
+                if let Err(key) = consent.require_named(&state.approvals, key) {
+                    if let Err(e) = sink.record(VerdictContext {
+                        operation,
+                        subject: url_str.clone(),
+                        outcome: VerdictOutcome::Deny {
+                            reason: "approval_required".to_string(),
+                        },
+                        actor: actor.clone(),
+                        policy_rule: None,
+                        extensions: BTreeMap::new(),
+                    }) {
+                        warn!(error = %e, "verdict recording failed -- audit gap");
+                    }
+                    return Err(ApiError::Nucleus(NucleusError::ApprovalRequired {
+                        operation: key,
+                    }));
+                }
+            }
+        }
     }
 
     // Check URL allow list (if configured) — shared with MCP path
@@ -3540,6 +3313,11 @@ async fn web_fetch(
     let method = req.method.as_deref().unwrap_or("GET").to_uppercase();
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| ApiError::WebFetch(format!("invalid method: {}", method)))?;
+    // Per-effect gate (ADR 0004): a sealed grant's effects vouch for method +
+    // host + path, not just the host. Refused before any discharge is minted.
+    state
+        .effect_gate
+        .admit_http_recorded(method.as_str(), &url, sink.as_ref(), actor.clone())?;
     let headers: Vec<(String, String)> = req.headers.unwrap_or_default().into_iter().collect();
     let body: Option<Vec<u8>> = req.body.map(|b| b.into_bytes());
 
@@ -3554,7 +3332,13 @@ async fn web_fetch(
         use nucleus_ifc_kernel::discharge::PreflightResult;
         let verified_scope = state.session_task_token.verified_scope();
         let flow = state.flow_graph.lock().await;
-        let result = run_gate::preflight_web(operation, verified_scope, level, &url_str, &flow);
+        let result = run_gate::preflight_web(
+            operation,
+            verified_scope,
+            state.ceiling(operation, certified.as_ref()),
+            &url_str,
+            &flow,
+        );
         drop(flow);
         match result {
             PreflightResult::Allowed(bundle) => bundle,
@@ -3577,6 +3361,18 @@ async fn web_fetch(
         }
     };
     let _discharge_note = run_gate::discharge_witness(&discharge_bundle);
+
+    // Every check that can refuse has run: spend the approvals this fetch
+    // needs, all or none, immediately before it.
+    if let Err(key) = consent.spend(&state.approvals) {
+        return Err(approval_lapsed(
+            sink.as_ref(),
+            operation,
+            &url_str,
+            actor,
+            key,
+        ));
+    }
 
     // Execute the request through the sealed, `_proof`-gated net effect. Passing
     // the bundle is the type-level authorization; `PolicyEnforced` re-checks the
@@ -3672,10 +3468,16 @@ async fn web_fetch(
 }
 
 /// Glob pattern search within the sandbox.
+///
+/// The listing is `Sandbox::glob`, paid for by the decision token and a
+/// `(GlobSearch, AuditLogAppend)` discharge (2026-09-27). This handler used to
+/// drop the token (`let _ =`) and walk `std::fs` itself through `glob::glob`,
+/// so the decision ran and the walk did not need it.
 async fn glob_search(
     State(state): State<AppState>,
     _headers: HeaderMap,
     auth: Option<axum::Extension<auth::AuthContext>>,
+    certified: Option<axum::Extension<pod_cert::CertifiedPermissions>>,
     Json(req): Json<GlobRequest>,
 ) -> Result<Json<GlobResponse>, ApiError> {
     let sink = &state.verdict_sink;
@@ -3691,7 +3493,7 @@ async fn glob_search(
 
     // Kernel mediation + IFC flow consult. GlobSearch is a FileRead (observed
     // below on success); not an outbound action, so never IFC-denied.
-    let _ = http_kernel_decide(&state, operation, &req.pattern).await?;
+    let admitted = http_kernel_decide(&state, operation, &req.pattern, auth_ctx.as_ref()).await?;
 
     // Check glob_search capability
     let policy = state.runtime.policy();
@@ -3716,11 +3518,21 @@ async fn glob_search(
         }));
     }
 
+    // Checked here, spent only immediately before the effect (#3443), with
+    // the approvals the monitor's admission relied on (#3446).
+    let mut consent = admitted;
+
     // Check if uninhabitable_state requires approval
     if policy.requires_approval(Operation::GlobSearch) {
         let policy_allows =
             check_identity_policy(&state, auth_ctx.as_ref(), &format!("glob {}", req.pattern));
-        if !policy_allows && !state.approvals.consume("glob_search") {
+        // The name the monitor asked for and the name spent are one name.
+        let required = if policy_allows {
+            Ok(())
+        } else {
+            consent.require(&state.approvals, operation, &req.pattern)
+        };
+        if let Err(approval_key) = required {
             if let Err(e) = sink.record(VerdictContext {
                 operation,
                 subject: req.pattern.clone(),
@@ -3734,77 +3546,64 @@ async fn glob_search(
                 warn!(error = %e, "verdict recording failed -- audit gap");
             }
             return Err(ApiError::Nucleus(NucleusError::ApprovalRequired {
-                operation: format!("glob {}", req.pattern),
+                operation: approval_key,
             }));
         }
     }
 
-    // Determine search root
-    let sandbox_root = state.runtime.sandbox().root_path();
-    let sandbox_canonical = sandbox_root
-        .canonicalize()
-        .map_err(|e| ApiError::Spec(format!("sandbox root not accessible: {e}")))?;
-
-    let search_root = if let Some(ref dir) = req.directory {
-        // Reject absolute paths immediately
-        if Path::new(dir).is_absolute() {
-            return Err(ApiError::Nucleus(NucleusError::SandboxEscape {
-                path: PathBuf::from(dir),
-            }));
+    // One discharge for one listing. `InScopeWithTask` and the certificate
+    // ceiling decide here; the sandbox spends it before it opens a directory.
+    let authority = {
+        use nucleus_ifc_kernel::discharge::PreflightResult;
+        let verified_scope = state.session_task_token.verified_scope();
+        let ceiling = state.ceiling(Operation::GlobSearch, certified.as_ref());
+        let flow = state.flow_graph.lock().await;
+        let r = run_gate::preflight_glob_fs(verified_scope, ceiling, &req.pattern, &flow);
+        drop(flow);
+        match r {
+            PreflightResult::Allowed(b) => portcullis_effects::authority::Authority::new(b),
+            PreflightResult::Denied { reason, .. }
+            | PreflightResult::RequiresApproval { reason } => {
+                return Err(ApiError::IfcDenied(format!("discharge denied: {reason}")));
+            }
         }
-        let resolved = sandbox_root.join(dir);
-        // Canonicalize to resolve symlinks and .. components (path must exist)
-        let canonical = resolved.canonicalize().map_err(|_| {
-            ApiError::Nucleus(NucleusError::SandboxEscape {
-                path: resolved.clone(),
-            })
-        })?;
-        // Security: ensure canonicalized path is within sandbox
-        if !canonical.starts_with(&sandbox_canonical) {
-            return Err(ApiError::Nucleus(NucleusError::SandboxEscape {
-                path: resolved,
-            }));
-        }
-        canonical
-    } else {
-        sandbox_canonical.clone()
     };
 
-    // Build full glob pattern
-    let full_pattern = search_root.join(&req.pattern);
-    let pattern_str = full_pattern.to_string_lossy();
-
-    // Perform glob search
-    let max_results = req.max_results.unwrap_or(1000);
-    let mut matches = Vec::new();
-    let mut truncated = false;
-
-    for entry in glob::glob(&pattern_str)
-        .map_err(|e| ApiError::Spec(format!("invalid glob pattern: {e}")))?
-    {
-        match entry {
-            Ok(path) => {
-                // Security: canonicalize and verify path is within sandbox
-                // This prevents symlink-based escapes
-                let canonical = match path.canonicalize() {
-                    Ok(c) => c,
-                    Err(_) => continue, // Skip inaccessible paths
-                };
-                if !canonical.starts_with(&sandbox_canonical) {
-                    continue;
-                }
-                // Convert to relative path (use canonical sandbox root)
-                if let Ok(relative) = canonical.strip_prefix(&sandbox_canonical) {
-                    matches.push(relative.to_string_lossy().to_string());
-                    if matches.len() >= max_results {
-                        truncated = true;
-                        break;
-                    }
-                }
-            }
-            Err(_) => continue, // Skip inaccessible paths
+    // `max_results: 0` used to return one match; the bound is now non-zero by
+    // type and 0 keeps meaning one.
+    let max = std::num::NonZeroUsize::new(req.max_results.unwrap_or(1000))
+        .unwrap_or(std::num::NonZeroUsize::MIN);
+    // Every check that can refuse has run: spend, then list. The decision
+    // token is released only by the spend (#3446).
+    let decision_token = match consent.spend(&state.approvals) {
+        Ok(token) => token,
+        Err(key) => {
+            return Err(approval_lapsed(
+                sink.as_ref(),
+                operation,
+                &req.pattern,
+                actor,
+                key,
+            ));
         }
-    }
+    };
+    let listing = state
+        .runtime
+        .sandbox()
+        .glob(
+            req.directory.as_deref().map(Path::new),
+            &req.pattern,
+            max,
+            decision_token,
+            authority,
+        )
+        .map_err(ApiError::Nucleus)?;
+    let truncated = listing.completeness == nucleus::Completeness::Truncated;
+    let matches: Vec<String> = listing
+        .matches
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
 
     if let Err(e) = sink.record(VerdictContext {
         operation,
@@ -3827,14 +3626,21 @@ async fn glob_search(
 }
 
 /// Grep (regex content search) within the sandbox.
+///
+/// Each file is read through `Sandbox::read_to_string_for_search`, paid for by
+/// its own `(GrepSearch, AuditLogAppend)` discharge — the MCP grep's shape.
+/// Until 2026-09-27 this handler opened every file with a raw
+/// `std::fs::File::open` under `#[expect(clippy::disallowed_methods)]` naming
+/// #1216, so HTTP grep read the workspace with no discharge and no path policy.
+/// The `#[expect]` is gone: a raw open here reds clippy again.
 async fn grep_search(
     State(state): State<AppState>,
     _headers: HeaderMap,
     auth: Option<axum::Extension<auth::AuthContext>>,
+    certified: Option<axum::Extension<pod_cert::CertifiedPermissions>>,
     Json(req): Json<GrepRequest>,
 ) -> Result<Json<GrepResponse>, ApiError> {
     use regex::RegexBuilder;
-    use std::io::{BufRead, BufReader};
     use walkdir::WalkDir;
 
     let sink = &state.verdict_sink;
@@ -3853,7 +3659,9 @@ async fn grep_search(
 
     // Kernel mediation + IFC flow consult. GrepSearch is a FileRead (observed
     // below on success); not an outbound action, so never IFC-denied.
-    let _ = http_kernel_decide(&state, operation, &req.pattern).await?;
+    // The admission's approvals (a hold the monitor released with a grant)
+    // join this handler's own and are spent with them at the effect (#3446).
+    let monitor = http_kernel_decide(&state, operation, &req.pattern, auth_ctx.as_ref()).await?;
 
     // Check grep_search capability
     let policy = state.runtime.policy();
@@ -3878,11 +3686,21 @@ async fn grep_search(
         }));
     }
 
+    // Checked here, spent only immediately before the effect (#3443), with
+    // the approvals the monitor's admission relied on (#3446).
+    let mut consent = monitor.into_consent();
+
     // Check if uninhabitable_state requires approval
     if policy.requires_approval(Operation::GrepSearch) {
         let policy_allows =
             check_identity_policy(&state, auth_ctx.as_ref(), &format!("grep {}", req.pattern));
-        if !policy_allows && !state.approvals.consume("grep_search") {
+        // The name the monitor asked for and the name spent are one name.
+        let required = if policy_allows {
+            Ok(())
+        } else {
+            consent.require(&state.approvals, operation, &req.pattern)
+        };
+        if let Err(approval_key) = required {
             if let Err(e) = sink.record(VerdictContext {
                 operation,
                 subject: req.pattern.clone(),
@@ -3896,7 +3714,7 @@ async fn grep_search(
                 warn!(error = %e, "verdict recording failed -- audit gap");
             }
             return Err(ApiError::Nucleus(NucleusError::ApprovalRequired {
-                operation: format!("grep {}", req.pattern),
+                operation: approval_key,
             }));
         }
     }
@@ -3918,14 +3736,15 @@ async fn grep_search(
 
     // Collect files to search
     let files: Vec<std::path::PathBuf> = if let Some(ref path) = req.path {
-        // Reject absolute paths immediately
-        if Path::new(path).is_absolute() {
-            return Err(ApiError::Nucleus(NucleusError::SandboxEscape {
-                path: PathBuf::from(path),
-            }));
-        }
+        // An absolute path under the root names the same file as its relative
+        // spelling; one outside it is still an escape (#2787).
+        let path = state
+            .runtime
+            .sandbox()
+            .root_relative(Path::new(path))
+            .map_err(ApiError::Nucleus)?;
         // Search single file
-        let full_path = sandbox_root.join(path);
+        let full_path = sandbox_root.join(&path);
         // Canonicalize to verify we're within sandbox (handles symlinks and ..)
         let canonical = full_path.canonicalize().map_err(|_| {
             ApiError::Nucleus(NucleusError::SandboxEscape {
@@ -3973,21 +3792,48 @@ async fn grep_search(
             .collect()
     };
 
-    // Search each file
+    // Every check that can refuse the call has run: spend, then read.
+    if let Err(key) = consent.spend(&state.approvals) {
+        return Err(approval_lapsed(
+            sink.as_ref(),
+            operation,
+            &req.pattern,
+            actor,
+            key,
+        ));
+    }
+
+    // Search each file. One discharge per file: an `Authority` buys one read.
+    // A file this session may not read is skipped, as an unreadable one is.
     'outer: for file_path in files {
-        let file = match std::fs::File::open(&file_path) {
-            Ok(f) => f,
-            Err(_) => continue,
+        let Ok(relative_path) = file_path.strip_prefix(&sandbox_canonical) else {
+            continue;
         };
-        let reader = BufReader::new(file);
-        let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
+        let relative = relative_path.to_string_lossy().to_string();
+        let authority = {
+            use nucleus_ifc_kernel::discharge::PreflightResult;
+            let verified_scope = state.session_task_token.verified_scope();
+            let ceiling = state.ceiling(Operation::GrepSearch, certified.as_ref());
+            let flow = state.flow_graph.lock().await;
+            let r = run_gate::preflight_grep_fs(verified_scope, ceiling, &relative, &flow);
+            drop(flow);
+            match r {
+                PreflightResult::Allowed(b) => portcullis_effects::authority::Authority::new(b),
+                _ => continue,
+            }
+        };
+        let Ok(contents) = state
+            .runtime
+            .sandbox()
+            .read_to_string_for_search(relative_path, authority)
+        else {
+            continue;
+        };
+        let lines: Vec<String> = contents.lines().map(str::to_string).collect();
 
         for (idx, line) in lines.iter().enumerate() {
             if regex.is_match(line) {
-                let relative = file_path
-                    .strip_prefix(&sandbox_canonical)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| file_path.to_string_lossy().to_string());
+                let relative = relative.clone();
 
                 let context_before = if context_lines > 0 {
                     let start = idx.saturating_sub(context_lines);
@@ -4045,6 +3891,7 @@ async fn web_search(
     State(state): State<AppState>,
     _headers: HeaderMap,
     auth: Option<axum::Extension<auth::AuthContext>>,
+    certified: Option<axum::Extension<pod_cert::CertifiedPermissions>>,
     Json(req): Json<WebSearchRequest>,
 ) -> Result<Json<WebSearchResponse>, ApiError> {
     let sink = &state.verdict_sink;
@@ -4057,7 +3904,9 @@ async fn web_search(
 
     // Kernel mediation + IFC flow consult. WebSearch is a taint source
     // (observed below on success); the consult still runs for capability/exposure.
-    let _ = http_kernel_decide(&state, operation, &req.query).await?;
+    // The admission's approvals (a hold the monitor released with a grant)
+    // join this handler's own and are spent with them at the effect (#3446).
+    let monitor = http_kernel_decide(&state, operation, &req.query, auth_ctx.as_ref()).await?;
 
     // Check web_search capability
     let policy = state.runtime.policy();
@@ -4082,6 +3931,10 @@ async fn web_search(
         }));
     }
 
+    // Checked here, spent only immediately before the effect (#3443), with
+    // the approvals the monitor's admission relied on (#3446).
+    let mut consent = monitor.into_consent();
+
     // Check if uninhabitable_state requires approval
     if policy.requires_approval(Operation::WebSearch) {
         let policy_allows = check_identity_policy(
@@ -4089,7 +3942,13 @@ async fn web_search(
             auth_ctx.as_ref(),
             &format!("web_search {}", req.query),
         );
-        if !policy_allows && !state.approvals.consume("web_search") {
+        // The name the monitor asked for and the name spent are one name.
+        let required = if policy_allows {
+            Ok(())
+        } else {
+            consent.require(&state.approvals, operation, &req.query)
+        };
+        if let Err(approval_key) = required {
             if let Err(e) = sink.record(VerdictContext {
                 operation,
                 subject: req.query.clone(),
@@ -4103,7 +3962,7 @@ async fn web_search(
                 warn!(error = %e, "verdict recording failed -- audit gap");
             }
             return Err(ApiError::Nucleus(NucleusError::ApprovalRequired {
-                operation: format!("web_search {}", req.query),
+                operation: approval_key,
             }));
         }
     }
@@ -4154,7 +4013,13 @@ async fn web_search(
         use nucleus_ifc_kernel::discharge::PreflightResult;
         let verified_scope = state.session_task_token.verified_scope();
         let flow = state.flow_graph.lock().await;
-        let result = run_gate::preflight_web(operation, verified_scope, level, &req.query, &flow);
+        let result = run_gate::preflight_web(
+            operation,
+            verified_scope,
+            state.ceiling(operation, certified.as_ref()),
+            &req.query,
+            &flow,
+        );
         drop(flow);
         match result {
             PreflightResult::Allowed(bundle) => bundle,
@@ -4177,6 +4042,17 @@ async fn web_search(
         }
     };
     let _discharge_note = run_gate::discharge_witness(&discharge_bundle);
+
+    // Every check that can refuse has run: spend, then search.
+    if let Err(key) = consent.spend(&state.approvals) {
+        return Err(approval_lapsed(
+            sink.as_ref(),
+            operation,
+            &req.query,
+            actor,
+            key,
+        ));
+    }
 
     use portcullis_effects::{NetCapability, NetEffect};
     let effects =
@@ -4247,44 +4123,6 @@ async fn web_search(
     Ok(Json(WebSearchResponse { results }))
 }
 
-async fn approve_operation(
-    State(state): State<AppState>,
-    _headers: HeaderMap,
-    Json(req): Json<ApproveRequest>,
-) -> Result<Json<ApproveResponse>, ApiError> {
-    let sink = &state.verdict_sink;
-
-    // Rate limit approval requests to prevent DoS
-    if !state.approval_rate_limiter.try_acquire() {
-        return Err(ApiError::RateLimited);
-    }
-
-    let now = now_unix();
-    let expires_at = resolve_approval_expiry(req.expires_at_unix, now)?;
-    let nonce = req
-        .nonce
-        .as_deref()
-        .ok_or_else(|| ApiError::Spec("approval nonce required".to_string()))?;
-    let expiry = expires_at.unwrap_or(now + MAX_APPROVAL_TTL_SECS);
-    if !state.approval_nonces.check_and_insert(nonce, expiry, now) {
-        return Err(ApiError::Spec("approval nonce replayed".to_string()));
-    }
-    state
-        .approvals
-        .approve(&req.operation, req.count, expires_at);
-    if let Err(e) = sink.record(VerdictContext {
-        operation: Operation::ManagePods, // meta-operation: approval grant
-        subject: req.operation,
-        outcome: VerdictOutcome::Allow,
-        actor: ActorIdentity::Unknown,
-        policy_rule: None,
-        extensions: BTreeMap::new(),
-    }) {
-        warn!(error = %e, "verdict recording failed -- audit gap");
-    }
-    Ok(Json(ApproveResponse { ok: true }))
-}
-
 /// Deserialize a trace chain from the request format.
 ///
 /// SECURITY: UUIDs are ALWAYS generated server-side. Client-provided IDs are
@@ -4329,10 +4167,10 @@ pub(crate) fn deserialize_trace_chain(
         let mut trace_link = SpiffeTraceLink::new(&link.spiffe_id, permissions, link.drand_round)
             .with_reason(&link.reason);
 
-        if let Some(expires_at) = link.expires_at {
-            if let Some(dt) = Utc.timestamp_opt(expires_at as i64, 0).single() {
-                trace_link = trace_link.with_expiry(dt);
-            }
+        if let Some(expires_at) = link.expires_at
+            && let Some(dt) = Utc.timestamp_opt(expires_at as i64, 0).single()
+        {
+            trace_link = trace_link.with_expiry(dt);
         }
 
         // SECURITY: Log client-provided ID for audit but NEVER use it
@@ -4412,450 +4250,13 @@ pub(crate) fn preset_to_permissions(preset: &str) -> PermissionLattice {
     }
 }
 
-fn resolve_approval_expiry(
-    expires_at_unix: Option<u64>,
-    now: u64,
-) -> Result<Option<u64>, ApiError> {
-    let requested = expires_at_unix.unwrap_or(now + MAX_APPROVAL_TTL_SECS);
-    if requested < now {
-        return Err(ApiError::Spec("approval expiry is in the past".to_string()));
-    }
-    let max_allowed = now + MAX_APPROVAL_TTL_SECS;
-    Ok(Some(requested.min(max_allowed)))
-}
-
-// Pod management handlers live in pod_mgmt.rs
-
-async fn build_audit_log(args: &Args, auth: &AuthConfig) -> Result<Arc<AuditLog>, ApiError> {
-    use nucleus_client::drand::{DrandClient, DrandConfig, DrandFailMode};
-
-    let path = args.audit_log.clone();
-
-    // Ensure parent directory exists (e.g., /var/log/nucleus/ or the pod state dir).
-    // Without this, the first write silently fails when the parent is missing.
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                ApiError::Spec(format!(
-                    "failed to create audit log directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-    }
-
-    let secret = if let Some(secret) = args.audit_secret.as_ref() {
-        secret.as_bytes().to_vec()
-    } else {
-        auth.secret().to_vec()
-    };
-
-    let last_hash = load_last_hash(&path).unwrap_or_default();
-
-    // Set up webhook sink if configured
-    let webhook = if let Some(url) = args.audit_webhook.as_ref() {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            // Never follow a redirect for audit records — a 3xx to another host
-            // would leak the audit stream there.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| ApiError::Spec(format!("failed to build webhook client: {e}")))?;
-        info!("audit webhook configured: {}", url);
-        Some(WebhookSink {
-            url: url.clone(),
-            client,
-        })
-    } else {
-        None
-    };
-
-    // Set up drand client for cryptographic time anchoring if drand is enabled
-    let drand_client = if args.drand_enabled {
-        let fail_mode = match args.drand_fail_mode.to_lowercase().as_str() {
-            "cached" => DrandFailMode::Cached,
-            _ => DrandFailMode::Strict,
-        };
-        let config = DrandConfig {
-            enabled: true,
-            api_url: args.drand_url.clone(),
-            round_tolerance: args.drand_tolerance,
-            cache_ttl: Duration::from_secs(25),
-            fail_mode,
-            chain_hash: None, // Use default
-            public_key: None, // Use default
-        };
-        info!(
-            "drand anchoring enabled for audit logs (url={}, tolerance={})",
-            args.drand_url, args.drand_tolerance
-        );
-        // Exit with the reason rather than panicking. In a microVM this process
-        // is PID 1: a panic here kills init and panics the kernel, so the
-        // operator sees a reqwest error inside a kernel backtrace instead of the
-        // one sentence that tells them what to do.
-        //
-        // Refusing to start (rather than degrading to `None`) is deliberate: the
-        // operator asked for drand anchoring, and a pod that ran without it
-        // while reporting success would be a claim outrunning its wiring. The
-        // escalation path already refuses when drand is absent; this makes the
-        // refusal legible at the moment it is decided.
-        match DrandClient::new(config) {
-            Ok(c) => Some(Arc::new(c)),
-            Err(why) => {
-                tracing::error!("{why}");
-                eprintln!("FATAL: {why}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
-
-    // Set up S3 sink for deletion-resistant audit storage
-    #[cfg(feature = "remote-audit")]
-    let s3_sink = if let Some(bucket) = args.audit_s3_bucket.as_ref() {
-        let region = args.audit_s3_region.as_deref().unwrap_or("us-east-1");
-        let mut config_loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_config::Region::new(region.to_string()));
-        if let Some(endpoint) = args.audit_s3_endpoint.as_ref() {
-            config_loader = config_loader.endpoint_url(endpoint);
-        }
-        let sdk_config = config_loader.load().await;
-        let s3_client = aws_sdk_s3::Client::new(&sdk_config);
-        let prefix = args
-            .audit_s3_prefix
-            .clone()
-            .unwrap_or_else(|| "audit".to_string());
-        info!(
-            "S3 audit sink configured: bucket={}, prefix={}",
-            bucket, prefix
-        );
-        Some(Arc::new(S3Sink {
-            client: s3_client,
-            bucket: bucket.clone(),
-            prefix,
-        }))
-    } else {
-        None
-    };
-
-    Ok(Arc::new(AuditLog {
-        path,
-        secret,
-        last_hash: Mutex::new(last_hash),
-        entry_count: std::sync::atomic::AtomicU64::new(0),
-        webhook,
-        drand_client,
-        #[cfg(feature = "remote-audit")]
-        s3_sink,
-    }))
-}
-
-/// Parse and verify a lockdown signal file. Returns the desired lockdown state.
-///
-/// FAIL-CLOSED: on any verification failure (bad HMAC, malformed JSON, missing
-/// fields), returns `current_state` to preserve the existing lockdown. Only a
-/// verified, well-formed signal can change the state. This prevents an attacker
-/// from unlocking the system by corrupting or forging the signal file.
-fn parse_and_verify_lockdown_signal(content: &str, current_state: bool) -> bool {
-    let envelope: serde_json::Value = match serde_json::from_str(content) {
-        Ok(v) => v,
-        Err(_) => {
-            tracing::warn!("Lockdown signal file has invalid JSON — preserving current state");
-            return current_state;
-        }
-    };
-
-    let signal = match envelope.get("signal") {
-        Some(s) => s,
-        None => {
-            tracing::warn!(
-                "Lockdown signal file missing 'signal' field — preserving current state"
-            );
-            return current_state;
-        }
-    };
-
-    let claimed_hmac = envelope.get("hmac").and_then(|h| h.as_str()).unwrap_or("");
-
-    let body = serde_json::to_string_pretty(signal).unwrap_or_default();
-
-    // HMAC key: hostname:username. This is a tamper-detection mechanism against
-    // casual local attacks, not a cryptographic secret. For production fleet
-    // lockdown, use the gRPC streaming path with proper HMAC auth.
-    let key_material = format!(
-        "nucleus-lockdown-{}:{}",
-        whoami::hostname().unwrap_or_else(|_| "unknown".to_string()),
-        whoami::username().unwrap_or_else(|_| "unknown".to_string()),
-    );
-
-    use hmac::{digest::KeyInit, Hmac, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key_material.as_bytes()).expect("hmac");
-    mac.update(body.as_bytes());
-    let expected = hex::encode(mac.finalize().into_bytes());
-
-    if expected != claimed_hmac {
-        tracing::warn!(
-            "Lockdown signal HMAC mismatch — preserving current state (possible tampering)"
-        );
-        return current_state; // fail-closed: preserve current state
-    }
-
-    // Verified signal — extract desired state
-    signal
-        .get("restore")
-        .and_then(|r| r.as_bool())
-        .map(|restore| !restore)
-        .unwrap_or(true) // signal without "restore" field = lockdown active
-}
-
-async fn emit_boot_report(state: &AppState) -> Result<(), ApiError> {
-    // Always emit boot report — this is the first entry in the audit chain.
-    // Optional env var adds a custom message; otherwise use a default.
-    let message = std::env::var("NUCLEUS_TOOL_PROXY_BOOT_REPORT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "tool-proxy started".to_string());
-    let actor = std::env::var("NUCLEUS_TOOL_PROXY_BOOT_ACTOR").ok();
-    let report = format!(
-        "{} [sandbox_proof={}]",
-        message,
-        state.sandbox_proof.tier_label()
-    );
-
-    state
-        .audit
-        .log(AuditEntry {
-            timestamp_unix: now_unix(),
-            actor,
-            event: "boot".to_string(),
-            subject: report,
-            result: "ok".to_string(),
-            prev_hash: String::new(),
-            hash: String::new(),
-            signature: String::new(),
-            drand_round: None, // Will be filled by AuditLog::log
-            spiffe_id: None,
-            policy_rule: None,
-        })
-        .await?;
-
-    Ok(())
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct AuditEntry {
-    timestamp_unix: u64,
-    actor: Option<String>,
-    event: String,
-    subject: String,
-    result: String,
-    prev_hash: String,
-    hash: String,
-    signature: String,
-    /// Drand round number for cryptographic time anchoring.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    drand_round: Option<u64>,
-    /// SPIFFE identity of the authenticated requester.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    spiffe_id: Option<String>,
-    /// Policy rule that authorized this operation (if zero-prompt).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    policy_rule: Option<String>,
-}
-
-struct AuditLog {
-    path: PathBuf,
-    secret: Vec<u8>,
-    last_hash: Mutex<String>,
-    entry_count: std::sync::atomic::AtomicU64,
-    webhook: Option<WebhookSink>,
-    /// Optional drand client for cryptographic time anchoring.
-    drand_client: Option<Arc<nucleus_client::drand::DrandClient>>,
-    /// Optional S3-compatible sink for deletion-resistant audit storage.
-    #[cfg(feature = "remote-audit")]
-    s3_sink: Option<Arc<S3Sink>>,
-}
-
-struct WebhookSink {
-    url: String,
-    client: reqwest::Client,
-}
-
-/// S3-compatible append-only audit sink.
-///
-/// Each audit entry is stored as a separate S3 object. The `if_none_match("*")`
-/// precondition prevents overwriting existing entries. Combined with a bucket
-/// policy that denies `s3:DeleteObject`, this provides a deletion-resistant
-/// audit trail that a compromised pod cannot erase.
-#[cfg(feature = "remote-audit")]
-struct S3Sink {
-    client: aws_sdk_s3::Client,
-    bucket: String,
-    prefix: String,
-}
-
-#[cfg(feature = "remote-audit")]
-impl S3Sink {
-    /// Put a single audit line as an S3 object.
-    ///
-    /// Key format: `{prefix}/{timestamp_unix}-{hash_prefix}.jsonl`
-    /// Uses `if_none_match("*")` for append-only semantics: S3 returns 412
-    /// if an object with this key already exists.
-    async fn put_entry(&self, timestamp_unix: u64, hash: &str, line: &str) {
-        let hash_prefix = if hash.len() >= 8 { &hash[..8] } else { hash };
-        let key = format!("{}/{}-{}.jsonl", self.prefix, timestamp_unix, hash_prefix);
-
-        let result = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .body(line.as_bytes().to_vec().into())
-            .content_type("application/jsonl")
-            .if_none_match("*")
-            .send() // net-infra: audit S3 append (aws_sdk_s3, operator sink — not agent egress)
-            .await;
-
-        if let Err(e) = result {
-            tracing::warn!("failed to write audit entry to S3 (key={key}): {e}");
-        }
-    }
-}
-
-impl AuditLog {
-    async fn log(&self, mut entry: AuditEntry) -> Result<(), ApiError> {
-        // Fetch drand round for cryptographic time anchoring
-        if let Some(ref drand) = self.drand_client {
-            match drand.current_round().await {
-                Ok(round) => {
-                    entry.drand_round = Some(round);
-                }
-                Err(e) => {
-                    tracing::warn!("failed to fetch drand round for audit: {e}");
-                    // Continue without drand anchoring - don't block audit logging
-                }
-            }
-        }
-
-        let actor = entry.actor.clone().unwrap_or_default();
-        let (prev_hash, hash, signature) = {
-            let mut last_hash = self.last_hash.lock().unwrap();
-            let prev_hash = last_hash.clone();
-            // Include drand_round in message if available for stronger binding
-            let drand_part = entry
-                .drand_round
-                .map(|r| format!("|drand:{}", r))
-                .unwrap_or_default();
-            let message = format!(
-                "{}|{}|{}|{}|{}|{}{}",
-                entry.timestamp_unix,
-                actor,
-                entry.event,
-                entry.subject,
-                entry.result,
-                prev_hash,
-                drand_part
-            );
-            let signature = auth::sign_message(&self.secret, message.as_bytes());
-            let hash = art12::sha256_hex(&format!("{}|{}", message, signature));
-            *last_hash = hash.clone();
-            (prev_hash, hash, signature)
-        };
-        entry.prev_hash = prev_hash;
-        entry.signature = signature.clone();
-        entry.hash = hash;
-        self.entry_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        let line = serde_json::to_string(&entry).map_err(|e| ApiError::Spec(e.to_string()))?;
-
-        // Write to local file
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .await?;
-        file.write_all(line.as_bytes()).await?;
-        file.write_all(b"\n").await?;
-
-        // Send to webhook if configured
-        if let Some(webhook) = &self.webhook {
-            // Fire and forget - don't block on webhook delivery
-            // In production, you'd want retry logic and a buffer
-            let url = webhook.url.clone();
-            let client = webhook.client.clone();
-            let body = line.clone();
-            let sig = signature;
-
-            tokio::spawn(async move {
-                let result = client
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .header("X-Nucleus-Signature", &sig)
-                    .body(body)
-                    .send() // net-infra: audit webhook (operator-configured URL — not agent egress)
-                    .await;
-
-                if let Err(e) = result {
-                    tracing::warn!("failed to send audit entry to webhook: {e}");
-                }
-            });
-        }
-
-        // Send to S3 if configured (fire-and-forget, like webhook)
-        #[cfg(feature = "remote-audit")]
-        if let Some(s3) = &self.s3_sink {
-            let s3 = Arc::clone(s3);
-            let body = line.clone();
-            let ts = entry.timestamp_unix;
-            let h = entry.hash.clone();
-            tokio::spawn(async move {
-                s3.put_entry(ts, &h, &body).await;
-            });
-        }
-
-        Ok(())
-    }
-
-    /// Get the current tail hash and entry count for the exit report.
-    fn tail_hash_and_count(&self) -> (String, u64) {
-        let hash = self.last_hash.lock().unwrap().clone();
-        let count = self.entry_count.load(std::sync::atomic::Ordering::Relaxed);
-        (hash, count)
-    }
-}
+// Pod management handlers live in pod_mgmt.rs; the audit log in audit_log.rs.
 
 pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn load_last_hash(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if metadata.len() == 0 {
-        return None;
-    }
-    let read_len = metadata.len().min(8192) as usize;
-    let mut file = file;
-    let start = metadata.len().saturating_sub(read_len as u64);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return None;
-    }
-    let mut buf = vec![0u8; read_len];
-    if file.read_exact(&mut buf).is_err() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    let entry: AuditEntry = serde_json::from_str(line).ok()?;
-    if entry.hash.is_empty() {
-        return None;
-    }
-    Some(entry.hash)
 }
 
 #[cfg(test)]
@@ -4868,8 +4269,12 @@ mod read_body_capped_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#1216: test harness; not the mediated agent path"
+    )]
     async fn stops_at_cap_on_oversize_body() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = nucleus_tls_provider::ring_provider().install_default();
         let cap = 64 * 1024;
         let server = MockServer::start().await;
         // Upstream body two orders of magnitude larger than the cap.
@@ -4895,8 +4300,12 @@ mod read_body_capped_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#1216: test harness; not the mediated agent path"
+    )]
     async fn returns_full_small_body_untruncated() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = nucleus_tls_provider::ring_provider().install_default();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
@@ -4921,10 +4330,10 @@ mod panic_net_tests {
     //! must keep serving afterwards. Exercises the real `fail_closed_panic_response`
     //! handler behind the same OUTERMOST `CatchPanicLayer` wiring as the server.
     use super::fail_closed_panic_response;
+    use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::routing::get;
-    use axum::Router;
     use tower::ServiceExt;
     use tower_http::catch_panic::CatchPanicLayer;
 

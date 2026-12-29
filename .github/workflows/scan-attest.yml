@@ -33,6 +33,14 @@ on:
   # silently claim to have run on every push.
   workflow_dispatch:
 
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -48,9 +56,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache: true
+          cache: ${{ runner.environment == 'github-hosted' }}
 
       - name: Build nucleus-audit
         run: cargo build -p nucleus-audit --release
@@ -103,7 +111,7 @@ jobs:
       # verdict predicate to the SARIF artifact and signs it with the workflow's
       # OIDC identity. PENDING CI — not executed at PR time.
       - name: Attest IFC verdict
-        uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: nucleus-scan.sarif
           predicate-type: https://nucleus.coproduct.dev/attestations/ifc-verdict/v0

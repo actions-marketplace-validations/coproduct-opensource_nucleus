@@ -78,6 +78,13 @@ provision:
       #!/bin/bash
       set -euo pipefail
 
+      # A boot must not stop to ask for a manual fsck — see the aarch64 template.
+      # QEMU already gives the image's `console=ttyS0` a serial.log, so only the
+      # repair half is needed here.
+      echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT fsck.repair=yes"' \
+        > /etc/default/grub.d/60-nucleus-boot.cfg
+      update-grub
+
       apt-get update
 
       # ca-certificates is load-bearing, not hygiene — see the aarch64 template.
@@ -88,6 +95,23 @@ provision:
         iproute2 \
         dnsmasq \
         e2fsprogs
+
+      # br_netfilter is a DEPENDENCY, not hygiene. `net::setup_network` sets
+      # net.bridge.bridge-nf-call-iptables, and the whole /proc/sys/net/bridge
+      # tree only exists once this module is loaded — so without it every pod
+      # spec carrying a `network` block failed mid-launch with a bare
+      # `sysctl: cannot stat` (#2382).
+      #
+      # It used to be present by accident: hosts running Docker or containerd
+      # get it loaded for their own bridge networking. This template disables
+      # containerd on purpose (a Firecracker host needs neither), which removed
+      # the thing that had been loading it. An undeclared dependency borrowed
+      # from whatever else happened to be running.
+      #
+      # modprobe for this boot, modules-load.d so it survives a restart. Both,
+      # because the VM does get stopped and started.
+      modprobe br_netfilter || true
+      echo br_netfilter > /etc/modules-load.d/nucleus.conf
 
       mkdir -p /var/lib/nucleus/artifacts /var/lib/nucleus/pods /var/log/nucleus
 

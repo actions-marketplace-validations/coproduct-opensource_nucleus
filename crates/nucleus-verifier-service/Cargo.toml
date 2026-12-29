@@ -14,6 +14,17 @@ categories = ["web-programming::http-server"]
 name = "nucleus-verifier-service"
 path = "src/main.rs"
 
+[features]
+default = []
+# Embed the wasm-pack-built verifier SDK (sdks/verifier-js/pkg/) into the binary
+# with include_str!/include_bytes!. OFF by default: that directory is gitignored
+# and only `wasm-pack build sdks/verifier-js --target web --release` produces it,
+# so an unconditional embed made a clean checkout fail to compile this crate —
+# and one crate failing takes every other crate's test targets down with it
+# (#2730). CI and release builds turn it on, having built the SDK first; with it
+# off the two /static/wasm/* routes answer 503 and name the command.
+embedded-wasm = []
+
 [dependencies]
 nucleus-envelope = { path = "../nucleus-envelope" }
 nucleus-lineage = { path = "../nucleus-lineage" }
@@ -29,6 +40,12 @@ nucleus-receipt = { path = "../nucleus-receipt" }
 # the stateful /v1/credit/{agent_id}/accrue + GET standing endpoints. The
 # stateless POST /v1/credit and the mint bridge stay on (default features kept).
 nucleus-creditworthiness = { path = "../nucleus-creditworthiness", features = ["persist"] }
+# The bond layer: `EscrowAttestation` is the `POST /v1/bond/{agent_id}` wire type
+# and `register_lock` is the checker that mints the `RegisteredLock` a ceiling is
+# read from. Reached only transitively before (through creditworthiness, for
+# `required_bond`); registering a lock needs the types by name, so the dependency
+# is now direct and declared rather than borrowed through a re-export.
+nucleus-witness-olog = { path = "../nucleus-witness-olog" }
 axum = { version = "0.8", features = ["macros", "json"] }
 tokio = { workspace = true, features = ["full"] }
 tower = { version = "0.5", features = ["util", "limit"] }
@@ -44,13 +61,17 @@ clap = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
 chrono = { workspace = true }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "chrono", "macros", "migrate"] }
+# The verification log's SQLite driver, with SQLite built from the bundled
+# source. rusqlite 0.42 bundles libsqlite3-sys 0.40 (SQLite >= 3.54), which
+# RUSTSEC-2026-0459 names as patched. It replaced sqlx 0.9, whose sqlx-sqlite
+# caps libsqlite3-sys below 0.38 and so could not take the fix (src/db.rs).
+rusqlite = { version = "0.43", features = ["bundled"] }
 ed25519-dalek = { version = "=3.0.0", features = ["rand_core"] }
 rand = "0.10"
 base64 = "0.23"
 tower_governor = "0.8"
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 ct-merkle = { version = "0.3", features = ["serde"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
@@ -74,3 +95,7 @@ tempfile = { workspace = true }
 
 [lints]
 workspace = true
+
+[build-dependencies]
+# Verifies embedded-wasm.pins at compile time; see build.rs.
+sha2 = { workspace = true }

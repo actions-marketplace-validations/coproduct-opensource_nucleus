@@ -44,6 +44,27 @@
 //! `b"cosignature/v1\n" + b"time <ts>\n" + note_body` — and checks the
 //! Ed25519 signature against it.
 
+// ADR 0007 totality: a function whose signature says it returns is lying if it
+// panics. Denied for the shipped build only — `assert!` IS a panic, so denying
+// inside `#[cfg(test)]` would forbid the thing tests are made of. This is the
+// same line `is_production_path` draws when it strips the test region.
+//
+// Added because this crate measures ZERO of all seven lints today, per
+// `clippy.toml`'s own rule: entries are added only when the tree is already
+// clean of them.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo
+    )
+)]
+
 use std::collections::{HashMap, HashSet};
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -135,10 +156,10 @@ pub fn collect_verified_names(
 ) -> HashSet<String> {
     let mut verified_names = HashSet::new();
     for head in heads {
-        if let Some(pubkey) = policy_keys.get(&head.witness_name) {
-            if verify_head(head, pubkey) {
-                verified_names.insert(head.witness_name.clone());
-            }
+        if let Some(pubkey) = policy_keys.get(&head.witness_name)
+            && verify_head(head, pubkey)
+        {
+            verified_names.insert(head.witness_name.clone());
         }
     }
     verified_names
@@ -147,7 +168,7 @@ pub fn collect_verified_names(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
     use nucleus_lineage::policy::Policy;
 
     /// Mint a real head by cosigning `note_body` with `wk`, then parsing

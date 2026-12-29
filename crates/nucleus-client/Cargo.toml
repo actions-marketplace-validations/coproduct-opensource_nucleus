@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Client utilities for signing nucleus node/proxy requests"
 repository = "https://github.com/coproduct-opensource/nucleus"
-documentation = "https://docs.rs/nucleus-client"
 readme = "README.md"
 keywords = ["ai", "security", "client", "hmac"]
 categories = ["authentication", "development-tools"]
@@ -15,6 +14,12 @@ categories = ["authentication", "development-tools"]
 hmac = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+# Approvals on a Firecracker pod are verified with Ed25519, not HMAC -- see
+# `sign_approval_headers_ed25519`.
+ed25519-dalek = { workspace = true }
+# v4 UUIDs are the per-request nonce that lets an otherwise-identical request
+# repeat inside the node's replay window (#1631).
+uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

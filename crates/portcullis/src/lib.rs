@@ -37,13 +37,14 @@
 //! ## Quick Start
 //!
 //! ```rust
-//! use portcullis::{Operation, PermissionLattice, CapabilityLevel};
+//! use portcullis::{CapabilityLevel, ConsentMode, Operation, PermissionLattice};
 //!
-//! // Create a permission set with dangerous capabilities
-//! let mut perms = PermissionLattice::default();
-//! perms.capabilities.read_files = CapabilityLevel::Always;    // Private data
-//! perms.capabilities.web_fetch = CapabilityLevel::LowRisk;    // Untrusted content
-//! perms.capabilities.git_push = CapabilityLevel::LowRisk;     // Exfiltration
+//! // Create a permission set with dangerous capabilities. Raising an operation
+//! // from `Never` declares its consent in the same step: there is no default.
+//! let mut perms = PermissionLattice::supervised();
+//! perms.grant(Operation::ReadFiles, CapabilityLevel::Always, ConsentMode::Autonomous); // Private data
+//! perms.grant(Operation::WebFetch, CapabilityLevel::LowRisk, ConsentMode::Autonomous); // Untrusted content
+//! perms.grant(Operation::GitPush, CapabilityLevel::LowRisk, ConsentMode::Autonomous); // Exfiltration
 //!
 //! // The meet operation detects the uninhabitable_state and adds approval obligations
 //! let safe = perms.meet(&perms);
@@ -86,20 +87,50 @@
 #![deny(unsafe_code)]
 
 pub mod action_term;
+/// One measurement of the frontier ADR 0005 names: how much useful work got
+/// done, and what the authority to do it cost. The half a trace cannot give.
+///
+/// Needs `spec` for [`grant_usage`], which supplies the denominator.
+#[cfg(all(feature = "spec", feature = "serde", not(kani)))]
+pub mod agency_report;
 pub mod audit;
 #[cfg(feature = "serde")]
 pub mod audit_backend;
 mod budget;
+pub mod budget_ledger;
 mod capability;
 #[cfg(feature = "cedar")]
 pub mod cedar_bridge;
+pub mod egress_budget;
+/// What a repository can make git execute: the one list the consume guard and
+/// the pre-mount workspace scan share (ADR 0013, ADR 0007 G-1).
+pub mod git_exec;
 // Always compiled: the certificate DATA types (LatticeCertificate, SinkScope,
 // VerifiedPermissions, …) and non-crypto logic are ring-free; only the
 // sign/verify/mint/delegate fns inside are `#[cfg(feature = "crypto")]`-gated
 // (ring can't compile to WASM). The kernel needs the types, not the signing.
+/// The two run metrics ADR 0004 names, ρ and C(T), from the kernel's
+/// effective lattice and decision trace. Feature-free.
+pub mod authority_metrics;
+#[cfg(not(kani))]
+pub mod cert_compartment;
 pub mod certificate;
+#[cfg(all(test, feature = "crypto", feature = "serde"))]
+mod certificate_convergence_test;
 mod command;
 pub mod constraint;
+/// One refusal, one explanation: the single rendering of [`kernel::DenyReason`]
+/// every surface uses, so a person is never shown Rust `Debug` syntax.
+#[cfg(all(feature = "spec", not(kani)))]
+pub mod deny_reason;
+#[cfg(feature = "serde")]
+mod serde_sets;
+// Uses `CapabilityLattice::extensions`, which is compiled out under Kani.
+#[cfg(not(kani))]
+pub mod tool_surface;
+// The granted effect set on a certificate (ADR 0004): same map, its own keys.
+#[cfg(not(kani))]
+pub mod effect_surface;
 pub mod trace_monitor;
 pub mod uninhabitable_state;
 
@@ -116,10 +147,22 @@ pub mod uninhabitable_state;
 /// `nucleus-audit`) enable the feature.
 #[cfg(feature = "serde")]
 pub mod art12_record;
+/// The signing scheme the tool-proxy's audit log and Article 12 log share
+/// (#3293, #3309): the `sig_alg`/`signer` fields, the rule that tells a
+/// signed record from a legacy MAC'd one, and the signed-preimage encoding.
+/// Gated on `serde` with [`art12_record`], which uses it.
+#[cfg(feature = "serde")]
+pub mod signed_record;
 // Mediation receipt: a portable proof of one agent↔tool crossing (crypto-gated).
 /// Kernel decision engine — complete mediation with monotone session state.
 pub mod delegation;
 pub mod dropout;
+/// Semantic effect catalog: the human-sized authority vocabulary
+/// (`github/read-ci-logs`) that lowers to core dimensions, sinks and hosts.
+///
+/// Requires the `spec` feature (TOML).
+#[cfg(feature = "spec")]
+pub mod effect_catalog;
 /// Bash command egress analysis — detect network exfiltration.
 pub mod egress;
 /// Egress policy — host pattern matching for outbound traffic control.
@@ -129,7 +172,20 @@ pub mod egress;
 pub mod egress_extract;
 pub mod egress_policy;
 pub mod escalation;
+/// Every denial as a structured escalation proposal: what was attempted,
+/// why it was refused, the least authority that would allow it, the risk
+/// delta, and how to grant it within the ceiling.
+///
+/// Requires the `spec` feature.
+#[cfg(all(feature = "spec", not(kani)))]
+pub mod escalation_proposal;
 pub mod exposure_core;
+/// The task grant a goal compiles to, and its progressive-disclosure
+/// rendering (Goal / Can / Cannot / Limits / Risk).
+///
+/// Requires the `spec` feature.
+#[cfg(feature = "spec")]
+pub mod exposure_mechanism;
 pub mod flow_graph;
 pub mod frame;
 pub mod galois;
@@ -137,6 +193,12 @@ pub mod galois;
 /// (hard gate / soft gate / none), for EU AI Act Article 12 decision records.
 pub mod gate_class;
 pub mod graded;
+/// Attribute a run's observations to the grant's effects, compute the
+/// authority overhead ρ, and narrow the grant to what was used.
+///
+/// Requires the `spec` feature.
+#[cfg(all(feature = "spec", not(kani)))]
+pub mod grant_usage;
 pub mod guard;
 pub mod heyting;
 /// Verified hook adapter — pure decision pipeline for agent tool-call hooks.
@@ -147,7 +209,7 @@ pub mod manifest_enforcement;
 /// MCP mediation: classify and gate arbitrary MCP tool calls against the
 /// permission lattice with exposure tracking.
 ///
-/// Requires the `spec` feature (includes `serde`, `serde_yaml`, `toml`).
+/// Requires the `spec` feature (includes `serde`, `nucleus-yaml`, `toml`).
 #[cfg(feature = "spec")]
 pub mod manifest_registry;
 #[cfg(feature = "spec")]
@@ -156,12 +218,12 @@ pub mod mcp_mediation;
 pub mod mediation_receipt;
 /// Progressive discovery: observe agent behavior and generate minimal policies.
 ///
-/// Requires the `spec` feature (includes `serde`, `serde_yaml`, `toml`).
+/// Requires the `spec` feature (includes `serde`, `nucleus-yaml`, `toml`).
 #[cfg(feature = "spec")]
 pub mod observe;
 /// Declarative profile specification and canonical profile registry.
 ///
-/// Requires the `spec` feature (includes `serde`, `cel`, `serde_yaml`, `toml`).
+/// Requires the `spec` feature (includes `serde`, `cel`, `nucleus-yaml`, `toml`).
 #[cfg(feature = "spec")]
 pub mod policy;
 #[cfg(feature = "spec")]
@@ -174,6 +236,19 @@ pub mod receipt_sign;
 /// (feature `dlc`); consulted by the kernel, composable as a `PolicyCheck`.
 #[cfg(feature = "dlc")]
 pub mod says_admission;
+/// A task grant sealed into a signed certificate: the `effect/` keys, the
+/// binding keys, and the verification a `nucleus run --grant` reuse needs.
+///
+/// Requires the `spec` feature; sealing and verifying need `crypto` too.
+#[cfg(all(feature = "spec", not(kani)))]
+pub mod sealed_grant;
+pub mod spend_receipt;
+/// Requires the `spec` feature: it imports `effect_catalog`, which is itself
+/// `#[cfg(feature = "spec")]`. This gate was dropped when `exposure_mechanism`
+/// was added below, and `spec` is NOT a default feature, so the module then
+/// compiled by default with an unresolvable import.
+#[cfg(feature = "spec")]
+pub mod task_grant;
 #[cfg(feature = "crypto")]
 pub use receipt_sign::{receipt_hash, sign_receipt, verify_receipt};
 #[cfg(feature = "remote-audit")]
@@ -203,6 +278,7 @@ pub mod pipeline;
 pub mod progress;
 pub mod quantale;
 pub mod region;
+pub mod seccomp_policy;
 mod time;
 pub mod trust;
 pub mod verdict_sink;
@@ -212,12 +288,32 @@ pub mod workspace;
 #[cfg(kani)]
 mod kani;
 
+#[cfg(all(feature = "spec", feature = "serde", not(kani)))]
+pub use agency_report::{AgencyReport, AuthorityCost, Enforcement, TaskOutcome};
 pub use budget::BudgetLattice;
+pub use budget_ledger::{
+    BudgetError, BudgetLedger, ChildId, LedgerCore, LedgerError, MicroUsd, Unit,
+};
 pub use capability::{
     default_sink_class, CapabilityLattice, CapabilityLevel, ExtensionOperation,
     IncompatibilityConstraint, Obligations, Operation, OperationParseError, SinkClass, StateRisk,
 };
 pub use command::{ArgPattern, CommandLattice, CommandPattern};
+#[cfg(feature = "spec")]
+pub use effect_catalog::{
+    EffectAdmission, EffectCatalog, EffectCatalogError, EffectId, EffectRisk, EffectSpec,
+    HttpMatch, LoweredAuthority,
+};
+pub use egress_budget::{
+    EgressBytes, EgressCeiling, EgressDecision, EgressHold, EgressLedger, EgressNovelty,
+    EgressObservation, EgressPace, EgressRefusal, EgressSettleError, EgressSettlement,
+    EgressUploadHold, UploadPace, DEFAULT_EGRESS_MAX_BYTES,
+};
+#[cfg(all(feature = "spec", not(kani)))]
+pub use escalation_proposal::{
+    denials_in_trace, propose as propose_escalation, render_proposal, Attempt, Blocked,
+    EscalationProposal, Minimum, RiskDelta, Scope, TraceDenial,
+};
 pub use exposure_core::{apply_record, classify_operation, project_exposure, should_deny};
 pub use frame::{
     verify_nucleus_laws, BoundedLattice, CompleteLattice, ComposedNucleus, DistributiveLattice,
@@ -229,6 +325,11 @@ pub use galois::{
     TrustDomainBridge,
 };
 pub use graded::{Graded, GradedPermissionCheck, GradedPipeline, RiskCost, RiskGrade};
+#[cfg(all(feature = "spec", not(kani)))]
+pub use grant_usage::{
+    attribute as attribute_usage, narrow as narrow_grant, profile_from_lattice, render_usage,
+    Narrowed, OperationCount, UsageReport, ALL_OPERATIONS,
+};
 #[allow(deprecated)]
 pub use guard::{
     operation_exposure, CheckProof, CompositeGuard, ExecuteError, ExposureLabel, ExposureSet,
@@ -239,16 +340,27 @@ pub use heyting::{ConditionalPermission, HeytingAlgebra};
 pub use intent::{IntentKind, WorkIntent};
 pub use isolation::{FileIsolation, IsolationLattice, NetworkIsolation, ProcessIsolation};
 pub use lattice::{
-    DelegationError, EffectivePermissions, PermissionLattice, PermissionLatticeBuilder,
+    ConsentError, ConsentMode, DelegationError, EffectivePermissions, PermissionLattice,
+    PermissionLatticeBuilder,
 };
 pub use modal::{CapabilityModal, EscalationPath, EscalationStep, ModalContext, ModalPermissions};
-pub use path::PathLattice;
+pub use path::{
+    executes_on_consume, PathDenial, PathLattice, AGENT_HARNESS_CONFIG, EXECUTE_ON_CONSUME,
+};
 pub use permissive::{
     ExecutionDenied, PermissiveExecution, PermissiveExecutionResult, PermissiveExecutor,
     PermissiveExecutorBuilder,
 };
 pub use progress::{ProgressDimension, ProgressLattice, ProgressLevel};
 pub use region::CodeRegion;
+#[cfg(all(feature = "spec", not(kani)))]
+pub use sealed_grant::{SealedGrantError, SealedTaskGrant, VerifiedGrant, GRANT_BINDING_MARKER};
+pub use seccomp_policy::{NetworkEgress, SeccompPolicy, SyscallClass};
+#[cfg(feature = "spec")]
+pub use task_grant::{
+    render as render_grant, render_capabilities, ClippedEffect, CompilerProvenance, Disclosure,
+    GrantLimits, RiskSummary, TaskGrant,
+};
 pub use time::TimeLattice;
 pub use trust::{EnforcementResult, TrustProfile};
 pub use weakening::{
@@ -274,9 +386,12 @@ pub use audit::{
     AuditEntry, AuditLog, ChainVerificationError, IdentityAuditSummary, PermissionEvent,
     RetentionPolicy,
 };
+#[cfg(feature = "serde")]
+pub use authority_metrics::decisions_in_trace;
+pub use authority_metrics::{summarise_authority, AuthoritySummary};
 pub use certificate::{
-    canonical_permissions_hash, CertificateDelegationError, CertificateError, LatticeCertificate,
-    SinkScope, VerifiedPermissions,
+    canonical_permissions_hash, CertificateDelegationError, CertificateError,
+    CertificateMintChildError, LatticeCertificate, SinkScope, VerifiedPermissions,
 };
 // `verify_certificate` performs Ed25519 verification via `ring` → crypto-only.
 #[cfg(feature = "crypto")]
@@ -318,6 +433,12 @@ pub use portcullis_core::witness::{ChainVerifyError as WitnessChainVerifyError, 
 /// `ZkFlowInput` from a live `FlowTracker` without taking a direct
 /// portcullis-core dependency — the same reason `FlowTracker` is re-exported
 /// above.
+// The targeted boundary vocabulary (ADR 0006, C2). Re-exported beside the
+// untargeted `Operation` it wraps, so a caller reaches both on one path.
+pub use portcullis_core::act::{
+    Act, Argv, EditSink, Endpoint, FilePath, Message, Pattern, PodId, PodSink, Query, ReadSink,
+    Remote, WriteSink,
+};
 pub use portcullis_core::declassify;
 pub use portcullis_core::flow;
 pub use portcullis_core::flow::NodeKind;

@@ -26,7 +26,7 @@ use rustls::pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use std::sync::Arc;
-use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage};
+use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
 /// Verifies that client certificates have valid SPIFFE identities in the trust domain.
 ///
@@ -50,7 +50,7 @@ impl TrustDomainVerifier {
         Ok(Self {
             trust_domain: trust_domain.into(),
             root_store,
-            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            crypto_provider: Arc::new(nucleus_tls_provider::ring_provider()),
         })
     }
 
@@ -62,7 +62,7 @@ impl TrustDomainVerifier {
         Self {
             trust_domain: trust_domain.into(),
             root_store,
-            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            crypto_provider: Arc::new(nucleus_tls_provider::ring_provider()),
         }
     }
 
@@ -187,7 +187,7 @@ impl IdentityVerifier {
             expected_identities,
             root_store,
             trust_anchors,
-            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            crypto_provider: Arc::new(nucleus_tls_provider::ring_provider()),
             key_usage: KeyUsage::server_auth(),
         })
     }
@@ -200,7 +200,7 @@ impl IdentityVerifier {
             expected_identities: vec![],
             root_store,
             trust_anchors,
-            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            crypto_provider: Arc::new(nucleus_tls_provider::ring_provider()),
             key_usage: KeyUsage::server_auth(),
         })
     }
@@ -221,7 +221,7 @@ impl IdentityVerifier {
             expected_identities,
             root_store,
             trust_anchors,
-            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            crypto_provider: Arc::new(nucleus_tls_provider::ring_provider()),
             key_usage: KeyUsage::server_auth(),
         }
     }
@@ -240,7 +240,7 @@ impl IdentityVerifier {
             expected_identities,
             root_store,
             trust_anchors,
-            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            crypto_provider: Arc::new(nucleus_tls_provider::ring_provider()),
             key_usage: KeyUsage::client_auth(),
         })
     }
@@ -403,8 +403,8 @@ pub fn extract_identity(cert_der: &[u8]) -> Result<Identity> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ca::CaClient;
     use crate::SelfSignedCa;
+    use crate::ca::CaClient;
     use std::time::Duration;
 
     #[tokio::test]

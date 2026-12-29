@@ -78,7 +78,7 @@
 //! // Any verifier can check the certificate
 //! let root_pub = root_key.public_key().as_ref();
 //! let verified = verify_certificate(&cert, root_pub, Utc::now(), 10).unwrap();
-//! assert_eq!(verified.chain_depth, 1);
+//! assert_eq!(verified.chain_depth(), 1);
 //! ```
 
 use chrono::{DateTime, Utc};
@@ -88,14 +88,13 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "crypto")]
 use ring::rand::SecureRandom;
 #[cfg(feature = "crypto")]
-use ring::signature::{self, Ed25519KeyPair, KeyPair};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "crypto")]
 use crate::delegation::meet_with_justification;
 use crate::delegation::MeetJustification;
 use crate::PermissionLattice;
@@ -124,6 +123,16 @@ pub struct AuthorityBlock {
     pub signature: Vec<u8>,
     /// Public key for verifying the next block (or proof-of-possession if no delegations).
     pub next_key: Vec<u8>,
+    /// Fingerprint of the certificate this authority was *re-rooted* from.
+    ///
+    /// When an issuer mints a fresh root on behalf of a caller who proved its
+    /// own chain (the caller's leaf identity becomes this block's
+    /// `root_identity`, and `root_permissions` is the caller's effective
+    /// lattice narrowed by the request), this records which chain that was —
+    /// token-exchange semantics, the `act` claim of RFC 8693. `None` for a
+    /// genuine root. Signature-covered via [`signing_payload`](Self::signing_payload).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub provenance: Option<[u8; 32]>,
 }
 
 /// A delegation block recording one hop in the permission chain.
@@ -171,28 +180,59 @@ pub struct LatticeCertificate {
     final_signature: Vec<u8>,
 }
 
+/// Marker type that makes [`VerifiedPermissions`] unforgeable outside this
+/// module — see the struct's own doc comment. Named distinctly from other
+/// sealed types in this codebase (`nucleus_ifc_kernel::discharge::Seal`,
+/// `nucleus_tool_proxy::session_token`'s own marker) since each lives in a
+/// different crate; there is no shared "the" seal type.
+#[derive(Clone)]
+struct CertificateSeal;
+
 /// Result of successful certificate verification.
 ///
-/// Only [`verify_certificate`] can produce this type, guaranteeing that the
-/// permissions were cryptographically verified.
-#[non_exhaustive]
+/// Sealed (#2450): every field is private, the only constructor
+/// ([`Self::new`]) is private to this module, and the `_seal` field holds a
+/// [`CertificateSeal`] that cannot be named outside it — so no
+/// `VerifiedPermissions` struct literal compiles in another crate, even one
+/// naming all five public-looking fields (see the `compile_fail` doctest
+/// below). Only [`verify_certificate`] produces one, guaranteeing that the
+/// permissions were cryptographically verified. Same pattern as
+/// `nucleus_ifc_kernel::discharge::DischargedBundle`.
+///
+/// ```compile_fail
+/// // This code does NOT compile — CertificateSeal is not accessible, and
+/// // the fields are private even ignoring that.
+/// use portcullis::certificate::VerifiedPermissions;
+/// use portcullis::PermissionLattice;
+/// let verified = VerifiedPermissions {
+///     effective: PermissionLattice::restrictive(),
+///     chain_depth: 0,
+///     root_identity: "spiffe://attacker/forged".to_string(),
+///     leaf_identity: "spiffe://attacker/forged".to_string(),
+///     sink_scope: Default::default(),
+///     // no `_seal`: the field is private, and CertificateSeal is
+///     // unnameable outside this module regardless.
+/// };
+/// ```
 #[derive(Clone)]
 pub struct VerifiedPermissions {
-    /// The effective permissions at the end of the chain.
-    pub effective: PermissionLattice,
-    /// Number of delegation hops from root to leaf.
-    pub chain_depth: usize,
-    /// Identity of the root authority.
-    pub root_identity: String,
-    /// Identity of the leaf holder.
-    pub leaf_identity: String,
-    /// Effective sink scope at the end of the chain (#594).
-    pub sink_scope: SinkScope,
+    effective: PermissionLattice,
+    chain_depth: usize,
+    root_identity: String,
+    leaf_identity: String,
+    sink_scope: SinkScope,
+    _seal: CertificateSeal,
 }
 
 impl VerifiedPermissions {
-    /// Construct verified permissions (typically from certificate chain verification).
-    pub fn new(
+    /// Private constructor — only callable from within this module (the
+    /// verifier, and this module's own tests). Gated behind `crypto`, same as
+    /// its one caller ([`verify_certificate`]): without that feature `new` is
+    /// genuinely unreachable, and leaving it ungated produces a dead-code
+    /// warning in any crate that depends on `portcullis` with
+    /// `default-features = false` and no other path to `crypto`.
+    #[cfg(feature = "crypto")]
+    fn new(
         effective: PermissionLattice,
         chain_depth: usize,
         root_identity: String,
@@ -205,7 +245,33 @@ impl VerifiedPermissions {
             root_identity,
             leaf_identity,
             sink_scope,
+            _seal: CertificateSeal,
         }
+    }
+
+    /// The effective permissions at the end of the chain.
+    pub fn effective(&self) -> &PermissionLattice {
+        &self.effective
+    }
+
+    /// Number of delegation hops from root to leaf.
+    pub fn chain_depth(&self) -> usize {
+        self.chain_depth
+    }
+
+    /// Identity of the root authority.
+    pub fn root_identity(&self) -> &str {
+        &self.root_identity
+    }
+
+    /// Identity of the leaf holder.
+    pub fn leaf_identity(&self) -> &str {
+        &self.leaf_identity
+    }
+
+    /// Effective sink scope at the end of the chain (#594).
+    pub fn sink_scope(&self) -> &SinkScope {
+        &self.sink_scope
     }
 }
 
@@ -314,6 +380,19 @@ pub enum CertificateDelegationError {
     KeyGenerationFailed,
     /// The requested sink scope exceeds the parent's scope (#594).
     SinkScopeExceedsParent,
+    /// The parent certificate carries a tool surface and the child's effective
+    /// lattice has none: the request asked for the surface marker at `Never`
+    /// (#2485). The dimension can be narrowed, never shed.
+    ToolSurfaceDropped,
+    /// The parent certificate carries a granted effect set and the child's
+    /// effective lattice has none: the request asked for the effect marker at
+    /// `Never` (ADR 0004). Like the tool surface, the dimension can be
+    /// narrowed, never shed.
+    EffectSurfaceDropped,
+    /// The requested compartment is above the parent's, or the child sheds
+    /// the compartment dimension (#2484). Compartments only go down a chain.
+    #[cfg(not(kani))]
+    Compartment(crate::cert_compartment::CompartmentHopError),
 }
 
 impl fmt::Display for CertificateDelegationError {
@@ -328,11 +407,47 @@ impl fmt::Display for CertificateDelegationError {
             Self::SinkScopeExceedsParent => {
                 write!(f, "Requested sink scope exceeds parent's scope")
             }
+            Self::ToolSurfaceDropped => write!(
+                f,
+                "Requested lattice sheds the parent's tool surface (marker at Never)"
+            ),
+            Self::EffectSurfaceDropped => write!(
+                f,
+                "Requested lattice sheds the parent's granted effects (marker at Never)"
+            ),
+            #[cfg(not(kani))]
+            Self::Compartment(e) => write!(f, "compartment: {e}"),
         }
     }
 }
 
 impl std::error::Error for CertificateDelegationError {}
+
+/// Errors from [`LatticeCertificate::mint_child`] — either layer it
+/// validates can refuse the mint. See that function's own doc comment for
+/// why both layers exist.
+#[derive(Debug, Clone)]
+pub enum CertificateMintChildError {
+    /// The lattice-level check ([`crate::PermissionLattice::delegate_to`])
+    /// refused: insufficient budget, or the parent lattice's own time
+    /// window has already expired.
+    Lattice(crate::DelegationError),
+    /// The certificate-chain-level check ([`LatticeCertificate::delegate`])
+    /// refused: chain depth, certificate-block expiry, key mismatch, or
+    /// sink scope.
+    Chain(CertificateDelegationError),
+}
+
+impl fmt::Display for CertificateMintChildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lattice(e) => write!(f, "lattice-level check refused mint_child: {e}"),
+            Self::Chain(e) => write!(f, "certificate-chain check refused mint_child: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CertificateMintChildError {}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SINK SCOPE — restricts WHERE delegated operations can target (#594)
@@ -408,7 +523,16 @@ fn subset_check(parent: &[String], child: &[String]) -> bool {
 pub fn canonical_permissions_hash(perms: &PermissionLattice) -> Vec<u8> {
     let mut hasher = Sha256::new();
 
-    // Capabilities (12 dimensions, each as u8)
+    // Capabilities (13 named dimensions, each as u8, then the extension map).
+    //
+    // `spawn_agent` and `extensions` were outside this digest until the
+    // certificate convergence work: they rode inside the signed *struct* but
+    // outside the signed *bytes*, so anyone who could edit the serialized JSON
+    // could raise them on every block without invalidating a single Ed25519
+    // signature — and `verify_certificate`'s monotone check compared the same
+    // tampered values. `spawn_agent` is precisely the dimension that gates
+    // sub-pod creation, so that hole sat on the authority this certificate
+    // exists to attest. Pinned by `spawn_agent_is_signature_covered`.
     hasher.update([perms.capabilities.read_files as u8]);
     hasher.update([perms.capabilities.write_files as u8]);
     hasher.update([perms.capabilities.edit_files as u8]);
@@ -421,6 +545,17 @@ pub fn canonical_permissions_hash(perms: &PermissionLattice) -> Vec<u8> {
     hasher.update([perms.capabilities.git_push as u8]);
     hasher.update([perms.capabilities.create_pr as u8]);
     hasher.update([perms.capabilities.manage_pods as u8]);
+    hasher.update([perms.capabilities.spawn_agent as u8]);
+    #[cfg(not(kani))]
+    {
+        // BTreeMap iterates in key order, so this is deterministic.
+        hasher.update((perms.capabilities.extensions.len() as u32).to_le_bytes());
+        for (op, level) in &perms.capabilities.extensions {
+            hasher.update(op.0.as_bytes());
+            hasher.update([0]);
+            hasher.update([*level as u8]);
+        }
+    }
 
     // Obligations (sorted set of operation indices for determinism)
     let mut ops: Vec<u8> = perms
@@ -455,10 +590,21 @@ pub fn canonical_permissions_hash(perms: &PermissionLattice) -> Vec<u8> {
         hasher.update([0]);
     }
 
-    // Budget
+    // Budget. `consumed_usd` is signature-covered too: a chain hop that
+    // carries budget forward carries what has already been spent against
+    // it, and an unsigned `consumed_usd` would let a holder reset it to zero.
     hasher.update(perms.budget.max_cost_usd.to_string().as_bytes());
+    hasher.update([0]);
+    hasher.update(perms.budget.consumed_usd.to_string().as_bytes());
+    hasher.update([0]);
     hasher.update(perms.budget.max_input_tokens.to_le_bytes());
     hasher.update(perms.budget.max_output_tokens.to_le_bytes());
+    // Consumed tokens, for the same reason as `consumed_usd` above and by the
+    // same argument (SECURITY_TODO #20). `leq` alone does not close this: an
+    // unsigned field can be edited on BOTH blocks, and the monotone check then
+    // compares tampered against tampered and passes.
+    hasher.update(perms.budget.consumed_input_tokens.to_le_bytes());
+    hasher.update(perms.budget.consumed_output_tokens.to_le_bytes());
 
     // Commands (sorted for determinism)
     let mut allowed_cmds: Vec<&str> = perms.commands.allowed.iter().map(|s| s.as_str()).collect();
@@ -481,7 +627,7 @@ pub fn canonical_permissions_hash(perms: &PermissionLattice) -> Vec<u8> {
     hasher.update(perms.time.valid_until.timestamp().to_le_bytes());
 
     //  UninhabitableState constraint
-    hasher.update([perms.uninhabitable_constraint as u8]);
+    hasher.update([u8::from(perms.uninhabitable_constraint)]);
 
     hasher.finalize().to_vec()
 }
@@ -489,20 +635,35 @@ pub fn canonical_permissions_hash(perms: &PermissionLattice) -> Vec<u8> {
 impl AuthorityBlock {
     /// Compute the canonical payload for signing.
     #[cfg(feature = "crypto")]
-    fn signing_payload(&self) -> Vec<u8> {
+    pub(crate) fn signing_payload(&self) -> Vec<u8> {
         let mut payload = Vec::new();
-        payload.extend_from_slice(b"lattice-cert-authority-v1:");
+        // v3: canonical hash now also covers consumed_input_tokens /
+        // consumed_output_tokens (SECURITY_TODO #20). v2 added
+        // spawn_agent/extensions/consumed_usd and the `provenance` payload.
+        // Certificates issued under an earlier version do not verify; they are
+        // minted per pod-create and expire at `not_after`, so none outlive the
+        // deploy that carries this change.
+        payload.extend_from_slice(b"lattice-cert-authority-v3:");
         payload.extend_from_slice(self.root_identity.as_bytes());
         payload.push(0); // separator
         payload.extend_from_slice(&self.not_after.timestamp().to_le_bytes());
         payload.extend_from_slice(&canonical_permissions_hash(&self.root_permissions));
         payload.extend_from_slice(&self.next_key);
+        match self.provenance {
+            Some(fp) => {
+                payload.push(1);
+                payload.extend_from_slice(&fp);
+            }
+            None => payload.push(0),
+        }
         payload
     }
 
     /// Compute the SHA-256 hash of this block (including the signature).
+    /// SHA-256 over the signing payload and the signature: the link the next
+    /// block's `prev_block_hash` must equal.
     #[cfg(feature = "crypto")]
-    fn block_hash(&self) -> Vec<u8> {
+    pub(crate) fn block_hash(&self) -> Vec<u8> {
         let mut hasher = Sha256::new();
         hasher.update(self.signing_payload());
         hasher.update(&self.signature);
@@ -513,9 +674,12 @@ impl AuthorityBlock {
 impl DelegationBlock {
     /// Compute the canonical payload for signing.
     #[cfg(feature = "crypto")]
-    fn signing_payload(&self) -> Vec<u8> {
+    pub(crate) fn signing_payload(&self) -> Vec<u8> {
         let mut payload = Vec::new();
-        payload.extend_from_slice(b"lattice-cert-delegation-v2:");
+        // v4: canonical hash now also covers consumed_input_tokens /
+        // consumed_output_tokens (SECURITY_TODO #20). v3 covered
+        // spawn_agent/extensions/consumed_usd.
+        payload.extend_from_slice(b"lattice-cert-delegation-v4:");
         payload.extend_from_slice(self.from_identity.as_bytes());
         payload.push(0);
         payload.extend_from_slice(self.to_identity.as_bytes());
@@ -545,8 +709,10 @@ impl DelegationBlock {
     }
 
     /// Compute the SHA-256 hash of this block (including the signature).
+    /// SHA-256 over the signing payload and the signature: the link the next
+    /// block's `prev_block_hash` must equal.
     #[cfg(feature = "crypto")]
-    fn block_hash(&self) -> Vec<u8> {
+    pub(crate) fn block_hash(&self) -> Vec<u8> {
         let mut hasher = Sha256::new();
         hasher.update(self.signing_payload());
         hasher.update(&self.signature);
@@ -586,7 +752,48 @@ impl LatticeCertificate {
         let holder_key =
             Ed25519KeyPair::from_pkcs8(holder_pkcs8.as_ref()).expect("Ed25519 key parse failed");
 
+        let cert = Self::mint_with_holder_key(
+            root_permissions,
+            root_identity,
+            not_after,
+            None,
+            signing_key,
+            &holder_key,
+        );
+
+        (cert, holder_key)
+    }
+
+    /// Mint a root authority certificate whose holder key the CALLER owns.
+    ///
+    /// [`Self::mint`] generates the holder key internally and hands back only
+    /// the `ring` keypair, which cannot export its seed — so nothing minted
+    /// that way can persist its holder key across a restart or hand it to
+    /// another process. An issuer that must keep `(certificate, holder key)`
+    /// per pod (the node's per-pod authority registry) generates the PKCS#8
+    /// document itself, keeps it, and mints through this constructor.
+    ///
+    /// `provenance` records the fingerprint of the chain this root was
+    /// re-rooted from (see [`AuthorityBlock::provenance`]); pass `None` for a
+    /// genuine root.
+    #[cfg(feature = "crypto")]
+    pub fn mint_with_holder_key(
+        root_permissions: PermissionLattice,
+        root_identity: String,
+        not_after: DateTime<Utc>,
+        provenance: Option<[u8; 32]>,
+        signing_key: &Ed25519KeyPair,
+        holder_key: &Ed25519KeyPair,
+    ) -> Self {
         let next_key = holder_key.public_key().as_ref().to_vec();
+        // A root that names a compartment is clamped to its ceiling (#2484):
+        // the compartment is a capability bound, not a label.
+        #[allow(unused_mut)]
+        let mut root_permissions = root_permissions;
+        #[cfg(not(kani))]
+        if let Some(c) = crate::cert_compartment::compartment_of(&root_permissions.capabilities) {
+            crate::cert_compartment::clamp_to_ceiling(&mut root_permissions.capabilities, c);
+        }
 
         // Build authority block (without signature initially)
         let mut authority = AuthorityBlock {
@@ -595,6 +802,7 @@ impl LatticeCertificate {
             not_after,
             signature: Vec::new(),
             next_key,
+            provenance,
         };
 
         // Sign the canonical payload
@@ -605,13 +813,11 @@ impl LatticeCertificate {
         let pop_payload = Self::pop_payload_for_block_hash(&authority.block_hash());
         let final_signature = holder_key.sign(&pop_payload).as_ref().to_vec();
 
-        let cert = Self {
+        Self {
             authority,
             blocks: Vec::new(),
             final_signature,
-        };
-
-        (cert, holder_key)
+        }
     }
 
     /// Delegate permissions to a sub-agent, producing a new certificate.
@@ -664,6 +870,42 @@ impl LatticeCertificate {
         current_holder_key: &Ed25519KeyPair,
         rng: &dyn SecureRandom,
     ) -> Result<(Self, Ed25519KeyPair), CertificateDelegationError> {
+        // Generate ephemeral key pair for the delegatee
+        let delegatee_pkcs8 = Ed25519KeyPair::generate_pkcs8(rng)
+            .map_err(|_| CertificateDelegationError::KeyGenerationFailed)?;
+        let delegatee_key = Ed25519KeyPair::from_pkcs8(delegatee_pkcs8.as_ref())
+            .map_err(|_| CertificateDelegationError::KeyGenerationFailed)?;
+
+        let cert = self.delegate_with_scope_using_key(
+            requested,
+            to_identity,
+            not_after,
+            sink_scope,
+            current_holder_key,
+            &delegatee_key,
+        )?;
+        Ok((cert, delegatee_key))
+    }
+
+    /// [`Self::delegate_with_scope`] where the CALLER owns the delegatee's
+    /// holder key.
+    ///
+    /// The `rng` variants generate the delegatee key internally and return
+    /// only the `ring` keypair, which cannot export its seed — so the caller
+    /// can never persist it. An issuer that has to keep the delegatee's key
+    /// (to delegate again on that holder's behalf later, after a restart)
+    /// generates the PKCS#8 document itself, keeps it, and delegates through
+    /// this variant with the parsed keypair.
+    #[cfg(feature = "crypto")]
+    pub fn delegate_with_scope_using_key(
+        &self,
+        requested: &PermissionLattice,
+        to_identity: String,
+        not_after: DateTime<Utc>,
+        sink_scope: SinkScope,
+        current_holder_key: &Ed25519KeyPair,
+        delegatee_key: &Ed25519KeyPair,
+    ) -> Result<Self, CertificateDelegationError> {
         // Check chain depth
         if self.blocks.len() >= DEFAULT_MAX_CHAIN_DEPTH {
             return Err(CertificateDelegationError::ChainTooDeep {
@@ -711,9 +953,66 @@ impl LatticeCertificate {
             return Err(CertificateDelegationError::SinkScopeExceedsParent);
         }
 
+        // The tool surface (#2485): a request that says nothing about tools
+        // inherits the parent's; one that names tools gets the marker. After
+        // the meet the dimension must still be present if the parent had it.
+        #[allow(unused_mut)] // mutated only outside Kani (extensions are compiled out there)
+        let mut requested = requested.clone();
+        #[cfg(not(kani))]
+        crate::tool_surface::inherit_surface(
+            &mut requested.capabilities,
+            &parent_permissions.capabilities,
+        );
+        // The compartment (#2484): a silent request inherits the parent's; a
+        // request above the parent's is refused, not clamped; the compartment's
+        // capability ceiling is applied to the request (named dimensions only)
+        // so the chain meet below cannot exceed it.
+        #[cfg(not(kani))]
+        {
+            // The granted effect set (ADR 0004): same rules as the tool
+            // surface, a silent request inherits, a named one narrows.
+            crate::effect_surface::inherit_effects(
+                &mut requested.capabilities,
+                &parent_permissions.capabilities,
+            );
+            crate::cert_compartment::inherit_compartment(
+                &mut requested.capabilities,
+                &parent_permissions.capabilities,
+            );
+            crate::cert_compartment::check_request(
+                &requested.capabilities,
+                &parent_permissions.capabilities,
+            )
+            .map_err(CertificateDelegationError::Compartment)?;
+            if let Some(c) = crate::cert_compartment::compartment_of(&requested.capabilities) {
+                crate::cert_compartment::clamp_to_ceiling(&mut requested.capabilities, c);
+            }
+        }
+        let requested = &requested;
+
         // Compute the meet with justification (the constructive witness)
         let (effective_permissions, justification) =
             meet_with_justification(parent_permissions, requested);
+        #[cfg(not(kani))]
+        {
+            if !crate::tool_surface::surface_preserved(
+                &effective_permissions.capabilities,
+                &parent_permissions.capabilities,
+            ) {
+                return Err(CertificateDelegationError::ToolSurfaceDropped);
+            }
+            if !crate::effect_surface::effects_preserved(
+                &effective_permissions.capabilities,
+                &parent_permissions.capabilities,
+            ) {
+                return Err(CertificateDelegationError::EffectSurfaceDropped);
+            }
+            crate::cert_compartment::check_effective(
+                &effective_permissions.capabilities,
+                &parent_permissions.capabilities,
+            )
+            .map_err(CertificateDelegationError::Compartment)?;
+        }
 
         // Get from_identity
         let from_identity = if self.blocks.is_empty() {
@@ -721,12 +1020,6 @@ impl LatticeCertificate {
         } else {
             self.blocks.last().unwrap().to_identity.clone()
         };
-
-        // Generate ephemeral key pair for the delegatee
-        let delegatee_pkcs8 = Ed25519KeyPair::generate_pkcs8(rng)
-            .map_err(|_| CertificateDelegationError::KeyGenerationFailed)?;
-        let delegatee_key = Ed25519KeyPair::from_pkcs8(delegatee_pkcs8.as_ref())
-            .map_err(|_| CertificateDelegationError::KeyGenerationFailed)?;
 
         let next_key = delegatee_key.public_key().as_ref().to_vec();
 
@@ -756,13 +1049,165 @@ impl LatticeCertificate {
         let pop_payload = Self::pop_payload_for_block_hash(&last_hash);
         let final_signature = delegatee_key.sign(&pop_payload).as_ref().to_vec();
 
-        let cert = Self {
+        Ok(Self {
             authority: self.authority.clone(),
             blocks: new_blocks,
             final_signature,
-        };
+        })
+    }
 
-        Ok((cert, delegatee_key))
+    /// Assemble a certificate from its parts WITHOUT signing — for tests and
+    /// Kani harnesses that drive `verify_certificate` over hand-built chains
+    /// (with the crypto stubbed, so the lattice and chain checks are the
+    /// subject). Not reachable from a shipping build.
+    #[cfg(any(test, kani))]
+    // Only the Kani harnesses call it; under `cfg(test)` alone it is unused, and
+    // CI's clippy runs with `-D warnings` on `--all-targets`.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn from_parts(
+        authority: AuthorityBlock,
+        blocks: Vec<DelegationBlock>,
+        final_signature: Vec<u8>,
+    ) -> Self {
+        Self {
+            authority,
+            blocks,
+            final_signature,
+        }
+    }
+
+    /// The lattice half of [`Self::mint_child`], with no keys and no signing:
+    /// the request is validated against the parent by
+    /// [`PermissionLattice::delegate_to`] (budget past the parent's remaining
+    /// and an expired parent are REFUSED, never clamped) and the child's
+    /// effective permissions are the meet. `mint_child_with_scope` calls this
+    /// and then signs; the Kani harness `proof_mint_child_core_*` drives it
+    /// directly (#2477), which is as close to `mint_child` as a model checker
+    /// can get with Ed25519 outside its reach.
+    ///
+    /// # Errors
+    /// [`crate::DelegationError`] from `delegate_to`.
+    pub fn attenuate_for_child(
+        parent: &PermissionLattice,
+        requested: &PermissionLattice,
+        reason: &str,
+    ) -> Result<PermissionLattice, crate::DelegationError> {
+        parent.delegate_to(requested, reason)?;
+        Ok(meet_with_justification(parent, requested).0)
+    }
+
+    /// Mint a child certificate, validated at BOTH layers: the lattice's own
+    /// budget/expiry (via [`PermissionLattice::delegate_to`]) and the
+    /// certificate chain's own depth/expiry/key/scope checks (via
+    /// [`Self::delegate_with_scope`]).
+    ///
+    /// # Why this exists (#2432)
+    ///
+    /// [`Self::delegate`]/[`Self::delegate_with_scope`] compute the child's
+    /// permissions via [`meet_with_justification`] — the raw lattice meet
+    /// plus a constructive witness — which narrows every dimension but
+    /// never *rejects*: a request for more budget than the parent has
+    /// remaining, or against an already-expired parent lattice, silently
+    /// clamps to whatever the meet produces instead of erring.
+    /// [`PermissionLattice::delegate_to`] already has that validation
+    /// ([`DelegationError::InsufficientBudget`], [`DelegationError::ParentExpired`])
+    /// but nothing wired it into certificate minting — every spawn call site
+    /// that hand-rolled chain construction inherited the gap. `mint_child` is
+    /// the single choke point that closes it: call `delegate_to` first (so a
+    /// request the lattice itself would refuse never reaches the chain at
+    /// all), then delegate through the chain exactly as before.
+    ///
+    /// `delegate_to`'s own validated result is intentionally NOT what gets
+    /// stored in the certificate block — `delegate_with_scope` recomputes
+    /// the meet via `meet_with_justification` for its constructive witness,
+    /// and the two are the same pure computation over the same inputs, so
+    /// this costs a redundant (cheap, non-crypto) meet, not a second
+    /// decision that could disagree with the first.
+    ///
+    /// # Errors
+    ///
+    /// [`CertificateMintChildError::Lattice`] wraps a [`DelegationError`] from
+    /// the budget/expiry check; [`CertificateMintChildError::Chain`] wraps a
+    /// [`CertificateDelegationError`] from the existing chain-level checks
+    /// (depth, cert-block expiry, key match, sink scope — always
+    /// unrestricted here, matching [`Self::delegate`]'s default).
+    #[cfg(feature = "crypto")]
+    pub fn mint_child(
+        &self,
+        requested: &PermissionLattice,
+        child_identity: String,
+        not_after: DateTime<Utc>,
+        reason: &str,
+        current_holder_key: &Ed25519KeyPair,
+        rng: &dyn SecureRandom,
+    ) -> Result<(Self, Ed25519KeyPair), CertificateMintChildError> {
+        self.mint_child_with_scope(
+            requested,
+            child_identity,
+            not_after,
+            reason,
+            SinkScope::unrestricted(),
+            current_holder_key,
+            rng,
+        )
+    }
+
+    /// [`Self::mint_child`] with an explicit sink scope (the child's scope
+    /// must be ⊆ the parent's, exactly as in [`Self::delegate_with_scope`]).
+    #[cfg(feature = "crypto")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_child_with_scope(
+        &self,
+        requested: &PermissionLattice,
+        child_identity: String,
+        not_after: DateTime<Utc>,
+        reason: &str,
+        sink_scope: SinkScope,
+        current_holder_key: &Ed25519KeyPair,
+        rng: &dyn SecureRandom,
+    ) -> Result<(Self, Ed25519KeyPair), CertificateMintChildError> {
+        Self::attenuate_for_child(self.effective_permissions(), requested, reason)
+            .map_err(CertificateMintChildError::Lattice)?;
+        self.delegate_with_scope(
+            requested,
+            child_identity,
+            not_after,
+            sink_scope,
+            current_holder_key,
+            rng,
+        )
+        .map_err(CertificateMintChildError::Chain)
+    }
+
+    /// [`Self::mint_child_with_scope`] where the CALLER owns the child's
+    /// holder key — the issuer-side constructor, for the same reason as
+    /// [`Self::mint_with_holder_key`]: `ring` keypairs cannot export their
+    /// seed, so an issuer that must persist the child's holder key generates
+    /// the PKCS#8 document itself and passes the parsed keypair in.
+    #[cfg(feature = "crypto")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_child_with_scope_using_key(
+        &self,
+        requested: &PermissionLattice,
+        child_identity: String,
+        not_after: DateTime<Utc>,
+        reason: &str,
+        sink_scope: SinkScope,
+        current_holder_key: &Ed25519KeyPair,
+        child_key: &Ed25519KeyPair,
+    ) -> Result<Self, CertificateMintChildError> {
+        self.effective_permissions()
+            .delegate_to(requested, reason)
+            .map_err(CertificateMintChildError::Lattice)?;
+        self.delegate_with_scope_using_key(
+            requested,
+            child_identity,
+            not_after,
+            sink_scope,
+            current_holder_key,
+            child_key,
+        )
+        .map_err(CertificateMintChildError::Chain)
     }
 
     /// The effective permissions at the end of the chain.
@@ -803,7 +1248,8 @@ impl LatticeCertificate {
 
     /// Compute the proof-of-possession payload from a block hash.
     #[cfg(feature = "crypto")]
-    fn pop_payload_for_block_hash(block_hash: &[u8]) -> Vec<u8> {
+    /// The proof-of-possession payload the holder signs over the last block's hash.
+    pub(crate) fn pop_payload_for_block_hash(block_hash: &[u8]) -> Vec<u8> {
         let mut payload = Vec::new();
         payload.extend_from_slice(b"lattice-cert-pop-v1:");
         payload.extend_from_slice(block_hash);
@@ -841,13 +1287,20 @@ impl LatticeCertificate {
         let mut hasher = Sha256::new();
 
         // Domain separation to prevent cross-protocol confusion
-        hasher.update(b"lattice-cert-fingerprint-v1:");
+        hasher.update(b"lattice-cert-fingerprint-v2:");
 
         // Authority block
         hasher.update(self.authority.root_identity.as_bytes());
         hasher.update([0]); // separator
         hasher.update(self.authority.not_after.timestamp().to_le_bytes());
         hasher.update(canonical_permissions_hash(&self.authority.root_permissions));
+        match self.authority.provenance {
+            Some(fp) => {
+                hasher.update([1]);
+                hasher.update(fp);
+            }
+            None => hasher.update([0]),
+        }
         hasher.update(&self.authority.signature);
 
         // Delegation blocks
@@ -876,6 +1329,25 @@ impl LatticeCertificate {
 // ═══════════════════════════════════════════════════════════════════════════
 // VERIFICATION — THE REFERENCE MONITOR
 // ═══════════════════════════════════════════════════════════════════════════
+
+/// Ed25519 verify on the strict (RFC 8032, `s < ℓ`, no small-order keys)
+/// semantics — `ed25519_dalek::verify_strict`, NOT `ring`'s cofactored
+/// verify. Ring's verify accepts the small-order identity-key forgery (see
+/// `small_order_root_key_forgery_rejected`), and this chain is the credential
+/// the runtime's authority rests on. Unifies the cert chain with the rest of
+/// the attest stack (`token_sign`, `receipt_sign`) and removes `ring` from the
+/// verify TCB (SECURITY_TODO #16). Signing stays on `ring`.
+#[cfg(feature = "crypto")]
+pub(crate) fn verify_ed25519_strict(
+    public_key: &[u8],
+    message: &[u8],
+    sig: &[u8],
+) -> Result<(), ()> {
+    let vk_bytes: [u8; 32] = public_key.try_into().map_err(|_| ())?;
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&vk_bytes).map_err(|_| ())?;
+    let sig = ed25519_dalek::Signature::from_slice(sig).map_err(|_| ())?;
+    vk.verify_strict(message, &sig).map_err(|_| ())
+}
 
 /// Verify an attested delegation certificate.
 ///
@@ -918,10 +1390,12 @@ pub fn verify_certificate(
 
     // 2. Verify authority block signature
     let authority_payload = cert.authority.signing_payload();
-    let root_verifier = signature::UnparsedPublicKey::new(&signature::ED25519, root_public_key);
-    root_verifier
-        .verify(&authority_payload, &cert.authority.signature)
-        .map_err(|_| CertificateError::InvalidSignature { block_index: 0 })?;
+    verify_ed25519_strict(
+        root_public_key,
+        &authority_payload,
+        &cert.authority.signature,
+    )
+    .map_err(|_| CertificateError::InvalidSignature { block_index: 0 })?;
 
     // 3. Check authority expiry
     if now > cert.authority.not_after {
@@ -942,11 +1416,8 @@ pub fn verify_certificate(
         }
 
         // 4b. Verify Ed25519 signature
-        let verifier_key =
-            signature::UnparsedPublicKey::new(&signature::ED25519, prev_next_key.as_slice());
         let block_payload = block.signing_payload();
-        verifier_key
-            .verify(&block_payload, &block.signature)
+        verify_ed25519_strict(prev_next_key, &block_payload, &block.signature)
             .map_err(|_| CertificateError::InvalidSignature { block_index })?;
 
         // 4c. Verify monotone attenuation
@@ -977,10 +1448,7 @@ pub fn verify_certificate(
 
     // 5. Verify proof-of-possession
     let pop_payload = LatticeCertificate::pop_payload_for_block_hash(&prev_hash);
-    let final_verifier =
-        signature::UnparsedPublicKey::new(&signature::ED25519, prev_next_key.as_slice());
-    final_verifier
-        .verify(&pop_payload, &cert.final_signature)
+    verify_ed25519_strict(prev_next_key, &pop_payload, &cert.final_signature)
         .map_err(|_| CertificateError::InvalidProofOfPossession)?;
 
     // 6. Return sealed verified permissions
@@ -996,13 +1464,13 @@ pub fn verify_certificate(
         .map(|b| b.sink_scope.clone())
         .unwrap_or_default();
 
-    Ok(VerifiedPermissions {
-        effective: prev_permissions.clone(),
-        chain_depth: cert.blocks.len(),
-        root_identity: cert.authority.root_identity.clone(),
+    Ok(VerifiedPermissions::new(
+        prev_permissions.clone(),
+        cert.blocks.len(),
+        cert.authority.root_identity.clone(),
         leaf_identity,
-        sink_scope: effective_sink_scope,
-    })
+        effective_sink_scope,
+    ))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1029,696 +1497,5 @@ impl LatticeCertificate {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::CapabilityLevel;
-    use chrono::Duration;
-
-    fn test_rng() -> ring::rand::SystemRandom {
-        ring::rand::SystemRandom::new()
-    }
-
-    fn generate_key(rng: &dyn SecureRandom) -> Ed25519KeyPair {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(rng).unwrap();
-        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
-    }
-
-    #[test]
-    fn test_mint_and_verify() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, _holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        assert_eq!(cert.chain_depth(), 0);
-        assert_eq!(cert.root_identity(), "spiffe://test/human/alice");
-        assert_eq!(cert.leaf_identity(), "spiffe://test/human/alice");
-
-        let verified = verify_certificate(&cert, &root_pub, Utc::now(), 10).unwrap();
-        assert_eq!(verified.chain_depth, 0);
-        assert_eq!(verified.root_identity, "spiffe://test/human/alice");
-        assert_eq!(verified.leaf_identity, "spiffe://test/human/alice");
-    }
-
-    #[test]
-    fn test_single_delegation() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let root_perms = PermissionLattice::permissive();
-        let (cert, holder_key) = LatticeCertificate::mint(
-            root_perms.clone(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let requested = PermissionLattice::restrictive();
-        let (cert, _delegatee_key) = cert
-            .delegate(
-                &requested,
-                "spiffe://test/agent/coder-042".into(),
-                not_after,
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-
-        assert_eq!(cert.chain_depth(), 1);
-        assert_eq!(cert.leaf_identity(), "spiffe://test/agent/coder-042");
-
-        let verified = verify_certificate(&cert, &root_pub, Utc::now(), 10).unwrap();
-        assert_eq!(verified.chain_depth, 1);
-        assert_eq!(verified.leaf_identity, "spiffe://test/agent/coder-042");
-
-        // Effective permissions should be ≤ root (compare against same root, not fresh one)
-        assert!(verified.effective.leq(&root_perms));
-    }
-
-    #[test]
-    fn test_three_hop_chain() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        // Alice → Orchestrator
-        let (cert, holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let mut orch_request = PermissionLattice::permissive();
-        orch_request.capabilities.git_push = CapabilityLevel::Never;
-
-        let (cert, orch_key) = cert
-            .delegate(
-                &orch_request,
-                "spiffe://test/agent/orch-001".into(),
-                not_after,
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-
-        // Orchestrator → Coder
-        let mut coder_request = PermissionLattice::permissive();
-        coder_request.capabilities.web_fetch = CapabilityLevel::Never;
-
-        let (cert, coder_key) = cert
-            .delegate(
-                &coder_request,
-                "spiffe://test/agent/coder-042".into(),
-                not_after,
-                &orch_key,
-                &rng,
-            )
-            .unwrap();
-
-        // Coder → TestRunner
-        let (cert, _test_key) = cert
-            .delegate(
-                &PermissionLattice::read_only(),
-                "spiffe://test/agent/test-007".into(),
-                not_after,
-                &coder_key,
-                &rng,
-            )
-            .unwrap();
-
-        assert_eq!(cert.chain_depth(), 3);
-
-        let verified = verify_certificate(&cert, &root_pub, Utc::now(), 10).unwrap();
-        assert_eq!(verified.chain_depth, 3);
-        assert_eq!(verified.root_identity, "spiffe://test/human/alice");
-        assert_eq!(verified.leaf_identity, "spiffe://test/agent/test-007");
-
-        // TestRunner permissions must be ≤ all ancestors
-        let root_perms = &cert.authority.root_permissions;
-        assert!(verified.effective.leq(root_perms));
-    }
-
-    #[test]
-    fn test_wrong_root_key_rejected() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let wrong_key = generate_key(&rng);
-        let wrong_pub = wrong_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, _holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let result = verify_certificate(&cert, &wrong_pub, Utc::now(), 10);
-        assert!(matches!(
-            result,
-            Err(CertificateError::InvalidSignature { block_index: 0 })
-        ));
-    }
-
-    #[test]
-    fn test_tampered_authority_signature_rejected() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (mut cert, _holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        // Flip a bit in the authority signature
-        cert.authority_mut().signature[0] ^= 0x01;
-
-        let result = verify_certificate(&cert, &root_pub, Utc::now(), 10);
-        assert!(matches!(
-            result,
-            Err(CertificateError::InvalidSignature { block_index: 0 })
-        ));
-    }
-
-    #[test]
-    fn test_tampered_delegation_signature_rejected() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let (mut cert, _delegatee_key) = cert
-            .delegate(
-                &PermissionLattice::restrictive(),
-                "spiffe://test/agent/coder".into(),
-                not_after,
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-
-        // Flip a bit in the delegation signature
-        cert.blocks_mut()[0].signature[0] ^= 0x01;
-
-        let result = verify_certificate(&cert, &root_pub, Utc::now(), 10);
-        assert!(matches!(
-            result,
-            Err(CertificateError::InvalidSignature { block_index: 1 })
-        ));
-    }
-
-    #[test]
-    fn test_expired_authority_rejected() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-
-        // Expired 1 hour ago
-        let not_after = Utc::now() - Duration::hours(1);
-
-        let (cert, _holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let result = verify_certificate(&cert, &root_pub, Utc::now(), 10);
-        assert!(matches!(
-            result,
-            Err(CertificateError::Expired { block_index: 0 })
-        ));
-    }
-
-    #[test]
-    fn test_chain_too_deep_rejected() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, _holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        // Verify with max_chain_depth = 0 (no delegations allowed)
-        let result = verify_certificate(&cert, &root_pub, Utc::now(), 0);
-        // Should pass (0 blocks, max 0)
-        assert!(result.is_ok());
-
-        // Now delegate once
-        let (cert, holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let (cert, _delegatee_key) = cert
-            .delegate(
-                &PermissionLattice::restrictive(),
-                "spiffe://test/agent/coder".into(),
-                not_after,
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-
-        // max_chain_depth = 0 should reject 1 block
-        let result = verify_certificate(&cert, &root_pub, Utc::now(), 0);
-        assert!(matches!(
-            result,
-            Err(CertificateError::ChainTooDeep { depth: 1, max: 0 })
-        ));
-    }
-
-    #[test]
-    fn test_expiry_exceeds_parent_rejected() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(1);
-
-        let (cert, holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        // Try to delegate with longer expiry
-        let result = cert.delegate(
-            &PermissionLattice::restrictive(),
-            "spiffe://test/agent/coder".into(),
-            not_after + Duration::hours(1), // exceeds parent
-            &holder_key,
-            &rng,
-        );
-
-        assert!(matches!(
-            result,
-            Err(CertificateDelegationError::ExpiryExceedsParent)
-        ));
-    }
-
-    #[test]
-    fn test_key_mismatch_rejected() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let wrong_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, _holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        // Try to delegate with the wrong key
-        let result = cert.delegate(
-            &PermissionLattice::restrictive(),
-            "spiffe://test/agent/coder".into(),
-            not_after,
-            &wrong_key,
-            &rng,
-        );
-
-        assert!(matches!(
-            result,
-            Err(CertificateDelegationError::KeyMismatch)
-        ));
-    }
-
-    #[test]
-    fn test_invalid_proof_of_possession() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (mut cert, _holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        // Tamper with the proof-of-possession
-        cert.final_signature_mut()[0] ^= 0x01;
-
-        let result = verify_certificate(&cert, &root_pub, Utc::now(), 10);
-        assert!(matches!(
-            result,
-            Err(CertificateError::InvalidProofOfPossession)
-        ));
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn test_serde_roundtrip() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let root_pub = root_key.public_key().as_ref().to_vec();
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let (cert, _delegatee_key) = cert
-            .delegate(
-                &PermissionLattice::restrictive(),
-                "spiffe://test/agent/coder".into(),
-                not_after,
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-
-        // Serialize → deserialize → verify
-        let bytes = cert.to_bytes().unwrap();
-        let restored = LatticeCertificate::from_bytes(&bytes).unwrap();
-        let verified = verify_certificate(&restored, &root_pub, Utc::now(), 10).unwrap();
-        assert_eq!(verified.chain_depth, 1);
-    }
-
-    #[test]
-    fn test_monotone_attenuation_holds() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let root_perms = PermissionLattice::permissive();
-        let (cert, holder_key) = LatticeCertificate::mint(
-            root_perms.clone(),
-            "spiffe://test/human/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let (cert, _key) = cert
-            .delegate(
-                &PermissionLattice::restrictive(),
-                "spiffe://test/agent/a".into(),
-                not_after,
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-
-        // Effective permissions must be ≤ root
-        assert!(cert.effective_permissions().leq(&root_perms));
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // FINGERPRINT TESTS
-    // ═══════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn test_fingerprint_deterministic() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, _) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/root".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        let fp1 = cert.fingerprint();
-        let fp2 = cert.fingerprint();
-        assert_eq!(fp1, fp2, "same certificate must produce same fingerprint");
-    }
-
-    #[test]
-    fn test_fingerprint_different_for_different_permissions() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert1, _) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/root".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-        let (cert2, _) = LatticeCertificate::mint(
-            PermissionLattice::restrictive(),
-            "spiffe://test/root".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        assert_ne!(
-            cert1.fingerprint(),
-            cert2.fingerprint(),
-            "different permissions must produce different fingerprints"
-        );
-    }
-
-    #[test]
-    fn test_fingerprint_different_for_different_identities() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert1, _) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/alice".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-        let (cert2, _) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/bob".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        assert_ne!(
-            cert1.fingerprint(),
-            cert2.fingerprint(),
-            "different identities must produce different fingerprints"
-        );
-    }
-
-    #[test]
-    fn test_fingerprint_changes_with_delegation() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "spiffe://test/root".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-        let fp_before = cert.fingerprint();
-
-        let (delegated, _) = cert
-            .delegate(
-                &PermissionLattice::restrictive(),
-                "spiffe://test/agent".into(),
-                not_after,
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-        let fp_after = delegated.fingerprint();
-
-        assert_ne!(
-            fp_before, fp_after,
-            "delegation must change the fingerprint"
-        );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // Sink scope tests (#594)
-    // ─────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_sink_scope_subset_check() {
-        let parent = SinkScope {
-            allowed_paths: vec!["/workspace/".into(), "/tmp/".into()],
-            allowed_hosts: vec!["api.example.com".into()],
-            allowed_git_refs: vec![],
-        };
-        // Child is a subset
-        let child = SinkScope {
-            allowed_paths: vec!["/workspace/".into()],
-            allowed_hosts: vec!["api.example.com".into()],
-            allowed_git_refs: vec![],
-        };
-        assert!(parent.contains(&child));
-
-        // Child tries to widen — NOT a subset
-        let wider = SinkScope {
-            allowed_paths: vec!["/workspace/".into(), "/etc/".into()],
-            allowed_hosts: vec!["api.example.com".into()],
-            allowed_git_refs: vec![],
-        };
-        assert!(!parent.contains(&wider));
-    }
-
-    #[test]
-    fn test_sink_scope_unrestricted_parent() {
-        let unrestricted = SinkScope::unrestricted();
-        let restricted = SinkScope {
-            allowed_paths: vec!["/workspace/".into()],
-            ..Default::default()
-        };
-        // Unrestricted parent allows any child
-        assert!(unrestricted.contains(&restricted));
-        assert!(unrestricted.contains(&unrestricted));
-    }
-
-    #[test]
-    fn test_sink_scope_restricted_parent_rejects_unrestricted_child() {
-        let restricted = SinkScope {
-            allowed_paths: vec!["/workspace/".into()],
-            ..Default::default()
-        };
-        let unrestricted = SinkScope::unrestricted();
-        // Restricted parent REJECTS unrestricted child (widening)
-        assert!(!restricted.contains(&unrestricted));
-    }
-
-    #[test]
-    fn test_delegate_with_sink_scope() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "root".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        // Delegate with path restrictions
-        let scope = SinkScope {
-            allowed_paths: vec!["/workspace/output/".into()],
-            allowed_hosts: vec!["api.example.com".into()],
-            ..Default::default()
-        };
-
-        let (cert, _delegatee_key) = cert
-            .delegate_with_scope(
-                &PermissionLattice::restrictive(),
-                "agent-1".into(),
-                not_after,
-                scope.clone(),
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-
-        // Verify — should see the sink scope
-        let root_pub = root_key.public_key().as_ref();
-        let verified = verify_certificate(&cert, root_pub, Utc::now(), 10).unwrap();
-        assert_eq!(verified.sink_scope, scope);
-    }
-
-    #[test]
-    fn test_delegate_rejects_scope_widening() {
-        let rng = test_rng();
-        let root_key = generate_key(&rng);
-        let not_after = Utc::now() + Duration::hours(8);
-
-        let (cert, holder_key) = LatticeCertificate::mint(
-            PermissionLattice::permissive(),
-            "root".into(),
-            not_after,
-            &root_key,
-            &rng,
-        );
-
-        // First delegation: restrict to /workspace/
-        let narrow_scope = SinkScope {
-            allowed_paths: vec!["/workspace/".into()],
-            ..Default::default()
-        };
-        let (cert, delegatee_key) = cert
-            .delegate_with_scope(
-                &PermissionLattice::permissive(),
-                "agent-1".into(),
-                not_after,
-                narrow_scope,
-                &holder_key,
-                &rng,
-            )
-            .unwrap();
-
-        // Second delegation: try to WIDEN to /workspace/ + /etc/
-        let wider_scope = SinkScope {
-            allowed_paths: vec!["/workspace/".into(), "/etc/".into()],
-            ..Default::default()
-        };
-        let result = cert.delegate_with_scope(
-            &PermissionLattice::permissive(),
-            "agent-2".into(),
-            not_after,
-            wider_scope,
-            &delegatee_key,
-            &rng,
-        );
-
-        assert!(matches!(
-            result,
-            Err(CertificateDelegationError::SinkScopeExceedsParent)
-        ));
-    }
-}
+#[path = "certificate_tests.rs"]
+mod tests;

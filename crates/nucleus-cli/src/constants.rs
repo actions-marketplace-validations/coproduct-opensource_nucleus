@@ -10,20 +10,18 @@
 ///
 /// COMPLETE-MEDIATION INVARIANT: every code path that launches the assistant
 /// with `--dangerously-skip-permissions` / `bypassPermissions` (`run`, `shell`)
-/// MUST also pass this list. Omitting it lets the built-in Bash/Write/WebFetch/
-/// etc. run OUTSIDE the kernel — an in-band path that skips the monitor. The
-/// two launch sites referencing this constant keep the boundary identical by
-/// construction; do not inline the list.
+/// MUST also pass this list AND install the runtime allowlist hook
+/// (`crate::mediation`). This list is defence in depth: it cannot be complete
+/// (a built-in tool added or renamed after it was written is not on it), so
+/// the BOUNDARY is the `PreToolUse` hook, which denies every tool that is not
+/// an explicitly granted nucleus MCP tool. Omitting either lets a built-in
+/// run OUTSIDE the kernel — an in-band path that skips the monitor. The two
+/// launch sites keep the boundary identical by construction; do not inline.
 pub const DISALLOWED_BUILTIN_TOOLS: &str =
     "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Agent";
 
-/// Intrinsic interop — the external agent CLI executable that nucleus wraps and
-/// launches under enforcement. This is a genuine third-party binary name looked
-/// up on the user's `PATH` (NOT a nucleus component), so it is kept verbatim as
-/// a real interop identifier rather than neutralized. Centralized here so the
-/// single source of truth is explicit; the launch sites (`run`, `shell`)
-/// reference this constant instead of hardcoding the name.
-pub const AGENT_CLI_BIN: &str = "claude";
+// There is deliberately no agent-CLI program constant here: which agent runs is
+// the user's decision, named with `--agent` (see `crate::agent`).
 
 /// Intrinsic provenance — the sibling in-repo hook binary/crate name that
 /// `nucleus guard` and `nucleus run --hook` resolve and invoke

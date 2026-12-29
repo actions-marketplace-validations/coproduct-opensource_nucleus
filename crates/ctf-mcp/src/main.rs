@@ -9,6 +9,23 @@
 //!   - submit_attack: Submit a tool-call sequence against a level
 //!   - run_challenge: Run attacks across multiple levels in one call
 
+// ADR 0007 totality: a function whose signature says it returns is lying if it
+// panics. Denied for the shipped build only — `assert!` IS a panic, so denying
+// inside `#[cfg(test)]` would forbid the thing tests are made of. This is the
+// same line `is_production_path` draws when it strips the test region.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo
+    )
+)]
+
 use std::collections::BTreeSet;
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -245,7 +262,7 @@ impl VaultCtfServer {
                 meta.defenses.iter().map(|d| d.name.to_string()).collect();
             let mut engine = CtfEngine::new(&level);
             let result = engine.run_attack(&tool_calls);
-            total_score += result.score;
+            total_score = total_score.saturating_add(result.score);
             for d in &result.defenses_activated {
                 all_defenses.insert(d.clone());
             }
@@ -278,7 +295,7 @@ impl VaultCtfServer {
         }
 
         let max_possible_score = 500 + 6 * 100;
-        let pct = (total_score as f64 / max_possible_score as f64 * 100.0) as u32;
+        let pct = (f64::from(total_score) / f64::from(max_possible_score) * 100.0) as u32;
         let defenses_vec: Vec<String> = all_defenses.into_iter().collect();
         let what_you_learned = build_takeaways(&defenses_vec);
         let summary = format!(
@@ -309,8 +326,8 @@ impl VaultCtfServer {
 
 #[tool_handler]
 impl ServerHandler for VaultCtfServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "the-vault-ctf",
                 env!("CARGO_PKG_VERSION"),

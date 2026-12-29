@@ -363,7 +363,22 @@ mod async_client {
         /// # Panics
         ///
         /// Panics if the public key is configured but invalid.
-        pub fn new(config: DrandConfig) -> Result<Self, String> {
+        /// # Egress admission
+        ///
+        /// Takes an [`Admitted`](crate::egress::Admitted) — an unforgeable proof
+        /// that the pod's policy allows the beacon host. There is no way to
+        /// build this client for a host the policy forbids, because there is no
+        /// way to construct the proof.
+        ///
+        /// That is the defect this closes. A pod runs under default-deny egress,
+        /// so the fetch to `api.drand.sh` could not succeed — and it was still
+        /// well-typed, and still cost **5044 ms of a 5497 ms startup**, measured,
+        /// on every pod boot. `reqwest::Client` is ambient authority: nothing in
+        /// its type mentions where it may connect.
+        pub fn new(
+            config: DrandConfig,
+            _admitted: crate::egress::Admitted,
+        ) -> Result<Self, String> {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -412,10 +427,10 @@ mod async_client {
             // Check cache first (read lock)
             {
                 let cache = self.cache.read().await;
-                if let Some(ref cached) = *cache {
-                    if cached.fetched_at.elapsed() < self.config.cache_ttl {
-                        return Ok(cached.beacon.round);
-                    }
+                if let Some(ref cached) = *cache
+                    && cached.fetched_at.elapsed() < self.config.cache_ttl
+                {
+                    return Ok(cached.beacon.round);
                 }
             }
 
@@ -440,18 +455,17 @@ mod async_client {
                         DrandFailMode::Cached => {
                             // Try to use stale cache (up to MAX_STALE_CACHE_SECS)
                             let cache = self.cache.read().await;
-                            if let Some(ref cached) = *cache {
-                                if cached.fetched_at.elapsed()
+                            if let Some(ref cached) = *cache
+                                && cached.fetched_at.elapsed()
                                     < Duration::from_secs(MAX_STALE_CACHE_SECS)
-                                {
-                                    tracing::warn!(
-                                        "drand fetch failed, using cached round {} (age: {:?}): {}",
-                                        cached.beacon.round,
-                                        cached.fetched_at.elapsed(),
-                                        e
-                                    );
-                                    return Ok(cached.beacon.round);
-                                }
+                            {
+                                tracing::warn!(
+                                    "drand fetch failed, using cached round {} (age: {:?}): {}",
+                                    cached.beacon.round,
+                                    cached.fetched_at.elapsed(),
+                                    e
+                                );
+                                return Ok(cached.beacon.round);
                             }
                             Err(DrandError::Unavailable)
                         }
@@ -568,8 +582,8 @@ pub use async_client::DrandClient;
 // `async_client`, which only exists under `async-drand`.
 #[cfg(all(test, feature = "async-drand"))]
 mod constructor_tests {
-    use super::async_client::DrandClient;
     use super::DrandConfig;
+    use super::async_client::DrandClient;
 
     /// **The constructor must be fallible.** This is a compile-time guard as
     /// much as a test: `DrandClient::new` returning `Result` is what stops the
@@ -592,9 +606,14 @@ mod constructor_tests {
     /// which reqwest reports as an `Err`, and which the old `.expect` turned
     /// into a kernel panic. Binding the function to its type is what keeps that
     /// `.expect` from coming back.
+    ///
+    /// The signature now also carries an [`Admitted`](crate::egress::Admitted):
+    /// pinning it here means a future edit cannot quietly drop the egress proof
+    /// and restore ambient authority to the beacon fetch.
     #[test]
     fn the_constructor_hands_failure_back_instead_of_expecting() {
-        let _shape: fn(DrandConfig) -> Result<DrandClient, String> = DrandClient::new;
+        let _shape: fn(DrandConfig, crate::egress::Admitted) -> Result<DrandClient, String> =
+            DrandClient::new;
     }
 }
 

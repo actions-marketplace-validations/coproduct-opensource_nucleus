@@ -1,3 +1,19 @@
+// ADR 0007 totality: a function whose signature says it returns is lying if it
+// panics. Denied for the shipped build only — `assert!` IS a panic, so denying
+// inside `#[cfg(test)]` would forbid the thing tests are made of. This is the
+// same line `is_production_path` draws when it strips the test region.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo
+    )
+)]
 // SPDX-License-Identifier: MIT
 //
 //! `nucleus-trust-registry` — "Let's Encrypt for agents": a PR-rooted,
@@ -40,8 +56,10 @@
 //! witness-cosigned Signed Tree Head ([`tlog::verify_binding_in_log`]),
 //! so a backdated or out-of-band insertion that never entered the
 //! cosigned log is rejected, and tampering with a bundle breaks its
-//! inclusion proof. But a maintainer who colludes with the witness can
-//! still enroll a binding — transparency surfaces that for auditors; it
+//! inclusion proof. This is ENFORCED on the production path, not only
+//! stated: [`build_federation_store`] / [`apply_to_store`] require a
+//! [`LogAttestation`] and admit nothing the log does not prove. But a
+//! maintainer who colludes with the witness can still enroll a binding — transparency surfaces that for auditors; it
 //! does not prevent it.
 //!
 //! # Honest caveat #3 — MVP trust base
@@ -85,13 +103,13 @@ pub mod proof;
 pub mod tlog;
 
 pub use compile::{
-    check_no_silent_rotation, check_pr_diff, compile, CompiledBinding, FederationSet,
+    CompiledBinding, FederationSet, check_no_silent_rotation, check_pr_diff, compile,
 };
 pub use error::RegistryError;
-pub use federation::{apply_to_store, build_federation_store};
-pub use metadata::{DomainEnrollment, DomainMetadata, DOMAINS_SUBDIR, PROFILE_HTTPS_WEB};
-pub use proof::{verify_proof_of_control, ProofClaims, GITHUB_ISSUER};
+pub use federation::{LogAttestation, apply_to_store, build_federation_store};
+pub use metadata::{DOMAINS_SUBDIR, DomainEnrollment, DomainMetadata, PROFILE_HTTPS_WEB};
+pub use proof::{GITHUB_ISSUER, ProofClaims, verify_proof_of_control};
 pub use tlog::{
-    binding_leaf, verify_binding_in_log, AppendedLeaf, SealedLog, StoredInclusion, TrustLog,
-    LOG_ORIGIN,
+    AppendedLeaf, LOG_ORIGIN, SealedLog, StoredInclusion, TrustLog, binding_leaf,
+    verify_binding_in_log, verify_binding_inclusion,
 };

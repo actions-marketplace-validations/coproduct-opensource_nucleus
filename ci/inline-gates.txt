@@ -1,0 +1,172 @@
+# Every inline gate step (a `run:` containing `exit 1` or `::error::`) and what
+# FALSIFIES it — a `*-falsifier` job, a check-gates-can-fail.sh probe, or a
+# `--self-test` mode — or `UNCOVERED: <reason>`.
+#
+# WHY: scripts/check-gates-can-fail.sh covers scripts/check-*.sh only. Every
+# required gate the 2026-09-05 inventory found green-by-construction (the proof
+# count ratchet, the llvm-cov thresholds) was an INLINE step, outside that
+# domain. This file puts them in one. The domain is derived by ci-spec (I8):
+# an unlisted gate is red, a stale entry is red, and UNCOVERED only shrinks.
+#
+# Regenerate with `cargo xtask ci-spec inline-gates > ci/inline-gates.txt`
+# (annotations are carried forward).
+#
+# UNCOVERED_CEILING = 72
+# 73 → 72. The unconditional text verdict now publishes the sandbox check directly.
+#
+# 83 → 73. Ten text reports reject incomplete producer and step evidence.
+# The verdict fixture checks each binding, draft condition and outcome pair.
+#
+# 87 → 83. Each live-path report rejects a skipped or missing outcome.
+# The hosted fixture checks all four reports against 36 producer and step pairs.
+#
+# 89 → 87. Tests now reports unit, SDK and doc results together. The hosted
+# verdict fixture falsifies each binding and rejects unplanned producer skips.
+#
+# 2026-10-14: 90 → 89. `The gate reads the machine report, not the console
+# (#2562)` (coverage-matrix.yml, `Mutation Testing`) is no longer an inline gate:
+# its branching moved to `cargo xtask mutants-gate decide`, which also closes
+# the defect the shell reader had (a cancelled run's report counts only what it
+# reached, so `tested == total` read from inside it passed). The decision's
+# fixtures run as `mutants-gate --self-test` in the same job.
+#
+# 2026-10-13: 91 → 90. `Ratchet down` (clippy-ratchet.yml) is no longer an
+# inline gate: its branching, arithmetic and operand guard moved to
+# `cargo xtask clippy-ratchet-down`, where the operands are typed `u32`s parsed
+# from the TOML (a missing or non-integer field is a parse error, never 0) and
+# the decision and publication paths have unit tests. The entry the 2026-09-12
+# note below added is removed with it.
+#
+# 2026-10-05: 93 → 91. The two quickstart guest-signing receipt steps moved
+# to `cargo xtask host-evidence-live`, which verifies host-issued journals from
+# a real guest transaction. A missing-journal input failed the live check; the
+# restored check passed. See docs/design/secure-coding-release-plan.md.
+#
+# 2026-10-02: 91 → 93. The two podlist-probe steps that 2026-09-11 left out as
+# pre-existing drift (below) come in now, because the job they belong to became
+# a REQUIRED context the same day (ci/required-checks.txt, owner decision). While
+# the job was advisory ci-spec reported them at info; on a required job I8 is
+# High and fails, which is the point of requiring it. Both are refusals on the
+# runner's own environment (no /dev/kvm, no vmlinux after `nucleus setup`): a
+# falsifier would need a runner WITHOUT KVM to run on, so "no falsifier yet" is
+# the true statement, not a placeholder. No debt is new; it is now counted.
+#
+# 2026-09-11: 80 → 90. The grep-only consolidation folds eleven single-script
+# gate jobs into `ci.yml`'s `text-gates` and relays each outcome back to its own
+# required context through a thin `case $JOB/$STEP` step. Each relay is a new
+# inline gate with no falsifier of its own; the SCRIPT it relays keeps its
+# falsifier under its own key in scripts/check-gates-can-fail.sh. Exactly the
+# shape of 2026-09-06's 71 → 80, and for the same reason.
+#
+# The three entries this regeneration would also have absorbed
+# (action-smoke-test.yml::dry-run and two podlist-probe steps) are PRE-EXISTING
+# drift and are deliberately left out: a ratchet that quietly swallows
+# unrelated debt is not a ratchet.
+#
+# 2026-09-12: 90 → 91, and the entry is mine. #2851 added an operand guard to
+# `Ratchet down` — the four values it computes a new ceiling from must be
+# integers, because `$(( ))` treats an empty operand as 0 SILENTLY and the job
+# would then rewrite .clippy-ratchet.toml to whatever the tree measures, which
+# does not fail the ratchet, it deletes it. That guard is an `exit 1` in a `run:`
+# block, so it is an inline gate, and I did not register it. `ci-spec` said so
+# (CI-I8-UNLISTED) at a severity that does not fail, which is exactly the reading
+# gatehouse F-89 records: a finding that appears and is scrolled past.
+#
+# UNCOVERED rather than a falsifier, honestly: the step is `if:`-gated to `push`
+# on main, so check-gates-can-fail.sh cannot invoke it and no probe reaches it.
+# The guard's behaviour WAS verified by hand on the script half — an empty and a
+# non-numeric ceiling each exit 2 naming the value — but the workflow half has no
+# runnable falsifier, and saying "no falsifier yet" is the true statement.
+
+a2a-tck.yml::tck::Start the target on :9999 | UNCOVERED: no falsifier yet
+action-smoke-test.yml::dry-run::Dry-run: safe_pr_fixer profile | UNCOVERED: no falsifier yet
+action-smoke-test.yml::dry-run::Dry-run: all profiles | UNCOVERED: no falsifier yet
+action-smoke-test.yml::dry-run::Dry-run: lattice invariants | UNCOVERED: no falsifier yet
+action-smoke-test.yml::dry-run::Dry-run: entrypoint script validation | UNCOVERED: no falsifier yet
+aeneas-certchain.yml::aeneas-certchain::Aeneas Lean 4 translation (scoped slice) | UNCOVERED: no falsifier yet
+aeneas-certchain.yml::aeneas-certchain::Canonicalize generated-certchain from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-certchain.yml::aeneas-certchain::Assert clean axiom set (no sorryAx / opaque axioms) | UNCOVERED: no falsifier yet
+aeneas-decide-pure.yml::aeneas-decide-pure::Aeneas Lean 4 translation (scoped slice) | UNCOVERED: no falsifier yet
+aeneas-decide-pure.yml::aeneas-decide-pure::Canonicalize generated-decide from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Aeneas Lean 4 translation (scoped slice) | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Canonicalize generated-ifc from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Canonicalize generated-mediation from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Canonicalize generated-egress from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Canonicalize generated-credential from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Canonicalize generated-cap-quantale from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Canonicalize generated-identity from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Canonicalize generated-channel from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Canonicalize generated-declass from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Assert clean axiom set (no sorryAx / opaque axioms) | UNCOVERED: no falsifier yet
+aeneas-ifc-scoped.yml::aeneas-ifc-scoped::Reject sorry (proof holes) | UNCOVERED: no falsifier yet
+aeneas-oidc-spiffe.yml::aeneas-oidc-spiffe::Aeneas Lean 4 translation (scoped slice) | UNCOVERED: no falsifier yet
+aeneas-oidc-spiffe.yml::aeneas-oidc-spiffe::Canonicalize generated/ from the fresh extraction | UNCOVERED: no falsifier yet
+aeneas-oidc-spiffe.yml::aeneas-oidc-spiffe::Assert clean axiom set (no sorryAx / opaque axioms) | UNCOVERED: no falsifier yet
+aeneas-oidc-spiffe.yml::aeneas-oidc-spiffe::Reject sorry (proof holes) | UNCOVERED: no falsifier yet
+aeneas.yml::aeneas-translate::Aeneas Lean 4 translation | UNCOVERED: no falsifier yet
+aeneas.yml::aeneas-translate::Verify generated Lean matches committed | UNCOVERED: no falsifier yet
+aeneas.yml::aeneas-translate::Reject sorry (proof holes) | crates/ci-spec/tests/lean_proof_inputs.rs executes the workflow step against failure and clean fixtures
+ci-assurance.yml::live-parity::Ledger == branch protection; queue pin == ruleset | falsified by crates/ci-spec/tests/live_parity.rs (CI-LP-MISSING/EXTRA/QUEUE/STRICT/VACUOUS fixtures); exit 2 is red in the step
+ci-assurance.yml::trace-check::Replay 24h of merge-queue events through CiSpec.Queue | falsified by crates/ci-spec/src/trace.rs fixtures (a violation, a vacuous window, a truncated window); exit 2 is red in the step
+ci.yml::test::Report | ci/test-text-gate-verdict.mts falsifies unit, SDK, doc and producer results
+ci.yml::owasp-gauntlet::Report | UNCOVERED: relay of a consolidated step's outcome to this required context; the relayed step carries the falsifier
+ci.yml::policy-kernel-parity::Report | UNCOVERED: relay of a consolidated step's outcome to this required context; the relayed step carries the falsifier
+ci.yml::declassify-sink-scope-enforced::Report | falsified by ci/test-text-gate-verdict.mts in text-gates
+ci.yml::cross-pod-lineage::Report | falsified by ci/test-text-gate-verdict.mts in text-gates
+ci.yml::c1-inbound-fences-enforced::Report | falsified by ci/test-text-gate-verdict.mts in text-gates
+ci.yml::clippy::Require the verified SDK producer | falsified by ci/verifier-sdk-gates.rb in verifier-sdk
+ci.yml::verifier-sdk::Verify both embedded SDK digests | falsified by ci/verifier-sdk-gates.rb in verifier-sdk
+ci.yml::workspace-tests::Require the verified SDK producer | falsified by ci/verifier-sdk-gates.rb in verifier-sdk
+ci.yml::verify-strict::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::failclosed-verifier-gate::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::mediation-gate::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::north-star-ledger::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::extracted-callsites::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::task-compiler-offline::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::ingest-hash-gate::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::kani-divergence-gate::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::sealed-home-gate::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ci.yml::declassify-governor-keys-sealed::Report | ci/test-text-gate-verdict.mts checks the draft condition and all producer and step outcomes
+ck-policy-aeneas.yml::ck-policy-aeneas::Verify generated Lean matches committed (drift gate) | UNCOVERED: no falsifier yet
+ck-policy-aeneas.yml::ck-policy-aeneas::Ban sorry / admit / native_decide in our proof file | UNCOVERED: no falsifier yet
+ck-policy-lean.yml::ck-policy-lean::Ban sorry / admit / native_decide / sorryAx in ck-policy Lean | UNCOVERED: no falsifier yet
+clippy-ratchet.yml::ratchet-falsifier::RED on a ceiling below actual, GREEN when restored | UNCOVERED: no falsifier yet
+crates-publish.yml::publish::Publish in dependency order (idempotent) | UNCOVERED: no falsifier yet
+dylint-separation.yml::dylint::Run cb4a_separation over the broker crates | UNCOVERED: no falsifier yet
+dylint-separation.yml::dylint::Run workload_identity_isolation over the spawn-path crate | UNCOVERED: no falsifier yet
+dylint-separation.yml::dylint::Prove the pass fires (positive control) | UNCOVERED: no falsifier yet
+dylint-separation.yml::dylint::Run unpoliced_http_client over the guest crates | UNCOVERED: no falsifier yet
+econ-lean.yml::econ-lean::Ban sorry / native_decide in econ Lean | UNCOVERED: no falsifier yet
+econ-lean.yml::econ-lean::Golden-vector sync (regenerate Golden.lean from JSON, assert no drift) | UNCOVERED: no falsifier yet
+kani-nightly.yml::kani-ifc::All six flow.rs harnesses are still declared | UNCOVERED: no falsifier yet
+kani-spawn-boundary.yml::kani-argv::The harness and both call sites are still there | UNCOVERED: no falsifier yet
+line-ratchet.yml::ratchet-down::Ratchet down | UNCOVERED: no falsifier yet
+manifest-guards.yml::manifest-guards::Cargo metadata smoke (whole workspace parses, empty stderr) | UNCOVERED: no falsifier yet
+oidc-keyless-prototype.yml::keyless-oidc-e2e::Confirm the OIDC request env vars are present | UNCOVERED: no falsifier yet
+podlist-probe.yml::podlist-probe::This runner must actually have KVM and vsock (refuse, never skip) | UNCOVERED: no falsifier yet
+podlist-probe.yml::podlist-probe::Install this build as the Tier 2 host (firecracker, jailer, kernel) | UNCOVERED: no falsifier yet
+portcullis-core-proven-lean.yml::portcullis-core-proven-lean::Proof-hole scan (no sorry/admit outside the research manifest) | UNCOVERED: no falsifier yet
+portcullis-core-proven-lean.yml::portcullis-core-proven-lean::Per-theorem axiom audit (every declaration under every proven-tier root) | UNCOVERED: no falsifier yet
+quickstart-boot.yml::pins-resolve::Kernels must resolve and match their baked digest | UNCOVERED: no falsifier yet
+quickstart-boot.yml::pins-resolve::Release assets — missing is an error, unpublished is a notice | UNCOVERED: no falsifier yet
+quickstart-boot.yml::native-arm64::Run native host and pod spec tests | UNCOVERED: no falsifier yet
+quickstart-boot.yml::boot-a-real-pod::This runner must actually have KVM | UNCOVERED: no falsifier yet
+quickstart-boot.yml::boot-a-real-pod::Build the guest rootfs | UNCOVERED: no falsifier yet
+quickstart-boot.yml::boot-a-real-pod::The in-guest posture probe actually ran (presence, not just verdict) | UNCOVERED: no falsifier yet
+quickstart-boot.yml::boot-a-real-pod::The in-guest egress backstop actually held (C6 phase 2, presence + verdict) | UNCOVERED: no falsifier yet
+quickstart-boot.yml::boot-a-real-pod::The in-guest adversary was contained (active attacker, presence + verdict) | UNCOVERED: no falsifier yet
+quickstart-boot.yml::boot-a-real-pod::Delivery conformance (observed inventory vs the extracted oracle) | UNCOVERED: no falsifier yet
+red-team-agent.yml::live-adversary::Anti-vacuity — the lane resolved to a known state (never silent-green) | UNCOVERED: no falsifier yet
+release.yml::dry-run-assert::Every build job must have succeeded | UNCOVERED: no falsifier yet
+release.yml::dry-run-assert::A rootfs image exists for every architecture | UNCOVERED: no falsifier yet
+research-lean-build.yml::research-sorry-ratchet::Sorry ratchet (must not exceed baseline) | UNCOVERED: no falsifier yet
+rubric-lean.yml::rubric-lean::Ban sorry / admit / native_decide / sorryAx in rubric Lean | UNCOVERED: no falsifier yet
+scan.yml::scan::Scan example PodSpecs | UNCOVERED: no falsifier yet
+scan.yml::scan-action::Verify verdict | UNCOVERED: no falsifier yet
+tpm-and-net-isolation.yml::tpm-credential-activation::Assert the TPM stack is present | UNCOVERED: no falsifier yet
+tpm-and-net-isolation.yml::guest-net-isolation::Assert netns + iptables are available | UNCOVERED: no falsifier yet
+trust-registry.yml::enrollment-gate::Determine the single claimed domain | UNCOVERED: no falsifier yet
+trust-registry.yml::enrollment-gate::Request OIDC proof-of-control token | UNCOVERED: no falsifier yet
+uniform-primitive-lean.yml::uniform-primitive-lean::Reject sorry / admit (the spine must stay sorry-free) | crates/ci-spec/tests/lean_proof_inputs.rs executes the workflow step against failure and clean fixtures
+uniform-primitive-lean.yml::uniform-primitive-lean::Axiom ratchet (layer-bridge count = distance-to-done; may only drop) | crates/ci-spec/tests/lean_proof_inputs.rs executes the workflow step against failure and clean fixtures
+ci.yml::text-gates::Outcomes | ci/test-text-gate-verdict.mts injects a missing or unsuccessful outcome for each gate

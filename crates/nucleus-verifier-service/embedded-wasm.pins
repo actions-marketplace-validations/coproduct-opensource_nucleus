@@ -1,0 +1,222 @@
+# Digests of the wasm-pack artifacts this crate embeds with include_bytes!/include_str!.
+#
+# WHY THIS FILE EXISTS
+#
+# sdks/verifier-js/pkg/ is gitignored: it is a wasm-pack build product, not a
+# source. So the bytes this crate compiles in are invisible to git, which means
+# invisible to any read-set built from tracked files -- nucleus-action-key's
+# closure refuses to key this crate for exactly that reason. The artifact could
+# change with nothing in the tree noticing, and this crate is the relying-party
+# verifier.
+#
+# Tracking the bytes themselves was the alternative and was rejected: 1.29 MB of
+# unmergeable binary churning on every rebuild, in a project whose own records
+# cite a 15.8-minute checkout caused by 3.3 GiB of committed build artifacts.
+#
+# A digest is ~70 bytes and moves whenever the artifact moves. build.rs refuses
+# to compile on a mismatch, which is what makes the pin a guarantee rather than
+# a comment: a tracked digest nothing verifies is a lie that reads like a
+# promise.
+#
+# REPRODUCIBLE ON ONE MACHINE, NOT ACROSS PLATFORMS. Measured 2026-09-14: two
+# clean wasm-pack 0.13.1 builds of the same source on one host produced
+# byte-identical output, so a pin is meaningful. The SAME source and the SAME
+# wasm-pack on a different platform did not: macOS aarch64 gave
+# 839c9e74299669cb..., Linux x86_64 in CI gave 8b4ca42f7cc88a74...
+#
+# Both digests below moved on 2026-09-15 because the SOURCE changed, not the
+# platform: nucleus-recompute depends on nucleus-receipt, which gained 7 lines,
+# and the wasm embeds it. The .js shim did NOT move (e12ff811... on both
+# platforms, before and after), which is a second measurement of the claim
+# above and the reason one line still suffices for it. The stale digests were
+# REPLACED, not appended: a pin that still accepts a wasm built from superseded
+# source accepts exactly the drift it exists to catch.
+#
+# So these digests track ONE canonical builder, and that builder is CI, because
+# CI produces what ships. A local rebuild on another platform will differ and
+# the build will refuse -- correctly, since the bytes really are not the ones
+# that were reviewed. What this pin catches is drift on the canonical builder;
+# it is not a claim of cross-platform reproducibility, and the difference is
+# worth knowing rather than papering over.
+#
+# Regenerate from a CI run after an intentional SDK change; build.rs reports
+# every mismatching artifact at once so one run supplies them all:
+#   wasm-pack build sdks/verifier-js --target web --release
+#   shasum -a 256 sdks/verifier-js/pkg/nucleus_verifier_wasm_bg.wasm \
+#     sdks/verifier-js/pkg/nucleus_verifier_wasm.js
+#
+# Format: <sha256>  <repo-relative path>, as shasum -a 256 emits. A path may be
+# listed more than once; the build accepts any digest listed for it, because
+# wasm-pack output is not reproducible across platforms and a single-digest pin
+# would break whichever platform did not mint it. An artifact matching NO listed
+# digest still fails, which is the property worth keeping.
+#
+# Notably only the .wasm differs by platform: the .js shim came out identical on
+# both, so one line suffices for it.
+#
+# 2026-09-15 (#2509): the .wasm moved again. Sealing `CreditEvent` changed
+# `nucleus-creditworthiness`, which `sdks/verifier-js` depends on, so the
+# compiled bytes changed with it; the .js shim did NOT move, which is the same
+# "only the .wasm differs" observation holding for a source change rather than a
+# platform change.
+#
+# Both prior .wasm digests are REPLACED by the single CI one, per the rule
+# above: they are the pre-seal artifact, and a pin that still accepted them
+# would accept a verifier compiled from source WITHOUT the seal — the drift this
+# pin exists to catch. That leaves one .wasm digest until another platform mints
+# a build of this source worth listing.
+#
+# The digest below was taken from the CI run on this branch rather than
+# generated locally, because CI is the canonical builder and a local build would
+# differ by platform anyway (see above). It is therefore UNVERIFIED HERE by
+# construction — what verifies it is build.rs recomputing the digest from the
+# artifact CI just built: if this line were wrong, the build refuses. The pin is
+# confirmed by the run that consumes it, not by the hand that wrote it.
+#
+# 2026-09-15 (#2510): and again, for the same reason one layer out. The
+# countersigned-clearing envelope changed `nucleus-recompute`, which
+# `sdks/verifier-js` also compiles in, so the bytes moved past #2509's
+# `20b10eb3…`. That digest is REPLACED rather than kept alongside, on the rule
+# above: it is the pre-countersignature artifact, and accepting it would accept a
+# verifier built from source without the two-party check. The .js shim did not
+# move for this change either — two independent source changes now, and it has
+# held both times.
+#
+# Same provenance caveat as #2509's: taken from the CI run on this branch, so
+# unverified at the point of writing and verified by the run that consumes it.
+
+# 2026-09-18 (#2924): the .wasm moved again, and again because the SOURCE did --
+# verifying checkpoints, envelope metadata and the receipt version changed
+# `nucleus-envelope` and `nucleus-receipt`, which `sdks/verifier-js` compiles in.
+# `20b10eb3…`'s successor `9f7e477c…` is REPLACED rather than kept, on the rule
+# above: it is the pre-verification artifact and accepting it would accept a
+# verifier built from source that does not make these checks.
+#
+# Worth recording against the cross-platform caveat at the top: this digest was
+# minted TWICE independently, by GitHub's x86_64 runner and by the gate lane's
+# linux/arm64 microVM, and they agree byte for byte. That is the first time the
+# two platforms have been observed to produce the same .wasm, so one line
+# suffices here for a reason stronger than convention -- though it is one
+# observation, not a claim that the difference has gone away.
+# 2026-09-21 (#2521): the .wasm moved again, and again because the SOURCE did.
+# Refusing a heterogeneous clearing that the greedy kernel used to misprice
+# changed `nucleus-econ-kernels` (the kernel is gone and `clear_vcg` routes in
+# its place) and `nucleus-recompute` (which re-exports the bid types), and
+# `sdks/verifier-js` compiles both in. `54eaafbe…` is REPLACED rather than kept
+# beside its successor, on the rule above: it is the artifact built from the
+# source that could charge a winner more than it bid, and a pin that still
+# accepted it would accept a verifier which agrees with that clearing.
+#
+# Same provenance caveat as #2509's and #2924's: taken from the CI run on this
+# branch, so unverified at the point of writing and verified by the run that
+# consumes it. Only the .wasm moved; the .js shim did not, which is now the
+# fourth source change for which that has held.
+#
+# CORRECTED, and the correction is the lesson: the first digest written here was
+# read from the CI run BEFORE the same commit reformatted four files in
+# `nucleus-econ-kernels` and `nucleus-recompute`. Those are embedded crates, so
+# the reformat moved the artifact again and the freshly-taken digest was stale on
+# arrival. Take the digest from a run of the FINAL tree, and land it in a commit
+# that touches ONLY this file -- a pins-only commit cannot move the artifact it
+# pins, which is what makes the second reading trustworthy.
+# 2026-09-24: MERGED main INTO this branch; this digest is a PLACEHOLDER for the next CI run.
+# main pinned 69a16e5d from main's source, this branch pinned 7df79e59 from its own, and the
+# merged tree is neither -- this branch changes `nucleus-recompute` and `sdks/verifier-js/src`,
+# both of which the wasm embeds. 7df79e59 is kept only because conflict markers do not parse.
+#
+# Not both digests: the header above forbids accepting a wasm built from superseded source, which
+# is the whole drift this pin catches. Not a local rebuild either: the digest differs by platform.
+# build.rs DID refuse once, as predicted, and that refusal was the pin working. It reported what it
+# reports.
+# 2026-10-01 (#3092): the .wasm moved, and the source change is a DOC change. Seven
+# lines of module doc in `nucleus-recompute/src/lib.rs` shift every line below
+# them, and the wasm embeds panic locations as `file:line`, so bytes move with no
+# change in behaviour. `623d27d6…` is REPLACED, on the rule above: the pin says
+# which artifact was reviewed, not whether a change mattered.
+#
+# Provenance, and new: this digest was minted OFF CI and reproduces CI. A clean
+# x86_64 Linux host built main at de845e369 to `c0401ffe…` from a home checkout,
+# and to `623d27d6…` -- main's CI pin, byte for byte -- from CI's own paths
+# (`/data/work/nucleus/nucleus`, CARGO_HOME `/home/runner/.cargo`). So what
+# "differs by platform" above is at least partly differs by PATH: the wasm embeds
+# absolute source paths. Under those paths this branch, merged with main,
+# gives the digest below, the same `a0084d1e…` CI reported for this PR's head.
+# 2026-10-02 (#3175): the .wasm moved because the SOURCE did: `nucleus-lineage`'s
+# `CallSpiffeId` now enforces the SPIFFE grammar, and `sdks/verifier-js` compiles it
+# in. `a0084d1e…` is REPLACED, on the rule above. Taken from CI's Clippy run of this
+# PR's final tree, landed in a pins-only commit; verified by the run that consumes it.
+# 2026-10-04 (#3002): recompute source and dependency changes move the WASM.
+# Replaces 8517eb3e... with identical canonical Linux output observed in both
+# Gatehouse clippy and test builds of eb3e84b43dbe7c32c5ae9444c9ff68cfb9fdae9f.
+# 2026-10-06 (#3244): BOTH artifacts moved, because the SOURCE did: `sdks/verifier-js` now
+# embeds `nucleus-node-evidence` (ADR 0011) and exports `verifyNodeEvidence`. The new export
+# is why the .js shim moved too -- a new binding, not a platform difference. Both digests are taken from CI's Clippy run of this PR's head
+# (2c3625084) and land in a pins-only commit; the .js digest also equals an aarch64 Linux
+# build of the same tree. `5dbb506e…` and `e12ff811…` are REPLACED, on the rule above.
+# From now on ANY change to `nucleus-node-evidence` moves this pin too.
+# 2026-10-06 (#3279): the .wasm moved because the SOURCE did: `nucleus-node-evidence` gained
+# the IMA scope (`ima_not_in_scope`) and split `BindingMismatch` into
+# `ExecutorKeyMismatch` / `FederationMismatch`. The digest is from CI's Clippy run of this
+# PR's final source tree (db68a2a01), and it lands in a pins-only commit. `9b3bd79b…` is
+# REPLACED, on the rule above. The .js shim did not move: no export changed.
+# 2026-10-07 (ADR 0012): the .wasm moved because `nucleus-node-evidence`'s source did: it
+# gained `key_attestation` (the federation-key custody verifier) and a lib.rs that exports it.
+# No function the wasm exports changed behaviour, and the cause of the byte move was not
+# isolated further. The digest is from CI's Clippy run of this PR's head (a1a73ccb8), and
+# `f2b7954f…` is REPLACED, on the rule above. The .js shim did not move: no export changed.
+# 2026-10-09: standalone security updates (Rustls 0.23.45, DER 0.8.2).
+# Measured with Rust 1.96.1 / wasm-pack 0.13.1 on Linux x86_64 at the canonical
+# /data/work/nucleus/nucleus path and /home/runner/.cargo. This same builder
+# reproduced the preceding 7e5755cf pin before updating dependencies. The
+# source commit was 0afd7450a; no exports changed, so the JS digest stays fixed.
+# 2026-10-12 (#3372): the .wasm moved because `nucleus-node-evidence`'s source did: the AK
+# anchor gained `SoftwareTpm` and the relying-party document `software_tpm_pins`, which the
+# wasm's node-evidence report parses. The digest is from CI's Clippy run of this PR's merge
+# with main (1074bff06, run 38309817891), and `c569797a…` is REPLACED, on the rule above.
+# The .js shim did not move.
+# 2026-10-13 (#3404): the .wasm moved because `nucleus-envelope`'s and `nucleus-lineage`'s
+# sources did: the in-toto/SLSA exports gained artifact subjects and the agent-provenance/v2
+# predicate, and `CallSpiffeId` gained `llm_provider`. No function the wasm exports changed
+# behaviour. The digest is from CI's Clippy run of this PR's head (4b83dcc9e, run
+# 38345190457), and `09264066…` is REPLACED, on the rule above. The .js shim did not move.
+# 2026-10-13 (#3417, dependency group bump): the .wasm moved because Cargo.lock bumped crates the
+# embedded closure links (nucleus-identity / nucleus-node-evidence manifests changed with it).
+# No function the wasm exports changed behaviour. The digest is from CI's Clippy run of this
+# PR's head (0081a8188, run 38430406999, a self-hosted CI runner), and `e3ac5e8f…` (#3412) is REPLACED, on the
+# rule above. The .js shim did not move.
+# 2026-11-01 (#3525, RustSec batch): the .wasm moved because the embedded closure did:
+# nucleus-agent-card and nucleus-node-evidence moved to p256/p384 0.14 (crypto-bigint 0.7,
+# getrandom 0.4 with `wasm_js`). The digest is from CI's Clippy run of this PR's head
+# (46e85c310, job 124908646861), landed in a pins-only commit. `fb79e41f…` is REPLACED, on the
+# rule above. The .js shim did not move.
+#
+# Recorded alongside, not explained: main's own tree (no SDK change, e.g. #3527) now builds
+# `2ae203e6…` on CI, not `fb79e41f…`, with the same checkout path, rustc 1.96.1, wasm-pack
+# 0.13.1 and wasm-bindgen 0.2.122 as the #3417 run that minted it. The runner class changed
+# (fly build runners then, GCP build runners now); the moving input is not yet found.
+#
+# 2026-11-02: CORRECTED, the runner class is not the moving input. An aarch64 Linux container
+# (rust:1.96.1-bookworm, wasm-pack 0.13.1, cargo told the host is x86_64-unknown-linux-gnu,
+# CARGO_HOME /home/runner/.cargo) builds main 8e3108333 to `2ae203e6…` too. That container is
+# neither a Fly runner nor a GCP runner, so the class is ruled out; what does move it is not found.
+#
+# 2026-11-02: a SECOND digest for the SAME source, because the gate lane builds at another path.
+# CI has checked out at /home/runner/_work/nucleus/nucleus since at least 2026-10-13 (job
+# 115410780665, Fly; job 124908646861, GCP, the run that minted 55ec10a7). The gate image's
+# `ci_workspace`, and this plan's `checkout_at`, still name /data/work/nucleus/nucleus, the path
+# recorded on 2026-10-01 above. The wasm embeds the path, so the lane builds `17b4e15c…`
+# (gatehouse leaves 18625/18626, clippy-libs and test-libs step 0 of b4c8057fa). The same
+# aarch64 container, from b4c8057fa's tree: /data/work/nucleus/nucleus gives `17b4e15c…` and
+# /home/runner/_work/nucleus/nucleus gives `55ec10a7…`, byte for byte. Both are built from this
+# tree's source, so neither is a superseded artifact. The second digest goes when the lane moves
+# to CI's path: the gate image's CI_WORKSPACE plus `checkout_at`, in the gatehouse repository.
+# #3588: rebuilt ff167e72a's standalone verifier lock with gate-tools-arm64:7b426459
+# at /home/runner/_work/nucleus/nucleus (first digest) and /data/work/nucleus/nucleus
+# (second digest). Both builds emitted the JS digest below.
+# 2026-12-11: RustSec fixes in the standalone verifier lockfile. The x86_64
+# Linux replay reproduced both prior hosted artifacts before building this
+# source at the same checkout path with Rust 1.96.1 and wasm-pack 0.13.1.
+# 2026-12-12: canonical x86 Linux replay rebuilt the SDK with block-buffer 0.12.1.
+# The existing pins passed before the lockfile changed and the JS digest stayed fixed.
+fceefec11026679ed3cfc1a4e39c06ac25bf553014a00b3a607300d770e255e9  sdks/verifier-js/pkg/nucleus_verifier_wasm_bg.wasm
+8d29fea6bd0827ae40c6d058f5a1a76397eaf57cfe5a4d43d8df5f4119ad81ad  sdks/verifier-js/pkg/nucleus_verifier_wasm.js

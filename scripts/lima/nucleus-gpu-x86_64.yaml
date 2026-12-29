@@ -60,6 +60,11 @@ provision:
       #!/bin/bash
       set -euo pipefail
 
+      # A boot must not stop to ask for a manual fsck (see nucleus-aarch64.yaml).
+      echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT fsck.repair=yes"' \
+        > /etc/default/grub.d/60-nucleus-boot.cfg
+      update-grub
+
       apt-get update
       apt-get install -y \
         ca-certificates \
@@ -69,6 +74,12 @@ provision:
         dnsmasq \
         e2fsprogs \
         pciutils
+
+      # br_netfilter: net::setup_network sets net.bridge.bridge-nf-call-iptables,
+      # and /proc/sys/net/bridge only exists once this module is loaded. Without
+      # it every pod spec with a `network` block fails mid-launch (#2382).
+      modprobe br_netfilter || true
+      echo br_netfilter > /etc/modules-load.d/nucleus.conf
 
       mkdir -p /var/lib/nucleus/artifacts
       mkdir -p /var/lib/nucleus/pods
@@ -100,7 +111,7 @@ provision:
 
       # Download kernel if not present
       if [ ! -f /var/lib/nucleus/artifacts/vmlinux ]; then
-        curl -fsSL "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.14/x86_64/vmlinux-6.1" \
+        curl -fsSL "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260930-0dd90d4c672d-0/x86_64/vmlinux-6.1.186" \
           -o /var/lib/nucleus/artifacts/vmlinux
       fi
 

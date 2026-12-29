@@ -10,14 +10,25 @@ on:
   push:
     branches: ["main"]
     paths:
+      - "ci/scope/rubric-lean.paths"
+      - "crates/ci-scope/**"
+      - "scripts/check-lean-external-state.py"
+      - "scripts/lean-axiom-audit.sh"
       - "crates/nucleus-rubric/lean/**"
       - ".github/workflows/rubric-lean.yml"
+      - "crates/xtask/src/lean_replay/**"
+      - "crates/xtask/src/lean_action_builds.rs"
   pull_request:
-    paths:
-      - "crates/nucleus-rubric/lean/**"
-      - ".github/workflows/rubric-lean.yml"
   merge_group:
   workflow_dispatch:
+
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: rubric-lean-real-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -25,70 +36,125 @@ permissions:
 jobs:
   rubric-lean:
     name: lake build Nucleus (rubric scoring proofs)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      # A mixed PR used to start two checks with the same required name.
+      # A missing range or an unreadable diff runs the full proof.
+      - name: Determine proof scope
+        id: relevance
+        env:
+          SCOPE_PATHS: ci/scope/rubric-lean.paths
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: cargo run -q --locked -p ci-scope
+
+      # Reuse the previous run's Lake output. Lake decides freshness by content-hash
+      # traces, not mtimes, so an older .lake is sound: what changed rebuilds, the
+      # rest replays. Saved from main only (a merge-group or PR cache is visible to
+      # that ref alone). A miss or a failed restore costs time, never a verdict.
+      - name: Restore Lake build output
+        id: lake-cache
+        if: steps.relevance.outputs.relevant == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "5"
+        with:
+          path: |
+            crates/nucleus-rubric/lean/.lake
+          key: lake-v1-nucleus-rubric-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/nucleus-rubric/lean/lean-toolchain', 'crates/nucleus-rubric/lean/lake-manifest.json', 'crates/nucleus-rubric/lean/lakefile.lean') }}-${{ github.job }}-${{ hashFiles('crates/nucleus-rubric/lean/**/*.lean', '!crates/nucleus-rubric/lean/.lake/**') }}
+          restore-keys: |
+            lake-v1-nucleus-rubric-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/nucleus-rubric/lean/lean-toolchain', 'crates/nucleus-rubric/lean/lake-manifest.json', 'crates/nucleus-rubric/lean/lakefile.lean') }}-${{ github.job }}-
+            lake-v1-nucleus-rubric-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/nucleus-rubric/lean/lean-toolchain', 'crates/nucleus-rubric/lean/lake-manifest.json', 'crates/nucleus-rubric/lean/lakefile.lean') }}-
 
       # Mathlib-free project: install elan directly (the repo's established
       # pattern — see econ-lean.yml / aeneas.yml) and run `lake build`. No mathlib
       # cache fetch needed; the whole tree builds in seconds.
-      - name: Install elan (Lean toolchain)
-        run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-            | sh -s -- -y --no-modify-path
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean project with cached artifacts
+        if: steps.relevance.outputs.relevant == 'true'
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        env:
+          LEAN_NUM_THREADS: "4"
+        with:
+          lake-package-directory: crates/nucleus-rubric/lean
+          auto-config: "false"
+          build: "true"
+          test: "false"
+          lint: "false"
+          use-mathlib-cache: "false"
+          use-github-cache: "false"
 
-      - name: Cache Lake build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      # Only reached when the build above succeeded, so a failed build never
+      # becomes the next run's starting point.
+      - name: Save Lake build output
+        if: ${{ steps.relevance.outputs.relevant == 'true' && github.ref == 'refs/heads/main' && steps.lake-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             crates/nucleus-rubric/lean/.lake
-            ~/.elan
-          key: lean-rubric-${{ runner.os }}-${{ hashFiles('crates/nucleus-rubric/lean/lean-toolchain', 'crates/nucleus-rubric/lean/lakefile.lean') }}
-          restore-keys: |
-            lean-rubric-${{ runner.os }}-
-
-      - name: lake build Nucleus (rubric scoring proofs)
-        working-directory: crates/nucleus-rubric/lean
-        run: lake build
+          key: ${{ steps.lake-cache.outputs.cache-primary-key }}
 
       - name: Ban sorry / admit / native_decide / sorryAx in rubric Lean
+        if: steps.relevance.outputs.relevant == 'true'
         run: |
           # Match the tactic/term forms (`:= sorry`, `:= by sorry`, a lone `sorry`,
           # a lone `admit` / `:= by admit`, `native_decide`, or the `sorryAx` axiom
           # spelled out in source) — NOT the word "sorry" in "0 sorry" doc comments.
+          # Non-vacuity: this gate is a grep, and a grep over a path that no longer
+          # matches exits non-zero, takes the `else` branch, and prints the success
+          # line having scanned NOTHING. Establish that there is something to scan
+          # before letting its silence count as a pass.
+          FILES=$(find crates/nucleus-rubric/lean/Nucleus -name '*.lean' | wc -l | tr -d ' ')
+          if [ "$FILES" -lt 1 ]; then
+            echo "::error::no .lean files under crates/nucleus-rubric/lean/Nucleus — the rubric sorry-ban scanned nothing."
+            exit 1
+          fi
+          echo "scanning $FILES .lean file(s) under crates/nucleus-rubric/lean/Nucleus"
           if grep -rnE \
                '(:=[[:space:]]*by[[:space:]]+sorry|:=[[:space:]]*sorry|^[[:space:]]*sorry$|:=[[:space:]]*by[[:space:]]+admit|^[[:space:]]*admit$|native_decide|sorryAx)' \
                --include='*.lean' crates/nucleus-rubric/lean/Nucleus; then
             echo "ERROR: rubric Lean uses 'sorry'/'admit' (proof holes), 'native_decide', or 'sorryAx' (banned)."
             exit 1
           fi
-          echo "No sorry / admit / native_decide / sorryAx — rubric scoring proofs are complete and kernel-checked."
+          echo "No sorry / admit / native_decide / sorryAx across $FILES file(s) — rubric scoring proofs are complete and kernel-checked."
 
-      - name: Assert theorems are sorryAx-free (#print axioms)
-        working-directory: crates/nucleus-rubric/lean
-        run: |
-          # Ask the kernel which axioms each soundness theorem actually depends on.
-          # A `sorry` (or any hole) anywhere in a proof's dependency graph surfaces
-          # here as `sorryAx`, even if the source-level grep above missed it.
-          cat > PrintAxioms.lean <<'EOF'
-          import Nucleus.Rubric
-          open Nucleus.Rubric
-          #print axioms faithfulTotal_inert_under_non_rv
-          #print axioms ranksAtLeast_refl
-          #print axioms ranksAtLeast_trans
-          #print axioms ranksAtLeast_total
-          #print axioms faithfulTotal_mono_in_rv_grade
-          #print axioms dominates_strengthens_total
-          #print axioms scalarized_winner_undominated
-          EOF
-          # `lake env lean` type-checks against the already-built library.
-          AXIOMS="$(lake env lean PrintAxioms.lean)"
-          echo "$AXIOMS"
-          rm -f PrintAxioms.lean
-          if echo "$AXIOMS" | grep -q 'sorryAx'; then
-            echo "ERROR: a rubric theorem depends on 'sorryAx' (an unproven hole)."
-            exit 1
-          fi
-          echo "No theorem depends on sorryAx — proofs are kernel-complete."
+      - name: Per-theorem axiom audit (every declaration under Nucleus)
+        if: steps.relevance.outputs.relevant == 'true'
+        # Replaces the hand-listed `#print axioms` grep for `sorryAx` (#2567): the
+        # audit walks EVERY declaration the compiled oleans define, allows only
+        # propext / Classical.choice / Quot.sound, tolerates native_decide per
+        # theorem via crates/nucleus-rubric/lean/.axiom-audit-exceptions, guards a positive count
+        # against the sources, and ratchets top-level `axiom` declarations.
+        run: scripts/lean-axiom-audit.sh crates/nucleus-rubric/lean Nucleus
+      - name: The axiom audit goes red on axiom / admit / native_decide fixtures
+        if: steps.relevance.outputs.relevant == 'true'
+        run: scripts/lean-axiom-audit.sh crates/nucleus-rubric/lean --self-test
+      - name: Restore Rust dependencies for the replay tool
+        if: steps.relevance.outputs.relevant == 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          cache-shared-key: ci-spec
+          cache-save-if: 'false'
+          cache-on-failure: false
+
+      # Second kernel pass (#2592): leanchecker reads back every proven-tier .olean
+      # this job just built and replays its constants through the kernel again —
+      # --fresh (Init included, nothing trusted) on a Mathlib-free tier, from imports
+      # on a Mathlib one. Tier, modules and mode are derived from this workflow's
+      # Lean-action build, the lakefile and the lake manifest; a run that replays
+      # nothing is red, not green.
+      - name: leanchecker replays the proven tier (second kernel pass)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-replay --workflow .github/workflows/rubric-lean.yml
+      - name: The replay goes red on a forged proof term (and green on its sound twin)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-replay --self-test crates/nucleus-rubric/lean

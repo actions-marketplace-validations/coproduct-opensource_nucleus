@@ -1,0 +1,174 @@
+# Firecracker microVM host, run inside an Apple `container` with nested
+# virtualization (SPIKE, see docs/findings/microvm-host-apple-container.md).
+#
+# The container is the L1 Linux host that `nucleus-node --driver firecracker`
+# expects: Firecracker + jailer, the pinned guest kernel and rootfs, and the
+# node itself. It needs the L1 kernel from docker/Containerfile.l1-kernel
+# (the runtime's default kernel has no KVM):
+#
+#   cargo xtask microvm-host-release-context --out /tmp/nucleus-release-context
+#   container build -c 8 -m 12g -f /tmp/nucleus-release-context/Containerfile \
+#     -t nucleus-spike-microvm-host:dev /tmp/nucleus-release-context
+#   container run --virtualization --kernel <out>/linux_arm64/Image \
+#     --cap-add CAP_NET_ADMIN --cap-add CAP_SYS_ADMIN --cap-add CAP_SYS_PTRACE \
+#     -v nucleus-spike-srv:/srv nucleus-spike-microvm-host:dev
+#
+# The build context is staged, never the repository root: Apple Container 1.4.1
+# drops nested files from a directory `COPY` (#3206, and
+# docs/quickstart/apple-container.md). The staging writes this file, the
+# tracked workspace sources as one `nucleus-source.tar` that `ADD` unpacks, and
+# `kvm-probe.c`, all flat. `docker build` takes the same staged directory.
+#
+# Every download is pinned by digest, from the same constants `nucleus setup`
+# installs from:
+#   * Firecracker/jailer — nucleus_spec::vmm_version::PINNED (1.17.0)
+#   * guest kernel       — nucleus_spec::tier2_artifacts::KERNEL_AARCH64
+#   * guest rootfs       — Tier2Artifact::Rootfs at GUEST_RELEASE (2.7.0),
+#                          digest as the release API reports it
+#
+# The kernel is the release mirror KERNEL_AARCH64 names: the asset
+# nucleus-guest-kernel-2.6.0-aarch64.vmlinux, which v2.6.0 is the first
+# release to publish (`cargo xtask guest-kernel-mirror`). Its digest is the one
+# #3270 pinned for the upstream Firecracker CI URL, unchanged: the mirror is
+# the same bytes, so only where they come from moved. v2.7.0 republished the
+# same bytes as nucleus-guest-kernel-2.7.0-<arch>.vmlinux (byte-identical, same
+# digests); the pin stays on v2.6.0's mirror, the release that fetched them
+# from the upstream object, because the digest is the binding and moving the
+# URL would change nothing that is accepted.
+#
+# The release is GUEST_RELEASE and nothing else: microvm_host's tests derive
+# every nucleus release URL below from Tier2Artifact::asset_url(GUEST_RELEASE)
+# (and the kernel's from KERNEL_AARCH64) and red if one names another version.
+# The digests cannot be derived — they exist only once the tag has built the
+# assets — so a pin bump reds those tests until this file is moved with the
+# published digests (#3248 did it for 2.4.0, #3264 for 2.5.0, #3286 for
+# 2.6.0). This file's current digests are v2.7.0's, each checked against the
+# release API, its cosign bundle and its build-provenance attestation from
+# release.yml at refs/tags/v2.7.0.
+#
+# `NODE_SOURCE=release` (default) takes the GUEST_RELEASE 2.7.0 musl
+# nucleus-node and nucleus-mcp — the node/rootfs pairing `nucleus setup`
+# installs today. `NODE_SOURCE=source` builds both from this tree. Against the
+# 2.2.0 rootfs that node could not boot a pod (measured in the spike: no
+# `NUCLEUS_EGRESS_PROBE:` line, and a read-only rootfs died creating its
+# identity directory); 2.3.0 ships both fixes and 2.4.0 the stream opens a
+# source-built node requires (#3210), but a source-built node on the 2.7.0
+# rootfs has not been measured here, so the default stays the release.
+
+ARG NODE_SOURCE=release
+
+# ── nucleus-node + nucleus-mcp from this tree ─────────────────────────
+FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS node-source
+WORKDIR /build
+ADD nucleus-source.tar /build/
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --locked --release -p nucleus-node -p nucleus-mcp \
+    && mkdir -p /out \
+    && cp target/release/nucleus-node target/release/nucleus-mcp /out/ \
+    && strip /out/nucleus-node /out/nucleus-mcp
+
+# ── nucleus-node + nucleus-mcp from the pinned guest release ──────────
+FROM debian:bookworm-slim@sha256:74d56e3931e0d5a1dd51f8c8a2466d21de84a271cd3b5a733b803aa91abf4421 AS node-release
+ADD --checksum=sha256:f9ec9610025d00b27c5dd1e5c435db8e011269999e74d9b6bc2c06b83c634dcb \
+    https://github.com/coproduct-opensource/nucleus/releases/download/v2.7.0/nucleus-node-2.7.0-aarch64-unknown-linux-musl.tar.gz /tmp/node.tgz
+ADD --checksum=sha256:b9d0ba612b86fd69c7494aadfe252d1de4ba28c02fd257f577d4368dbf43238d \
+    https://github.com/coproduct-opensource/nucleus/releases/download/v2.7.0/nucleus-mcp-2.7.0-aarch64-unknown-linux-musl.tar.gz /tmp/mcp.tgz
+RUN mkdir -p /out /tmp/x && tar -xzf /tmp/node.tgz -C /tmp/x && tar -xzf /tmp/mcp.tgz -C /tmp/x \
+    && find /tmp/x -type f \( -name nucleus-node -o -name nucleus-mcp \) -exec cp {} /out/ \;
+
+FROM node-${NODE_SOURCE} AS node
+
+# ── nucleus-hostctl, always from this tree ────────────────────────────
+# The in-container probe (`probe`) and the MCP relay (`relay`) the CLI's
+# microVM host backend drives (crates/nucleus-cli/src/microvm_host/). No
+# release ships it yet, so it is built from source whatever NODE_SOURCE is.
+FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS hostctl
+WORKDIR /build
+ADD nucleus-source.tar /build/
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --locked --release -p nucleus-microvm-host --bin nucleus-hostctl \
+    && mkdir -p /out \
+    && cp target/release/nucleus-hostctl /out/ \
+    && strip /out/nucleus-hostctl
+
+# ── the in-container KVM probe (throwaway; PR2 moves it to nucleus-hostctl) ─
+FROM debian:bookworm-slim@sha256:74d56e3931e0d5a1dd51f8c8a2466d21de84a271cd3b5a733b803aa91abf4421 AS probe
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY kvm-probe.c /src/kvm-probe.c
+RUN gcc -O2 -Wall -Werror -o /kvm-probe /src/kvm-probe.c
+
+# ── Firecracker, jailer and the guest artifacts ───────────────────────
+FROM debian:bookworm-slim@sha256:74d56e3931e0d5a1dd51f8c8a2466d21de84a271cd3b5a733b803aa91abf4421 AS artifacts
+ADD --checksum=sha256:e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256 \
+    https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-aarch64.tgz /tmp/fc.tgz
+ADD --checksum=sha256:5699d939bd168c1fcc4aa8c217344f00b8cf2b7dffbf973af3d9440ce766a6bd \
+    https://github.com/coproduct-opensource/nucleus/releases/download/v2.6.0/nucleus-guest-kernel-2.6.0-aarch64.vmlinux /out/artifacts/vmlinux
+ADD --checksum=sha256:85beda0575d8d1c8095d5ab2b8cfb496b08a821ba04555cd6e0f5ff89a6db310 \
+    https://github.com/coproduct-opensource/nucleus/releases/download/v2.7.0/nucleus-rootfs-2.7.0-aarch64.ext4.gz /tmp/rootfs.ext4.gz
+# `ADD <url>` lays files down 0600. The jailed VMM (an unprivileged uid) could
+# open the kernel only because the node used to chown it into every jail, which
+# handed the shared artifact to the jail user (#3152). The node no longer chowns
+# a placed artifact and refuses an unreadable one at startup, so the shared
+# artifacts are root-owned 0444 here, as `nucleus setup` installs them.
+RUN mkdir -p /out/bin && tar -xzf /tmp/fc.tgz -C /tmp \
+    && cp /tmp/release-v1.17.0-aarch64/firecracker-v1.17.0-aarch64 /out/bin/firecracker \
+    && cp /tmp/release-v1.17.0-aarch64/jailer-v1.17.0-aarch64 /out/bin/jailer \
+    && gunzip -c /tmp/rootfs.ext4.gz > /out/artifacts/rootfs.ext4 \
+    && chmod 0444 /out/artifacts/vmlinux /out/artifacts/rootfs.ext4
+
+# ── the host ──────────────────────────────────────────────────────────
+FROM debian:bookworm-slim@sha256:74d56e3931e0d5a1dd51f8c8a2466d21de84a271cd3b5a733b803aa91abf4421
+
+# The same host packages the Lima template installs (scripts/lima/
+# nucleus-aarch64.yaml), plus curl/openssl so the spike harness can talk mTLS
+# to the node from inside the container.
+# Workspace seeds use mke2fs tar input, absent from bookworm's 1.47.0.
+# libarchive is loaded at runtime and is not a hard e2fsprogs dependency.
+RUN printf 'deb http://deb.debian.org/debian bookworm-backports main\n' > /etc/apt/sources.list.d/nucleus-backports.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl dnsmasq e2fsprogs=1.47.2-3~bpo12+1 libext2fs2=1.47.2-3~bpo12+1 libarchive13 iproute2 iptables openssl procps \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=artifacts /out/bin/ /usr/local/bin/
+COPY --from=artifacts /out/artifacts/ /var/lib/nucleus/artifacts/
+COPY --from=node /out/ /usr/local/bin/
+COPY --from=hostctl /out/nucleus-hostctl /usr/local/bin/nucleus-hostctl
+COPY --from=probe /kvm-probe /usr/local/bin/kvm-probe
+
+# Measure every installed input into the manifest `nucleus setup` and
+# `verify --tier2 --apple-host-config` read (#3207). This runs nucleus-hostctl
+# in the final stage, so an image without it, or without any of
+# microvm_host::RELEASE_HOST_BINARIES or the guest kernel and rootfs, fails
+# the build here instead of at `microvm-host up` (#3206). It also refuses a
+# guest kernel off the pin.
+RUN ["/usr/local/bin/nucleus-hostctl", "input-manifest", "--out", "/usr/share/nucleus/host-inputs.json"]
+
+# Mirrors nucleus-cli provision::node_env_body. /srv is meant to be a
+# container volume: it holds the jail AND the scratch images (the jailer
+# hard-links writable drives, so they must share a filesystem) and the node's
+# state (CA, pod records), so it survives a container restart.
+#
+# NUCLEUS_NODE_BROKER_ENFORCING puts `nucleus.host_spec=required` on the guest
+# command line: the guest runs the spec the host admitted and refuses the
+# pod.yaml baked into the rootfs (#3205). Every host recipe sets it; the
+# microvm_host tests red on one that does not.
+#
+# No shared secret is baked in: the node's API is mTLS-only (#3294), and the
+# node refuses to start with the retired proxy secrets (#2446 step 3).
+ENV NUCLEUS_NODE_LISTEN=0.0.0.0:8080 \
+    NUCLEUS_NODE_STATE_DIR=/srv/state \
+    NUCLEUS_NODE_DRIVER=firecracker \
+    NUCLEUS_NODE_BROKER_ENFORCING=true \
+    NUCLEUS_IDENTITY_WORKLOAD_API_SOCKET=/srv/state/wapi.sock \
+    NUCLEUS_FIRECRACKER_PATH=/usr/local/bin/firecracker \
+    NUCLEUS_JAILER_PATH=/usr/local/bin/jailer \
+    NUCLEUS_JAILER_CHROOT_BASE=/srv/jailer \
+    RUST_LOG=info
+
+EXPOSE 8080
+# Move PID 1 into a leaf before the jailer enables domain controllers. Future
+# children inherit the leaf; no other container/host process is moved.
+ENTRYPOINT ["/usr/local/bin/nucleus-hostctl", "run-node"]

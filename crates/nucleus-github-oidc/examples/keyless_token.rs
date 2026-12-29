@@ -13,28 +13,39 @@
 //!   cargo run -p nucleus-github-oidc --features token-exchange --example keyless_token
 //! ```
 
-use nucleus_github_oidc::token_exchange::{exchange_jwt_bearer, GRANT_JWT_BEARER};
+use nucleus_github_oidc::token_exchange::{GRANT_JWT_BEARER, exchange_jwt_bearer};
 
 #[tokio::main]
 async fn main() {
     // Workspace reqwest is rustls-no-provider; install a provider before building
     // a Client (never exercised against a mock, required at Client-build time).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = nucleus_tls_provider::ring_provider().install_default();
 
     let jwt = require_env("LLM_OIDC_JWT");
     let endpoint = require_env("LLM_OAUTH_TOKEN_URL");
     let audience = require_env("LLM_OAUTH_AUDIENCE");
     let grant = std::env::var("LLM_OAUTH_GRANT").unwrap_or_else(|_| GRANT_JWT_BEARER.to_string());
 
-    let client = reqwest::Client::new();
+    // Bounded timeouts and no redirects: a redirected POST re-sends the JWT.
+    let client = match nucleus_federation::default_client() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("keyless: could not build an HTTP client: {e}");
+            std::process::exit(1);
+        }
+    };
     match exchange_jwt_bearer(&client, &endpoint, &jwt, &audience, &grant).await {
         Ok(token) => {
-            eprintln!(
-                "keyless: exchanged an OIDC JWT for a Bearer (expires in {}s)",
-                token.expires_in
-            );
+            match token.expires_in() {
+                Some(s) => {
+                    eprintln!("keyless: exchanged an OIDC JWT for a Bearer (expires in {s}s)")
+                }
+                None => {
+                    eprintln!("keyless: exchanged an OIDC JWT for a Bearer (lifetime not stated)")
+                }
+            }
             // stdout carries ONLY the token, so `TOKEN=$(... example ...)` works.
-            println!("{}", token.bearer);
+            println!("{}", token.expose());
         }
         Err(err) => {
             // Fail-closed: no token on stdout, non-zero exit.

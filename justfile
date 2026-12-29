@@ -134,6 +134,27 @@ check:
     cargo fmt --all -- --check
     cargo clippy --all-targets --all-features -- -D warnings
 
+# Regenerate every formal-methods number the docs and ratchets publish from the
+# tree (Kani census, sorry holes, .kani-minimum-proofs, the divergence total),
+# then re-check. One command instead of a reconciliation commit per PR.
+census:
+    bash scripts/formal-numbers.sh --write
+
+# Everything CI reds in its first minute, locally in about one: gate scripts,
+# ratchets, the formal-methods census, actionlint on touched workflows, fmt,
+# and a per-feature check of the crates this branch touches (the class of red
+# that only shows without a feature). `just prepush-full` adds clippy, the
+# affected crates' tests, and the heavy gate scripts.
+prepush:
+    bash scripts/prepush.sh
+
+prepush-full:
+    bash scripts/prepush.sh --full
+
+# Install `just prepush` as the git pre-push hook (skip once with --no-verify).
+hooks:
+    @printf '#!/bin/sh\nexec bash scripts/prepush.sh\n' > .git/hooks/pre-push && chmod +x .git/hooks/pre-push && echo "pre-push hook installed"
+
 # CI-faithful preflight: `check` plus the Feature Matrix gate, under the SAME
 # env CI uses (actions-rust-lang/setup-rust-toolchain exports
 # RUSTFLAGS=-D warnings by default — a local run without it misses promoted
@@ -143,3 +164,83 @@ preflight: check
     RUSTFLAGS="-D warnings" cargo hack check --each-feature --no-dev-deps \
         -p portcullis -p portcullis-core -p nucleus-lineage -p nucleus-tool-proxy \
         -p nucleus-ifc -p nucleus-envelope -p nucleus-identity -p nucleus-creditworthiness
+
+# The pinned release rootfs and a current nucleus-node can drift: #2214
+# (2026-08-08) changed how the guest is approved, so a node newer than the
+# rootfs boots to a kernel panic. Building from source is the fix -- and it was
+# only ever a script path nobody could be expected to guess.
+#
+# Needs ext4 tooling, which macOS does not have. The script preflights and says
+# how to run it inside the Lima VM, instead of failing several minutes into a
+# build with `mke2fs: command not found`.
+
+# Build the guest rootfs from THIS checkout (fixes node/rootfs version skew).
+guest-rootfs *args:
+    bash scripts/firecracker/build-rootfs.sh {{args}}
+
+# Check the guest rootfs build prerequisites without building anything.
+guest-rootfs-check:
+    bash scripts/firecracker/build-rootfs.sh --verify
+
+# ── Formerly the Makefile ────────────────────────────────────────────────────
+# `make rootfs` is `just guest-rootfs` (the script detects the host arch), and
+# `make test` is `just test`.
+
+# Build all crates (debug).
+build:
+    cargo build --workspace
+
+# Build all crates (release).
+release:
+    cargo build --workspace --release
+
+# Run clippy lints.
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Format code.
+fmt:
+    cargo fmt --all
+
+# Check formatting.
+fmt-check:
+    cargo fmt --all -- --check
+
+# Build the Firecracker rootfs for ARM64 (run in the Lima VM).
+rootfs-aarch64:
+    bash scripts/firecracker/build-rootfs.sh --arch aarch64
+
+# Build the Firecracker rootfs for x86_64 (run in the Lima VM).
+rootfs-x86_64:
+    bash scripts/firecracker/build-rootfs.sh --arch x86_64
+
+# Cross-compile the Linux binaries (run on macOS).
+cross-build:
+    bash scripts/cross-build.sh
+
+# Flow-algebra demo: taint → block → receipt → compartment switch.
+flow-demo:
+    bash scripts/demo.sh
+
+# Clean build artifacts.
+clean:
+    cargo clean
+    rm -rf build/firecracker
+
+# Security audit of the dependency tree.
+audit:
+    cargo audit
+
+# cargo-deny checks.
+deny:
+    cargo deny check
+
+# OIDC crate gates (#54): vendor-neutrality + algorithm pin. Run before pushing
+# a PR that touches the OIDC crates so CI matches what you see.
+ci-oidc-gates:
+    bash ci/no-vendor-strings.sh crates/nucleus-oidc-provider crates/nucleus-oidc-core
+    bash ci/alg-pin-check.sh crates/nucleus-oidc-provider crates/nucleus-oidc-core
+
+# Generate API documentation.
+docs:
+    cargo doc --workspace --no-deps

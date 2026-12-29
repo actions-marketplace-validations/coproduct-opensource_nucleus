@@ -23,16 +23,17 @@ thiserror = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 sha2 = { workspace = true }
 hex = { workspace = true }
-
-# C2PA v2.3 manifest export — gated behind `c2pa` feature. Default-off so
-# the lean dep tree is preserved for callers who don't need EU AI Act
-# Article 50 interop. `rust_native_crypto` swaps OpenSSL for pure-Rust
-# signing to keep our supply chain consistent with the rest of nucleus.
-c2pa = { version = "0.90", default-features = false, features = ["rust_native_crypto"], optional = true }
+# RFC 8785 (JCS) for the payload binding's payload hash and metadata field —
+# the same canonicalization, and pin, nucleus-receipt signs with. Plain
+# `serde_json::to_vec` follows `serde_json/preserve_order`, which feature
+# unification turns on in some builds and not others.
+serde_json_canonicalizer = "0.4"
+# `jcs_inexact_integer`: the one decider for "this integer has no exact JCS
+# form" — the receipt refuses such a value on the same rule.
+nucleus-receipt = { path = "../nucleus-receipt" }
 
 [features]
 default = []
-c2pa = ["dep:c2pa"]
 
 [dev-dependencies]
 nucleus-lineage = { path = "../nucleus-lineage", features = ["insecure-local-issuer"] }

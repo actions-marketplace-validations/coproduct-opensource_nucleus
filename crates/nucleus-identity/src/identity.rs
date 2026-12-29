@@ -28,6 +28,58 @@
 use crate::{Error, Result};
 use std::fmt;
 
+/// The SPIFFE ID specification's bound on a whole ID, in bytes.
+pub(crate) const MAX_SPIFFE_ID_LEN: usize = 2048;
+
+/// The SPIFFE ID specification's bound on a trust domain, in bytes.
+pub(crate) const MAX_TRUST_DOMAIN_LEN: usize = 255;
+
+/// A trust domain as this taxonomy admits it: 1..=255 bytes of `[a-z0-9.-]`.
+///
+/// The SPIFFE grammar, lowercase only (an uppercase trust domain is refused,
+/// not folded), less `_`: every trust domain nucleus issues for is also a DNS
+/// name. No port, no userinfo, nothing else.
+pub(crate) fn validate_trust_domain(trust_domain: &str) -> Result<()> {
+    if trust_domain.is_empty() || trust_domain.len() > MAX_TRUST_DOMAIN_LEN {
+        return Err(Error::InvalidSpiffeUri(format!(
+            "trust domain must be 1..={MAX_TRUST_DOMAIN_LEN} bytes, got {}",
+            trust_domain.len()
+        )));
+    }
+    if !trust_domain
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return Err(Error::InvalidSpiffeUri(format!(
+            "invalid trust domain characters (only a-z, 0-9, '.', '-'): {trust_domain}"
+        )));
+    }
+    Ok(())
+}
+
+/// One SPIFFE path segment: non-empty `[A-Za-z0-9._-]`, never `.` or `..`.
+pub(crate) fn validate_spiffe_segment(segment: &str) -> Result<()> {
+    if segment.is_empty() {
+        return Err(Error::InvalidSpiffeUri(
+            "empty path segment (a doubled or trailing '/')".to_string(),
+        ));
+    }
+    if segment == "." || segment == ".." {
+        return Err(Error::InvalidSpiffeUri(format!(
+            "dot segment {segment:?}: SPIFFE IDs never contain '.' or '..'"
+        )));
+    }
+    if !segment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return Err(Error::InvalidSpiffeUri(format!(
+            "path segment {segment:?} has characters outside [A-Za-z0-9._-]"
+        )));
+    }
+    Ok(())
+}
+
 /// A SPIFFE identity representing a workload.
 ///
 /// Contains the trust domain, namespace, and service account that uniquely
@@ -61,6 +113,20 @@ impl Identity {
             .expect("invalid identity components")
     }
 
+    /// The identity a node's own certificate carries:
+    /// `spiffe://<trust_domain>/ns/system/sa/node`.
+    ///
+    /// Stated once, here, because two parties need it: the node mints its
+    /// certificate under it, and every client reaching the node accepts
+    /// exactly it (`node_tls`).
+    ///
+    /// # Errors
+    ///
+    /// When `trust_domain` is not a valid trust domain.
+    pub fn node(trust_domain: impl Into<String>) -> Result<Self> {
+        Self::try_new(trust_domain, "system", "node")
+    }
+
     /// Creates a new identity with validation, returning an error if invalid.
     ///
     /// # Arguments
@@ -84,18 +150,7 @@ impl Identity {
         let namespace = namespace.into();
         let service_account = service_account.into();
 
-        // Validate trust domain
-        if trust_domain.is_empty() {
-            return Err(Error::InvalidSpiffeUri("empty trust domain".to_string()));
-        }
-        if !trust_domain
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-        {
-            return Err(Error::InvalidSpiffeUri(format!(
-                "invalid trust domain characters: {trust_domain}"
-            )));
-        }
+        validate_trust_domain(&trust_domain)?;
 
         // Validate namespace
         if namespace.is_empty() {
@@ -209,63 +264,50 @@ impl Identity {
     ///
     /// Returns an error if the URI is malformed or doesn't follow the expected format.
     pub fn from_spiffe_uri(uri: &str) -> Result<Self> {
-        // Must start with spiffe://
+        // The one SPIFFE ID grammar (`docs/spiffe-taxonomy.md`): every spelling
+        // other than the canonical one is refused, never normalised, so no two
+        // URIs can name one `Identity`.
+        if uri.len() > MAX_SPIFFE_ID_LEN {
+            return Err(Error::InvalidSpiffeUri(format!(
+                "SPIFFE ID is {} bytes; at most {MAX_SPIFFE_ID_LEN} allowed",
+                uri.len()
+            )));
+        }
         let path = uri
             .strip_prefix("spiffe://")
             .ok_or_else(|| Error::InvalidSpiffeUri("must start with spiffe://".to_string()))?;
 
-        // Split trust domain from path
         let (trust_domain, workload_path) = path
             .split_once('/')
             .ok_or_else(|| Error::InvalidSpiffeUri("missing workload path".to_string()))?;
+        validate_trust_domain(trust_domain)?;
 
-        if trust_domain.is_empty() {
-            return Err(Error::InvalidSpiffeUri("empty trust domain".to_string()));
-        }
-
-        // Validate trust domain (no special chars except hyphen and dot)
-        if !trust_domain
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-        {
-            return Err(Error::InvalidSpiffeUri(format!(
-                "invalid trust domain: {trust_domain}"
-            )));
-        }
-
-        // Parse workload path: ns/<namespace>/sa/<service-account>
         let parts: Vec<&str> = workload_path.split('/').collect();
+        for part in &parts {
+            validate_spiffe_segment(part)?;
+        }
 
-        if parts.len() >= 4 && parts[0] == "ns" && parts[2] == "sa" {
-            let namespace = parts[1];
-            let service_account = parts[3..].join("/"); // Allow slashes in SA name
-
-            if namespace.is_empty() {
-                return Err(Error::InvalidSpiffeUri("empty namespace".to_string()));
-            }
-            if service_account.is_empty() {
-                return Err(Error::InvalidSpiffeUri("empty service account".to_string()));
-            }
-
-            Ok(Self {
-                trust_domain: trust_domain.to_string(),
-                namespace: namespace.to_string(),
-                service_account,
-            })
-        } else {
-            // Try alternative format: just a path identifier
-            // spiffe://trust-domain/workload-id
-            if parts.len() == 1 && !parts[0].is_empty() {
+        // `ns/<namespace>/sa/<account>[/<segment>...]`: segments below the
+        // account belong to it (a CI identity's `owner/repo/refs/<ref>`, a
+        // lineage `/call/...`). Any other shape is not a workload identity
+        // here, and is refused rather than given a namespace: an `Identity`
+        // is a function of exactly one URI.
+        match parts.as_slice() {
+            ["ns", namespace, "sa", account, below @ ..] => {
+                let mut service_account = (*account).to_string();
+                for segment in below {
+                    service_account.push('/');
+                    service_account.push_str(segment);
+                }
                 Ok(Self {
                     trust_domain: trust_domain.to_string(),
-                    namespace: "default".to_string(),
-                    service_account: parts[0].to_string(),
+                    namespace: (*namespace).to_string(),
+                    service_account,
                 })
-            } else {
-                Err(Error::InvalidSpiffeUri(format!(
-                    "unexpected path format: {workload_path}"
-                )))
             }
+            _ => Err(Error::InvalidSpiffeUri(format!(
+                "not a workload identity: the path must be ns/<namespace>/sa/<account>, got {workload_path:?}"
+            ))),
         }
     }
 
@@ -297,65 +339,55 @@ impl Identity {
         self.trust_domain == trust_domain
     }
 
-    /// Convert this SPIFFE identity to a `did:web` identifier.
+    /// Convert the complete SPIFFE identity to a path-based `did:web`.
     ///
-    /// The mapping is deterministic and injective: the service account becomes
-    /// the subdomain of the trust domain.
-    ///
-    /// ```text
-    /// spiffe://groundtruth.dev/ns/apps/sa/music-app  →  did:web:music-app.groundtruth.dev
-    /// ```
-    ///
-    /// # Example
+    /// Namespace and every service-account segment remain distinct. Dots in
+    /// an account are path characters, never trust-domain separators.
     ///
     /// ```
     /// use nucleus_identity::Identity;
-    ///
     /// let id = Identity::new("groundtruth.dev", "apps", "music-app");
-    /// assert_eq!(id.to_did_web(), "did:web:music-app.groundtruth.dev");
+    /// assert_eq!(id.to_did_web(), "did:web:groundtruth.dev:ns:apps:sa:music-app");
     /// ```
     pub fn to_did_web(&self) -> String {
-        format!("did:web:{}.{}", self.service_account, self.trust_domain)
+        format!(
+            "did:web:{}:ns:{}:sa:{}",
+            self.trust_domain,
+            self.namespace,
+            self.service_account.replace('/', ":")
+        )
     }
 
-    /// Parse a `did:web` identifier back to a SPIFFE identity.
+    /// Parse the canonical path-based DID and require the expected namespace.
     ///
-    /// The first subdomain label is the service account, the remainder
-    /// is the trust domain.
-    ///
-    /// ```text
-    /// did:web:music-app.groundtruth.dev  →  spiffe://groundtruth.dev/ns/{namespace}/sa/music-app
-    /// ```
-    ///
-    /// # Arguments
-    ///
-    /// * `did` - The `did:web` identifier to parse.
-    /// * `namespace` - The SPIFFE namespace (cannot be inferred from the DID).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the DID doesn't start with `did:web:` or has
-    /// no subdomain separator.
+    /// The former subdomain mapping discarded the namespace and is refused:
+    /// guessing it from caller input would retain the identity collision.
+    /// This parses an identifier only; it does not authenticate a DID document.
     pub fn from_did_web(did: &str, namespace: &str) -> Result<Self> {
-        let method_specific = did
+        let value = did
             .strip_prefix("did:web:")
             .ok_or_else(|| Error::InvalidSpiffeUri("DID must start with did:web:".into()))?;
-
-        let dot_pos = method_specific.find('.').ok_or_else(|| {
-            Error::InvalidSpiffeUri("did:web must have subdomain.domain format".into())
-        })?;
-
-        let app_name = &method_specific[..dot_pos];
-        let trust_domain = &method_specific[dot_pos + 1..];
-
-        if app_name.is_empty() {
-            return Err(Error::InvalidSpiffeUri("empty subdomain in did:web".into()));
+        let parts: Vec<_> = value.split(':').collect();
+        let [domain, "ns", embedded_namespace, "sa", account @ ..] = parts.as_slice() else {
+            return Err(Error::InvalidSpiffeUri(
+                "expected did:web:<domain>:ns:<namespace>:sa:<account>".into(),
+            ));
+        };
+        if *embedded_namespace != namespace {
+            return Err(Error::InvalidSpiffeUri(
+                "DID namespace does not match expected namespace".into(),
+            ));
         }
-        if trust_domain.is_empty() {
-            return Err(Error::InvalidSpiffeUri("empty domain in did:web".into()));
+        let identity = Self::from_spiffe_uri(&format!(
+            "spiffe://{domain}/ns/{embedded_namespace}/sa/{}",
+            account.join("/")
+        ))?;
+        if identity.to_did_web() != did {
+            return Err(Error::InvalidSpiffeUri(
+                "noncanonical did:web identity".into(),
+            ));
         }
-
-        Self::try_new(trust_domain, namespace, app_name)
+        Ok(identity)
     }
 }
 
@@ -423,11 +455,47 @@ mod tests {
     }
 
     #[test]
-    fn test_from_spiffe_uri_simple_path() {
-        let id = Identity::from_spiffe_uri("spiffe://nucleus.local/my-workload").unwrap();
-        assert_eq!(id.trust_domain(), "nucleus.local");
-        assert_eq!(id.namespace(), "default");
-        assert_eq!(id.service_account(), "my-workload");
+    fn a_path_that_is_not_ns_sa_is_refused() {
+        // One Identity per URI: a path of another shape is not given a
+        // namespace it does not spell.
+        for uri in [
+            "spiffe://nucleus.local/my-workload",
+            "spiffe://nucleus.local/workload/my-service",
+            "spiffe://nucleus.local/ns/default",
+            "spiffe://nucleus.local/ns/default/sa",
+        ] {
+            assert!(Identity::from_spiffe_uri(uri).is_err(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn non_canonical_spellings_are_refused() {
+        for uri in [
+            "spiffe://Nucleus.local/ns/default/sa/x",
+            "SPIFFE://nucleus.local/ns/default/sa/x",
+            "spiffe://nucleus.local:443/ns/default/sa/x",
+            "spiffe://u@nucleus.local/ns/default/sa/x",
+            "spiffe://nucleus.local/ns/default/sa/x/",
+            "spiffe://nucleus.local/ns/default/sa//x",
+            "spiffe://nucleus.local/ns/default/sa/x/../y",
+            "spiffe://nucleus.local/ns/./sa/x",
+            "spiffe://nucleus.local/ns/default/sa/x%2Fy",
+            "spiffe://nucleus.local/ns/default/sa/x?q",
+            "spiffe://nucleus.local/ns/default/sa/x#f",
+            "spiffe://nucleus.local/ns/default/sa/x;p",
+            "spiffe://nucleus.local/ns/default/sa/x\0",
+            "spiffe://nucleus.local/ns/default/sa/\u{0445}",
+        ] {
+            assert!(Identity::from_spiffe_uri(uri).is_err(), "{uri:?}");
+        }
+        // Segments below the account are the account's.
+        let id =
+            Identity::from_spiffe_uri("spiffe://nucleus.local/ns/github/sa/o/r/refs/x").unwrap();
+        assert_eq!(id.service_account(), "o/r/refs/x");
+        assert_eq!(
+            id.to_spiffe_uri(),
+            "spiffe://nucleus.local/ns/github/sa/o/r/refs/x"
+        );
     }
 
     #[test]
@@ -517,7 +585,10 @@ mod tests {
     #[test]
     fn test_to_did_web() {
         let id = Identity::new("groundtruth.dev", "apps", "music-app");
-        assert_eq!(id.to_did_web(), "did:web:music-app.groundtruth.dev");
+        assert_eq!(
+            id.to_did_web(),
+            "did:web:groundtruth.dev:ns:apps:sa:music-app"
+        );
     }
 
     #[test]
@@ -525,13 +596,14 @@ mod tests {
         let id = Identity::new("cluster-1.nucleus.example.com", "prod", "api-server");
         assert_eq!(
             id.to_did_web(),
-            "did:web:api-server.cluster-1.nucleus.example.com"
+            "did:web:cluster-1.nucleus.example.com:ns:prod:sa:api-server"
         );
     }
 
     #[test]
     fn test_from_did_web() {
-        let id = Identity::from_did_web("did:web:music-app.groundtruth.dev", "apps").unwrap();
+        let id =
+            Identity::from_did_web("did:web:groundtruth.dev:ns:apps:sa:music-app", "apps").unwrap();
         assert_eq!(id.trust_domain(), "groundtruth.dev");
         assert_eq!(id.namespace(), "apps");
         assert_eq!(id.service_account(), "music-app");
@@ -539,8 +611,11 @@ mod tests {
 
     #[test]
     fn test_from_did_web_complex_domain() {
-        let id = Identity::from_did_web("did:web:api-server.cluster-1.nucleus.example.com", "prod")
-            .unwrap();
+        let id = Identity::from_did_web(
+            "did:web:cluster-1.nucleus.example.com:ns:prod:sa:api-server",
+            "prod",
+        )
+        .unwrap();
         assert_eq!(id.trust_domain(), "cluster-1.nucleus.example.com");
         assert_eq!(id.service_account(), "api-server");
     }
@@ -551,6 +626,35 @@ mod tests {
         let did = original.to_did_web();
         let parsed = Identity::from_did_web(&did, "apps").unwrap();
         assert_eq!(original, parsed);
+    }
+
+    #[test]
+    fn did_web_preserves_namespace_and_account_segments() {
+        let ids = [
+            Identity::new("example.com", "a", "worker"),
+            Identity::new("example.com", "b", "worker"),
+            Identity::new("example.com", "a", "worker.team"),
+            Identity::new("team.example.com", "a", "worker"),
+            Identity::from_spiffe_uri("spiffe://example.com/ns/a/sa/owner/repo/refs/main").unwrap(),
+        ];
+        let dids: std::collections::HashSet<_> = ids.iter().map(Identity::to_did_web).collect();
+        assert_eq!(dids.len(), ids.len());
+        for id in ids {
+            let did = id.to_did_web();
+            assert!(!did.contains('/'));
+            assert_eq!(Identity::from_did_web(&did, id.namespace()).unwrap(), id);
+            assert!(Identity::from_did_web(&did, "other").is_err());
+        }
+        for invalid in [
+            "did:web:worker.example.com",
+            "did:web:example.com:ns:a:sa:",
+            "did:web:example.com:ns:a:sa:owner::repo",
+            "did:web:example.com:ns:a:sa:..",
+            "did:web:example.com:ns:a:sa:owner%2Frepo",
+            "did:web:example.com:ns:a:sa:owner/repo",
+        ] {
+            assert!(Identity::from_did_web(invalid, "a").is_err(), "{invalid}");
+        }
     }
 
     #[test]

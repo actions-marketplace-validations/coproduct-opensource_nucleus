@@ -62,6 +62,10 @@ pub struct Config {
     /// Time settings
     #[serde(default)]
     pub time: TimeConfig,
+
+    /// The agent `run` and `shell` launch. No default (see `crate::agent`).
+    #[serde(default)]
+    pub agent: crate::agent::AgentConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -161,6 +165,9 @@ fn default_true() -> bool {
 /// nucleus-node configuration
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
+    /// Default Apple host configuration; explicit connection flags override it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_host_config: Option<PathBuf>,
     /// nucleus-node HTTP endpoint
     #[serde(default = "default_node_url")]
     pub url: String,
@@ -177,6 +184,7 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            apple_host_config: None,
             url: default_node_url(),
             grpc_url: None,
             actor: default_actor(),
@@ -185,8 +193,11 @@ impl Default for NodeConfig {
 }
 
 fn default_node_url() -> String {
-    "http://127.0.0.1:8080".to_string()
+    // https:// since Move B: the node's HTTP listener requires mTLS
+    // unconditionally, with no plaintext/HMAC fallback left.
+    DEFAULT_NODE_URL.to_string()
 }
+pub(crate) const DEFAULT_NODE_URL: &str = "https://127.0.0.1:8080";
 fn default_actor() -> String {
     "nucleus-cli".to_string()
 }
@@ -224,7 +235,13 @@ impl Default for FirecrackerConfig {
         Self {
             kernel_path: default_kernel_path(),
             rootfs_path: default_rootfs_path(),
-            scratch_path: Some(default_scratch_path()),
+            // None, not "scratch.ext4". `nucleus setup` installs only vmlinux
+            // and rootfs.ext4 into the artifacts dir, and nothing in the CLI
+            // reads this value -- `scratch_path()` has no callers. Naming a
+            // file that is never created and never used sent a user hunting for
+            // a scratch disk to explain why a read-only pod would not boot
+            // (#2373); the real cause was the SVID write path, now on tmpfs.
+            scratch_path: None,
             vsock_cid: default_vsock_cid(),
             vsock_port: default_vsock_port(),
             rootfs_read_only: true,
@@ -237,9 +254,6 @@ fn default_kernel_path() -> String {
 }
 fn default_rootfs_path() -> String {
     "rootfs.ext4".to_string()
-}
-fn default_scratch_path() -> String {
-    "scratch.ext4".to_string()
 }
 fn default_vsock_cid() -> u32 {
     3
@@ -279,13 +293,28 @@ impl Config {
         }
 
         let content = std::fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&content)?;
+        let mut config: Config = toml::from_str(&content)?;
+        if let Some(host) = &mut config.node.apple_host_config {
+            if host.is_relative() {
+                *host = std::path::absolute(path)?
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(&*host);
+            }
+        }
         Ok(config)
     }
 
     /// Get the artifacts directory path
     pub fn artifacts_dir() -> Result<PathBuf> {
         Ok(nucleus_dir()?.join("artifacts"))
+    }
+
+    /// Where this CLI's own mTLS identity lives once `nucleus setup` has
+    /// provisioned it — this CLI's client cert/key and the node's trust
+    /// bundle. See `provision::provision_mtls_identity`.
+    pub fn identity_dir() -> Result<PathBuf> {
+        Ok(nucleus_dir()?.join("identity"))
     }
 
     /// Get absolute path to kernel
@@ -332,6 +361,17 @@ pub fn show(config_path: &str) -> Result<()> {
     println!("  use_keychain = {}", config.auth.use_keychain);
     println!();
 
+    println!("[agent]");
+    if config.agent.command.is_empty() {
+        println!("  # command = [\"PROGRAM\", \"ARG\"]  (not set: run/shell need --agent)");
+    } else {
+        println!(
+            "  command = {}",
+            serde_json::to_string(&config.agent.command)?
+        );
+    }
+    println!();
+
     println!("[vm]");
     println!("  name = \"{}\"", config.vm.name);
     println!("  auto_start = {}", config.vm.auto_start);
@@ -341,6 +381,9 @@ pub fn show(config_path: &str) -> Result<()> {
     println!();
 
     println!("[node]");
+    if let Some(host) = &config.node.apple_host_config {
+        println!("  apple_host_config = {}", serde_json::to_string(host)?);
+    }
     println!("  url = \"{}\"", config.node.url);
     if let Some(grpc) = &config.node.grpc_url {
         println!("  grpc_url = \"{}\"", grpc);
@@ -376,6 +419,64 @@ pub fn show(config_path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn saved_host_path_resolves_beside_the_global_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "[node]\napple_host_config = 'host.json'\n").unwrap();
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            config.node.apple_host_config,
+            Some(temp.path().join("host.json"))
+        );
+        assert_eq!(config.node.url, super::DEFAULT_NODE_URL);
+        assert!(!temp.path().join("host.json").exists());
+        let old: Config = toml::from_str("[node]\nurl = 'https://old.example:8080'\n").unwrap();
+        assert!(old.node.apple_host_config.is_none());
+        assert_eq!(old.node.url, "https://old.example:8080");
+    }
+
+    /// Every artifact the default config NAMES must be one `nucleus setup`
+    /// actually installs.
+    ///
+    /// The default used to name `scratch.ext4`, which setup never creates and
+    /// no code reads. A user debugging why a `read_only: true` pod would not
+    /// boot found that line and reasonably concluded a missing scratch disk was
+    /// the cause (#2373). It was not — the SVID write path was — but the config
+    /// had pointed at a file that does not exist.
+    #[test]
+    fn the_default_config_names_only_artifacts_setup_installs() {
+        // What provision::install_tier2_artifacts puts in the artifacts dir.
+        const INSTALLED: &[&str] = &["vmlinux", "rootfs.ext4"];
+        let fc = FirecrackerConfig::default();
+
+        let mut named = vec![fc.kernel_path.clone(), fc.rootfs_path.clone()];
+        named.extend(fc.scratch_path.clone());
+
+        for path in &named {
+            assert!(
+                INSTALLED.contains(&path.as_str()),
+                "default config names {path:?}, which `nucleus setup` does not install"
+            );
+        }
+
+        // Non-vacuity: the check must reject the value that caused the confusion,
+        // or it would pass for any string.
+        assert!(
+            !INSTALLED.contains(&"scratch.ext4"),
+            "this test proves nothing if scratch.ext4 counts as installed"
+        );
+    }
+
+    /// The read-only default is deliberate and must stay true: it is the whole
+    /// security posture the config advertises as "recommended", and #2373 was
+    /// fixed by making it WORK (SVID on tmpfs), not by weakening it.
+    #[test]
+    fn the_rootfs_read_only_default_stays_on() {
+        assert!(FirecrackerConfig::default().rootfs_read_only);
+    }
+
     use super::*;
 
     /// The defect this pins: `setup` wrote `~/Library/Application
@@ -391,6 +492,72 @@ mod tests {
             from_arg, from_code,
             "the --config default and default_config_path() disagree; \
              one of them is the file nobody reads"
+        );
+    }
+
+    /// `nucleus_dir()` exists because `dirs::config_dir()` is
+    /// `~/Library/Application Support` on macOS while every nucleus path is
+    /// `~/.config/nucleus`. That drift has now been found twice: in `main.rs`
+    /// (2026-07-29, recorded in `nucleus_dir()`'s own doc comment) and in
+    /// `doctor::check_config` (#2734), which reported "not found" about a file
+    /// `setup` had just written. The first fix added
+    /// `the_cli_default_and_setups_output_are_the_same_file`, but that pins two
+    /// named constants against each other — it cannot see a third caller
+    /// resolving the path its own way, which is exactly how doctor drifted.
+    ///
+    /// So pin the property that actually failed: nothing in this crate resolves
+    /// a nucleus path through `dirs::config_dir()`.
+    ///
+    /// `keychain.rs` is the one allowed file, and deliberately named rather
+    /// than pattern-matched:
+    ///
+    /// * `secret_file_path` is `#[cfg(not(target_os = "macos"))]` — it only
+    ///   compiles where the two resolvers agree.
+    /// * `MetadataStore::metadata_path` is NOT cfg-gated, so on macOS the
+    ///   rotation metadata does live outside `nucleus_dir()`. It is
+    ///   self-consistent (the same function reads and writes it) so nothing
+    ///   misreports today, but it is a real divergence from this module's
+    ///   "one directory on every platform" claim. Moving it would relocate an
+    ///   existing file on a platform CI does not walk, so it is left alone
+    ///   here and called out rather than quietly covered by this test.
+    #[test]
+    fn no_nucleus_path_is_resolved_through_dirs_config_dir() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut scanned = 0usize;
+        for entry in std::fs::read_dir(&src).expect("src/ is readable") {
+            let path = entry.expect("readable entry").path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            scanned += 1;
+            if name == "keychain.rs" || name == "config.rs" {
+                continue;
+            }
+            let body = std::fs::read_to_string(&path).expect("readable source");
+            for (i, line) in body.lines().enumerate() {
+                // Skip prose: every mention in this crate's comments is an
+                // explanation of why NOT to call it.
+                let code = line.trim_start();
+                if code.starts_with("//") || code.starts_with("///") {
+                    continue;
+                }
+                if code.contains("dirs::config_dir()") {
+                    offenders.push(format!("{name}:{}", i + 1));
+                }
+            }
+        }
+        // Non-vacuity: a test that scanned nothing would pass silently.
+        assert!(
+            scanned > 10,
+            "only {scanned} sources scanned — the sweep is not reading the crate"
+        );
+        assert!(
+            offenders.is_empty(),
+            "these resolve a nucleus path through dirs::config_dir(), which is \
+             ~/Library/Application Support on macOS and so is not the directory \
+             the rest of the CLI uses — call config::nucleus_dir() instead: {offenders:?}"
         );
     }
 

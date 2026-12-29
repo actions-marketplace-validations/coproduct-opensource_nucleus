@@ -32,13 +32,31 @@
 
 use crate::certificate::{TrustBundle, WorkloadCertificate};
 use crate::{Error, Result};
+use nucleus_tls_provider::ring_provider;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::default_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use std::sync::Arc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+/// Builds a rustls root store from a trust bundle's roots.
+///
+/// Shared by [`TlsServerConfig::build`] and [`TlsClientConfig::build`], and
+/// exported so a caller that needs a raw verifier built from primitives
+/// (e.g. tonic's `Endpoint::tls_config_with_verifier`, which has no public
+/// hook for a pre-built `ClientConfig`) can construct a
+/// [`SpiffeServerCertVerifier`] without duplicating this conversion.
+pub fn root_store_from_trust_bundle(trust_bundle: &TrustBundle) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for root in trust_bundle.roots() {
+        let cert_der = root.der();
+        roots
+            .add(CertificateDer::from(cert_der.to_vec()))
+            .map_err(|e| Error::Certificate(format!("failed to add root cert: {}", e)))?;
+    }
+    Ok(roots)
+}
 
 /// Builder for TLS server configuration.
 ///
@@ -71,21 +89,10 @@ impl TlsServerConfig {
     /// - Uses the server's workload certificate
     pub fn build(self) -> Result<ServerConfig> {
         // Install ring as the crypto provider
-        let _ = default_provider().install_default();
+        let _ = ring_provider().install_default();
 
-        // Build root cert store from trust bundle
-        let mut roots = RootCertStore::empty();
-        for root in self.trust_bundle.roots() {
-            let cert_der = root.der();
-            roots
-                .add(CertificateDer::from(cert_der.to_vec()))
-                .map_err(|e| Error::Certificate(format!("failed to add root cert: {}", e)))?;
-        }
-
-        // Create client verifier that requires client certs
-        let client_verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|e| Error::Certificate(format!("failed to build client verifier: {}", e)))?;
+        // Require client certs, and admit each one's launch at the handshake.
+        let client_verifier = LaunchCheckingClientVerifier::new(&self.trust_bundle)?;
 
         // Parse server certificate chain
         let cert_chain = parse_cert_chain(&self.server_cert.chain_pem())?;
@@ -104,6 +111,179 @@ impl TlsServerConfig {
     pub fn build_acceptor(self) -> Result<TlsAcceptor> {
         let config = self.build()?;
         Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    /// Like [`Self::build`], but the server certificate is resolved per handshake
+    /// from `resolver` instead of being baked into the config.
+    ///
+    /// `build` uses `with_single_cert`, which copies the certificate into the
+    /// `ServerConfig` once. A long-lived listener built that way keeps presenting
+    /// that copy for the life of the process, so a certificate with a TTL shorter
+    /// than the process outlives its own validity and every client then fails the
+    /// handshake against an expired peer (#2722). Resolving per handshake means a
+    /// rotation is picked up by the very next connection, with no acceptor rebuild
+    /// and no disturbance to connections already established.
+    pub fn build_with_resolver(
+        self,
+        resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+    ) -> Result<ServerConfig> {
+        let _ = ring_provider().install_default();
+        let client_verifier = LaunchCheckingClientVerifier::new(&self.trust_bundle)?;
+        Ok(ServerConfig::builder()
+            .with_client_cert_verifier(client_verifier)
+            .with_cert_resolver(resolver))
+    }
+}
+
+/// The client-certificate verifier of every mTLS acceptor [`TlsServerConfig`]
+/// builds: the chain to the trust bundle, then the peer's launch
+/// ([`crate::admit_peer_launch`], ADR 0016 D4), both inside the handshake.
+///
+/// # Why at the handshake
+///
+/// A per-request check runs after the connection exists and after routing, and
+/// puts one decider in each router (D4's runner-up). Here a peer whose launch
+/// does not verify never completes the handshake, so no route of any listener
+/// built through [`TlsServerConfig`] sees it: an eval-cell SVID with no verified
+/// launch, a standard SVID whose launch does not verify, or a leaf whose launch
+/// statements cannot be read. A leaf that states no launch (a node, an
+/// operator) is admitted, as the chain alone admitted it before.
+///
+/// The census `nucleus-node/src/acceptor_census_tests.rs` holds every acceptor in the workspace
+/// to this verifier, or to a named exception.
+#[derive(Debug)]
+pub struct LaunchCheckingClientVerifier {
+    chain: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    trust_bundle: TrustBundle,
+}
+
+impl LaunchCheckingClientVerifier {
+    /// The verifier for clients issued under `trust_bundle`.
+    ///
+    /// # Errors
+    ///
+    /// A root in the bundle does not load, or rustls refuses the verifier.
+    pub fn new(trust_bundle: &TrustBundle) -> Result<Arc<Self>> {
+        let roots = root_store_from_trust_bundle(trust_bundle)?;
+        let chain = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|e| Error::Certificate(format!("failed to build client verifier: {}", e)))?;
+        Ok(Arc::new(Self {
+            chain,
+            trust_bundle: trust_bundle.clone(),
+        }))
+    }
+}
+
+impl rustls::server::danger::ClientCertVerifier for LaunchCheckingClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.chain.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.chain.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.chain.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> std::result::Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let verified = self
+            .chain
+            .verify_client_cert(end_entity, intermediates, now)?;
+        let intermediates: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
+        crate::admit_peer_launch(end_entity.as_ref(), &intermediates, &self.trust_bundle)
+            .map_err(|e| rustls::Error::General(format!("peer launch refused: {e}")))?;
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.chain.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.chain.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.chain.supported_verify_schemes()
+    }
+}
+
+/// A server certificate that can be replaced while the listener is running.
+///
+/// Implements [`rustls::server::ResolvesServerCert`], so rustls asks it for the
+/// certificate on every handshake rather than holding one from startup. Swapping
+/// the stored key is therefore all a rotation needs — see
+/// [`TlsServerConfig::build_with_resolver`] for why that matters.
+///
+/// The lock is only ever held long enough to clone an `Arc`, never across a
+/// handshake or any await.
+#[derive(Debug)]
+pub struct RotatingServerCert {
+    current: std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl RotatingServerCert {
+    /// Builds a resolver that starts out serving `cert`.
+    pub fn new(cert: &WorkloadCertificate) -> Result<Self> {
+        Ok(Self {
+            current: std::sync::RwLock::new(Self::certified_key(cert)?),
+        })
+    }
+
+    /// Serves `cert` from the next handshake onward.
+    ///
+    /// Existing connections keep the certificate they negotiated with, which is
+    /// what makes this safe to call under load: TLS binds the certificate at
+    /// handshake time, so replacing it cannot disturb a session in progress.
+    pub fn replace(&self, cert: &WorkloadCertificate) -> Result<()> {
+        let key = Self::certified_key(cert)?;
+        let mut slot = self
+            .current
+            .write()
+            .map_err(|_| Error::Certificate("rotating certificate lock poisoned".to_string()))?;
+        *slot = key;
+        Ok(())
+    }
+
+    fn certified_key(cert: &WorkloadCertificate) -> Result<Arc<rustls::sign::CertifiedKey>> {
+        let chain = parse_cert_chain(&cert.chain_pem())?;
+        let key = parse_private_key(cert.private_key_pem())?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|e| Error::Certificate(format!("unsupported private key: {}", e)))?;
+        Ok(Arc::new(rustls::sign::CertifiedKey::new(
+            chain,
+            signing_key,
+        )))
+    }
+}
+
+impl rustls::server::ResolvesServerCert for RotatingServerCert {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        // A poisoned lock here would mean a panic while rotating. Failing the
+        // handshake is the right direction: serving is not more important than
+        // serving something known-good.
+        Some(self.current.read().ok()?.clone())
     }
 }
 
@@ -148,16 +328,9 @@ impl TlsClientConfig {
     /// - Validates server certs against the trust bundle
     pub fn build(self) -> Result<ClientConfig> {
         // Install ring as the crypto provider
-        let _ = default_provider().install_default();
+        let _ = ring_provider().install_default();
 
-        // Build root cert store from trust bundle
-        let mut roots = RootCertStore::empty();
-        for root in self.trust_bundle.roots() {
-            let cert_der = root.der();
-            roots
-                .add(CertificateDer::from(cert_der.to_vec()))
-                .map_err(|e| Error::Certificate(format!("failed to add root cert: {}", e)))?;
-        }
+        let roots = root_store_from_trust_bundle(&self.trust_bundle)?;
 
         // Parse client certificate chain
         let cert_chain = parse_cert_chain(&self.client_cert.chain_pem())?;
@@ -211,47 +384,41 @@ pub fn server_name_from_trust_domain(trust_domain: &str) -> Result<ServerName<'s
 ///
 /// This enables mTLS between workloads using SPIFFE identities without requiring
 /// DNS infrastructure or certificate authority support for DNS name validation.
+///
+/// Public (not just used internally by [`TlsClientConfig`]) so callers that
+/// need a raw `rustls`/`tokio-rustls` `ServerCertVerifier` — e.g. tonic's
+/// `Endpoint::tls_config_with_verifier`, which has no way to accept a
+/// pre-built `TlsClientConfig` — can build one from these same primitives
+/// instead of reimplementing SPIFFE verification. Two divergent verifiers is
+/// the defect this whole identity layer exists to avoid.
 #[derive(Debug)]
-struct SpiffeServerCertVerifier {
+pub struct SpiffeServerCertVerifier {
     roots: Arc<RootCertStore>,
     trust_domain: String,
 }
 
 impl SpiffeServerCertVerifier {
-    fn new(roots: Arc<RootCertStore>, trust_domain: String) -> Self {
+    pub fn new(roots: Arc<RootCertStore>, trust_domain: String) -> Self {
         Self {
             roots,
             trust_domain,
         }
     }
 
-    /// Extracts SPIFFE URI from certificate's Subject Alternative Name extension.
+    /// Extracts the SPIFFE URI from an SVID, if it is in the expected trust
+    /// domain.
     ///
-    /// Returns the first SPIFFE URI found that matches the expected trust domain prefix,
-    /// or None if no matching URI is found.
+    /// Two rules, kept apart on purpose. `spiffe_uri_from_svid` decides whether
+    /// this is a well-formed SVID at all — exactly one URI SAN, not a CA, no
+    /// signing key usage. The trust-domain prefix is then a policy question
+    /// about whether we accept *this* SVID. The local SAN loop this replaced
+    /// conflated them: it took the first SAN matching the prefix, so a
+    /// certificate carrying both a foreign identity and one of ours passed as
+    /// ours.
     fn extract_spiffe_uri(&self, cert_der: &[u8]) -> Option<String> {
-        use x509_parser::prelude::FromDer;
-
-        let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
-        let expected_prefix = format!("spiffe://{}/", self.trust_domain);
-
-        for ext in cert.extensions() {
-            if ext.oid == x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME {
-                if let Ok((_, san)) =
-                    x509_parser::extensions::SubjectAlternativeName::from_der(ext.value)
-                {
-                    for name in &san.general_names {
-                        // x509_parser uses URI variant (not UniformResourceIdentifier)
-                        if let x509_parser::extensions::GeneralName::URI(uri) = name {
-                            if uri.starts_with(&expected_prefix) {
-                                return Some(uri.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
+        let uri = crate::certificate::spiffe_uri_from_svid(cert_der).ok()?;
+        uri.starts_with(&format!("spiffe://{}/", self.trust_domain))
+            .then_some(uri)
     }
 }
 
@@ -354,7 +521,7 @@ impl ServerCertVerifier for SpiffeServerCertVerifier {
             message,
             cert,
             dss,
-            &default_provider().signature_verification_algorithms,
+            &ring_provider().signature_verification_algorithms,
         )
     }
 
@@ -368,12 +535,12 @@ impl ServerCertVerifier for SpiffeServerCertVerifier {
             message,
             cert,
             dss,
-            &default_provider().signature_verification_algorithms,
+            &ring_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -508,3 +675,7 @@ mod tests {
         assert!(key.is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "handshake_launch_tests.rs"]
+mod handshake_launch_tests;

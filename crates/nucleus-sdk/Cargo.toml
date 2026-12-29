@@ -20,7 +20,7 @@ portcullis = { path = "../portcullis" }
 
 # Async HTTP for tool-proxy
 reqwest = { workspace = true, features = ["rustls-no-provider", "json"] }
-rustls = { workspace = true }
+nucleus-tls-provider = { path = "../nucleus-tls-provider" }
 
 # gRPC for node service
 tonic = { workspace = true }
@@ -29,7 +29,7 @@ prost = { workspace = true }
 # Core
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
+nucleus-yaml = { path = "../nucleus-yaml" }
 tokio = { workspace = true, features = ["rt", "sync"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -42,8 +42,12 @@ default = []
 identity = ["dep:nucleus-identity"]
 
 [dev-dependencies]
+# The proposal on a denial is keyed by grant id; tests build one.
+uuid = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tokio-test = { workspace = true }
+# The door test binds a real Unix socket in a temporary directory.
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

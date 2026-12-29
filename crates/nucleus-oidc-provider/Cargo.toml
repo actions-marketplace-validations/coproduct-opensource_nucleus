@@ -19,6 +19,25 @@ path = "src/main.rs"
 nucleus-lineage = { path = "../nucleus-lineage" }
 # Public OIDC primitives — JtiCache, federation traits, key resolution.
 nucleus-oidc-core = { path = "../nucleus-oidc-core" }
+# Two things, both reused rather than restated. (1) The outside-issuer
+# validator (`inbound::ExternalIssuerValidator`): exact iss/aud, an algorithm
+# set with no `none`/HMAC variant, key-fits-algorithm, replay by token hash —
+# the same checks nucleus-node applies at its federation ingress (#3022).
+# (2) The ES256 signing key and its rotation protocol (`keyring`): one P-256
+# signer in the workspace, behind a trait a TPM- or KMS-held key implements.
+nucleus-federation = { path = "../nucleus-federation" }
+# The validator's JWKS fetches go through reqwest with `rustls-no-provider`
+# (workspace convention); `main` installs ring's provider first thing.
+nucleus-tls-provider = { path = "../nucleus-tls-provider" }
+# Certificate verification + the effect dimension, so a federated token can be
+# bounded by the authority a person actually delegated rather than only by the
+# operator's rule. Lean on purpose: `serde` + `crypto` gives `verify_certificate`
+# and `effect_surface` without pulling Cedar or the YAML/TOML policy loader into
+# the OP's TCB. `effect_surface` is built for exactly this consumer — its module
+# docs note it stays independent of the catalog so an outside verifier can read
+# which effects a certificate grants.
+chrono = { workspace = true }
+portcullis = { path = "../portcullis", default-features = false, features = ["serde", "crypto"] }
 
 # Web framework — mirrors nucleus-verifier-service stack so the
 # concurrency-limit / body-limit / timeout / CORS hardening (audit MED-5)
@@ -62,7 +81,7 @@ toml = { workspace = true }
 # File-backed keystore — age v1 format is stable and widely deployed
 # (SOPS, rage). The crate version is pre-1.0 (API still stabilizing)
 # but the on-disk format is fixed at age-encryption.org/v1.
-age = "0.12"
+age = "0.13"
 
 # Zeroize the passphrase wrapper. `zeroize_derive` lets future types
 # in this crate opt in declaratively.
@@ -80,10 +99,15 @@ uuid = { workspace = true }
 subtle = "2"
 
 [dev-dependencies]
+# Minting a real pod certificate in tests — the OP itself never signs one.
+ring = { workspace = true }
 tower = { version = "0.5", features = ["util", "limit"] }
 http-body-util = "0.1"
 tempfile = { workspace = true }
 proptest = { workspace = true }
+# Verifying an issued ES256 token the way a relying party's JWT library does
+# (tests/outside_issuer.rs), so "an RP accepts it" is tested, not assumed.
+jsonwebtoken = { workspace = true }
 
 [lints]
 workspace = true

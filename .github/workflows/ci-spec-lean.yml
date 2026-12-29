@@ -1,0 +1,140 @@
+name: CI Spec Lean Proofs
+
+# Builds the Mathlib-free Lean model of this repository's CI pipeline and
+# merge queue (ci/lean: `CiSpec` — twin coverage, required-verdict soundness,
+# queue accounting/order/cancel-safety/push; `CiSpecBite` — the same theorems
+# with one hypothesis dropped, proving the 2026-09-05 defects reachable), bans
+# `sorry` / `admit` / `native_decide` / `sorryAx`, runs the per-theorem axiom
+# audit, and enforces the bite's no-new-semantics rule. The invariants
+# `crates/ci-spec` DECIDES are the theorems' hypotheses; this is the file that
+# keeps "ci-spec is sound" a proved claim rather than a comment.
+# Cloned from ck-policy-lean.yml (path isolation, scope gate, elan + lake).
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: ci-spec-lean-real-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci-spec-lean:
+    name: lake build CiSpec (pipeline + merge-queue theorems)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      # A main push uses the same commit-range comparison as a merge group.
+      - name: Is this change in scope?
+        id: relevance
+        env:
+          SCOPE_PATHS: ci/scope/ci-spec-lean.paths
+          EVENT: ${{ github.event_name == 'push' && 'merge_group' || github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after }}
+        run: bash scripts/run-ci-scope.sh
+
+      - name: Restore Rust dependencies for the golden seal and replay
+        if: steps.relevance.outputs.relevant == 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          cache-shared-key: ci-spec
+          cache-save-if: 'false'
+          cache-on-failure: false
+
+      # Reuse the previous run's Lake output. Lake decides freshness by content-hash
+      # traces, not mtimes, so an older .lake is sound: what changed rebuilds, the
+      # rest replays. Saved from main only (a merge-group or PR cache is visible to
+      # that ref alone). A miss or a failed restore costs time, never a verdict.
+      - name: Restore Lake build output
+        id: lake-cache
+        if: steps.relevance.outputs.relevant == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "5"
+        with:
+          path: |
+            ci/lean/.lake
+          key: lake-v1-ci-spec-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/lean/lean-toolchain', 'ci/lean/lake-manifest.json', 'ci/lean/lakefile.lean') }}-${{ github.job }}-${{ hashFiles('ci/lean/**/*.lean', '!ci/lean/.lake/**') }}
+          restore-keys: |
+            lake-v1-ci-spec-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/lean/lean-toolchain', 'ci/lean/lake-manifest.json', 'ci/lean/lakefile.lean') }}-${{ github.job }}-
+            lake-v1-ci-spec-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/lean/lean-toolchain', 'ci/lean/lake-manifest.json', 'ci/lean/lakefile.lean') }}-
+
+      - name: Build Lean project with cached artifacts
+        if: steps.relevance.outputs.relevant == 'true'
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        env:
+          LEAN_NUM_THREADS: "4"
+        with:
+          lake-package-directory: ci/lean
+          auto-config: "false"
+          build: "true"
+          test: "false"
+          lint: "false"
+          use-mathlib-cache: "false"
+          use-github-cache: "false"
+          build-args: >-
+            CiSpec
+            CiSpecBite
+
+      - name: Golden.lean matches its vectors (Rust mirror ↔ Lean model)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: cargo run --locked -q -p xtask -- ci-spec check-golden
+
+      - name: Check CI model sources and reject planted proof holes
+        if: steps.relevance.outputs.relevant == 'true'
+        working-directory: ci/lean
+        run: lean --run ../CheckProofSources.lean
+
+      - name: Per-theorem axiom audit (every declaration under CiSpec and CiSpecBite)
+        if: steps.relevance.outputs.relevant == 'true'
+        # The audit walks EVERY declaration the compiled oleans define, allows
+        # only propext / Classical.choice / Quot.sound, guards a positive count
+        # against the sources, and ratchets top-level `axiom` declarations.
+        run: scripts/lean-axiom-audit.sh ci/lean CiSpec,CiSpecBite
+      - name: The axiom audit goes red on axiom / admit / native_decide fixtures
+        if: steps.relevance.outputs.relevant == 'true'
+        run: scripts/lean-axiom-audit.sh ci/lean --self-test
+      # Second kernel pass (#2592): leanchecker reads back every proven-tier .olean
+      # this job just built and replays its constants through the kernel again —
+      # --fresh (Init included, nothing trusted) on a Mathlib-free tier, from imports
+      # on a Mathlib one. Tier, modules and mode are derived from this workflow's
+      # Lean-action build, the lakefile and the lake manifest; a run that replays
+      # nothing is red, not green.
+      - name: leanchecker replays the proven tier (second kernel pass)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-replay --workflow .github/workflows/ci-spec-lean.yml
+      - name: The replay goes red on a forged proof term (and green on its sound twin)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: cargo run -q -p xtask -- lean-replay --self-test ci/lean
+
+      - name: The bite adds no semantics (imports CiSpec; theorems and closed constants only)
+        if: steps.relevance.outputs.relevant == 'true'
+        run: scripts/check-ci-spec-bite.sh
+
+      # Publish only after the source checks, audit, kernel replay and controls.
+      - name: Save Lake build output
+        if: ${{ steps.relevance.outputs.relevant == 'true' && github.ref == 'refs/heads/main' && steps.lake-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ci/lean/.lake
+          key: ${{ steps.lake-cache.outputs.cache-primary-key }}

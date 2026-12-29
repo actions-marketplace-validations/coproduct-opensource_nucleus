@@ -292,7 +292,9 @@ fn signed_clearing_verdict(
         .try_into()
         .map_err(|_| "verifying key must be 32 bytes".to_string())?;
     let (verified, verdict) = match verify_signed_clearing(&receipt, &vk) {
-        SignedClearingVerdict::Recomputed(RecomputeOutcome::Match) => (true, "verified".to_string()),
+        SignedClearingVerdict::Recomputed(RecomputeOutcome::Match) => {
+            (true, "verified".to_string())
+        }
         SignedClearingVerdict::Recomputed(RecomputeOutcome::Mismatch { field, .. }) => {
             (false, format!("mismatch:{field}"))
         }
@@ -318,6 +320,63 @@ pub fn verify_signed_clearing_js(
     set_panic_hook();
     let report =
         signed_clearing_verdict(receipt_json, verifying_key_bytes).map_err(|e| JsError::new(&e))?;
+    serde_wasm_bindgen::to_value(&report).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// Structured result of [`verify_signed_payout_js`].
+#[derive(serde::Serialize)]
+struct SignedPayoutReport {
+    /// `true` iff the signature verified AND the split re-derives from the
+    /// proven kernels.
+    verified: bool,
+    /// `verified` | `bad_signature` | `malformed:<e>` | `mismatch:<field>` | `invalid:<e>`.
+    verdict: String,
+}
+
+/// Core (natively testable) of [`verify_signed_payout_js`].
+fn signed_payout_verdict(
+    receipt_json: &str,
+    verifying_key_bytes: &[u8],
+) -> Result<SignedPayoutReport, String> {
+    use nucleus_recompute::payout::envelope::{verify_signed_payout, SignedPayoutVerdict};
+    use nucleus_recompute::RecomputeOutcome;
+
+    let receipt: nucleus_receipt::Receipt =
+        serde_json::from_str(receipt_json).map_err(|e| format!("receipt JSON: {e}"))?;
+    let vk: [u8; 32] = verifying_key_bytes
+        .try_into()
+        .map_err(|_| "verifying key must be 32 bytes".to_string())?;
+    let (verified, verdict) = match verify_signed_payout(&receipt, &vk) {
+        SignedPayoutVerdict::Recomputed(RecomputeOutcome::Match) => (true, "verified".to_string()),
+        SignedPayoutVerdict::Recomputed(RecomputeOutcome::Mismatch { field, .. }) => {
+            (false, format!("mismatch:{field}"))
+        }
+        SignedPayoutVerdict::Recomputed(RecomputeOutcome::Invalid(m)) => {
+            (false, format!("invalid:{m}"))
+        }
+        SignedPayoutVerdict::BadSignature => (false, "bad_signature".to_string()),
+        SignedPayoutVerdict::Malformed(e) => (false, format!("malformed:{e}")),
+    };
+    Ok(SignedPayoutReport { verified, verdict })
+}
+
+/// Verify a SIGNED PAYOUT in the browser: the Ed25519 signature, then a
+/// RECOMPUTE of the revenue split via the proven kernels.
+///
+/// This is the function that makes a revenue share trustless. A payee pastes the
+/// payout it was sent and recomputes its own share client-side — no server, no
+/// operator ledger to trust. An operator that signs a skimmed split still gets
+/// `mismatch:allocations`, which is exactly what a signature-only check misses.
+///
+/// Returns `{ verified, verdict }`.
+#[wasm_bindgen(js_name = verifySignedPayout)]
+pub fn verify_signed_payout_js(
+    receipt_json: &str,
+    verifying_key_bytes: &[u8],
+) -> Result<JsValue, JsError> {
+    set_panic_hook();
+    let report =
+        signed_payout_verdict(receipt_json, verifying_key_bytes).map_err(|e| JsError::new(&e))?;
     serde_wasm_bindgen::to_value(&report).map_err(|e| JsError::new(&e.to_string()))
 }
 
@@ -387,10 +446,10 @@ fn agent_card_verdict(
         serde_json::from_str(resolved_jwk_json).map_err(|e| format!("resolved JWK JSON: {e}"))?;
     match nucleus_agent_card::verify_card_json(signed_card_json, &jwk) {
         Ok(verified) => Ok(CardVerdict::Verified {
-            spiffe_id: verified.claims.spiffe_id.clone(),
-            did: verified.claims.did.clone(),
+            spiffe_id: verified.claims().spiffe_id.clone(),
+            did: verified.claims().did.clone(),
             supported_envelope_schema_versions: verified
-                .claims
+                .claims()
                 .supported_envelope_schema_versions
                 .clone(),
             trust_jwks_kids: verified
@@ -399,7 +458,7 @@ fn agent_card_verdict(
                 .iter()
                 .map(|k| k.kid.clone())
                 .collect(),
-            runtime_guarantees: verified.claims.runtime_guarantees.as_ref().map(|p| {
+            runtime_guarantees: verified.claims().runtime_guarantees.as_ref().map(|p| {
                 RuntimeGuaranteeSummary {
                     profile_version: p.profile_version.clone(),
                     tracked_sources: p.tracked_sources.clone(),
@@ -627,7 +686,9 @@ pub fn recompute_vcg_js(
     let proposals: Vec<nucleus_econ_kernels::IntegerProposal> =
         serde_json::from_str(proposals_json)
             .map_err(|e| JsError::new(&format!("proposals JSON: {e}")))?;
-    let clearing = nucleus_econ_kernels::run_vcg(&bids, &proposals, budget_micro_usd)
+    // Routed (#2521): the homogeneous kernel refuses heterogeneous input,
+    // which it used to misprice. Same function the Rust harness calls.
+    let clearing = nucleus_econ_kernels::clear_vcg(&bids, &proposals, budget_micro_usd)
         .map_err(|e| JsError::new(&format!("vcg: {e}")))?;
     serde_wasm_bindgen::to_value(&clearing).map_err(|e| JsError::new(&e.to_string()))
 }
@@ -791,7 +852,11 @@ pub fn recompute_assurance_rung_js(layers_json: &str) -> Result<JsValue, JsError
         .iter()
         .map(|l| DimRung {
             dimension: l.dimension.clone(),
-            rung: nucleus_externality::assess_rung(
+            // DECLARED, not derived: these four booleans come from the
+            // caller's JSON. The function name says so, and
+            // `nucleus_externality::assess_rung` — which takes witnesses —
+            // is deliberately unreachable from here.
+            rung: nucleus_externality::rung_from_declared_outcomes(
                 l.signature_ok,
                 l.tee_ok,
                 l.multi_source_disputed,
@@ -884,6 +949,53 @@ pub fn required_bond_from_receipts_js(
             .required_bond(max_defection_gain_micro)
             .0,
     )
+}
+
+// ── Node evidence: what booted the node that signed a receipt (ADR 0011) ──────
+
+/// Core (natively testable) of [`verify_node_evidence_js`]: the report as
+/// JSON text, exactly as `nucleus_node_evidence::report` serializes it.
+fn node_evidence_report(
+    evidence: &[u8],
+    reference_json: &str,
+    relying_party_json: &str,
+) -> Result<String, String> {
+    let report = nucleus_node_evidence::report(
+        evidence,
+        reference_json.as_bytes(),
+        relying_party_json.as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    serde_json::to_string(&report).map_err(|e| e.to_string())
+}
+
+/// Appraise a node's TPM evidence document — the one a receipt's
+/// `node_platform.evidence_sha256` names — in the caller's process. Runs the
+/// SAME `nucleus_node_evidence::appraise` that `nucleus-audit
+/// verify-node-evidence` runs: quote signature, PCR digest, boot and IMA log
+/// replay, key binding, freshness, AK anchor, reference comparison.
+///
+/// Every comparison input is the caller's (`relying_party_json`): the executor
+/// key from the receipt, the nonce it sent or the receipt time and maximum
+/// age, its operator pins and trust roots, and `now`. Nothing the evidence
+/// says is used to check the evidence.
+///
+/// `evidence` is the document's exact bytes, not a re-serialized object: the
+/// report's `evidence_sha256` is their digest, which is what a receipt names.
+///
+/// Returns the report as JSON text (the JS wrapper parses it):
+/// `{ outcome: "appraised", evidence_sha256, ear }` — `ear.submods.node
+/// ["ear.status"]` is `affirming` only for `Attested` — or `{ outcome:
+/// "refused", evidence_sha256, refusal }` when the evidence is not evidence.
+/// Throws only when an input document does not parse.
+#[wasm_bindgen(js_name = verifyNodeEvidence)]
+pub fn verify_node_evidence_js(
+    evidence: &[u8],
+    reference_json: &str,
+    relying_party_json: &str,
+) -> Result<String, JsError> {
+    set_panic_hook();
+    node_evidence_report(evidence, reference_json, relying_party_json).map_err(|e| JsError::new(&e))
 }
 
 // ── Native tests for the receipt-verdict core ─────────────────────────────────
@@ -1031,6 +1143,71 @@ mod receipt_tests {
         let r = signed_clearing_verdict(&serde_json::to_string(&forged).unwrap(), &vk).unwrap();
         assert!(!r.verified, "forged clearing must be rejected");
         assert_eq!(r.verdict, "mismatch:seller_gross");
+    }
+
+    /// The browser-side half of the revenue-share claim: a payee recomputes its
+    /// own share client-side, and an operator that signs a skimmed split is
+    /// caught even though the signature is genuinely valid.
+    #[test]
+    fn signed_payout_verifies_and_recompute_catches_a_skim() {
+        use nucleus_econ_kernels::commons::CommonsShare;
+        use nucleus_recompute::issue_settlement;
+        use nucleus_recompute::payout::{
+            envelope::to_payout_projection, issue_payout, Attribution,
+        };
+
+        let session = || Session {
+            session_id: "spiffe://test/payout".into(),
+            issuer_kid: "test-kid".into(),
+            issued_at_micros: 1_717_000_000_000_000,
+            parent_chain: vec![],
+        };
+        let vk = signing_key().verifying_key().to_bytes();
+        let attribution = || Attribution {
+            workload_spiffe_id: "spiffe://test/runtime".into(),
+            assurance: 1,
+            offer_hash_hex: "a".repeat(64),
+            disclosure_hash_hex: String::new(),
+        };
+        let shares = || {
+            vec![
+                CommonsShare {
+                    destination: "runtime".into(),
+                    bps: 3_000,
+                },
+                CommonsShare {
+                    destination: "seller".into(),
+                    bps: 7_000,
+                },
+            ]
+        };
+
+        // Honest payout → verified (signature + recompute of the split).
+        let honest = issue_payout(issue_settlement(1_000_000, 10_000), shares(), attribution())
+            .expect("well-formed");
+        let signed = Receipt::sign(
+            session(),
+            vec![to_payout_projection(&honest)],
+            &signing_key(),
+        );
+        let r = signed_payout_verdict(&serde_json::to_string(&signed).unwrap(), &vk).unwrap();
+        assert!(r.verified, "honest payout must verify, got {}", r.verdict);
+
+        // The operator moves 1 micro-USD to itself, then signs. Signature is
+        // VALID; the split is not what the proven kernel produces.
+        let mut skimmed =
+            issue_payout(issue_settlement(1_000_000, 10_000), shares(), attribution())
+                .expect("well-formed");
+        skimmed.allocations[0].amount_micro += 1;
+        skimmed.allocations[1].amount_micro -= 1;
+        let signed = Receipt::sign(
+            session(),
+            vec![to_payout_projection(&skimmed)],
+            &signing_key(),
+        );
+        let r = signed_payout_verdict(&serde_json::to_string(&signed).unwrap(), &vk).unwrap();
+        assert!(!r.verified, "a skimmed payout must be rejected");
+        assert_eq!(r.verdict, "mismatch:allocations");
     }
 }
 
@@ -1309,5 +1486,52 @@ mod agent_card_tests {
         let card_json = signed_card_json(&der);
         let err = agent_card_signature_verdict(&card_json, "{}").unwrap_err();
         assert!(err.starts_with("resolved JWK JSON:"), "got: {err}");
+    }
+}
+
+// ── Native parity with the Rust verifier over the real-TPM fixtures ───────────
+// The same cases and goldens `crates/nucleus-node-evidence/tests/parity.rs`
+// checks; test/node-evidence.test.mjs runs them again through the wasm build.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod node_evidence_tests {
+    use super::node_evidence_report;
+
+    const FIXTURES: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/nucleus-node-evidence/tests/fixtures"
+    );
+
+    fn read(name: &str) -> String {
+        std::fs::read_to_string(format!("{FIXTURES}/{name}")).unwrap()
+    }
+
+    #[test]
+    fn every_parity_case_reproduces_the_rust_verifiers_golden_report() {
+        let cases: serde_json::Value = serde_json::from_str(&read("parity/cases.json")).unwrap();
+        let cases = cases["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 7);
+        for case in cases {
+            let got = node_evidence_report(
+                read(case["evidence"].as_str().unwrap()).as_bytes(),
+                &read(case["reference"].as_str().unwrap()),
+                &case["relying_party"].to_string(),
+            )
+            .unwrap();
+            let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+            let want: serde_json::Value =
+                serde_json::from_str(&read(case["report"].as_str().unwrap())).unwrap();
+            assert_eq!(got, want, "{}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_relying_party_document_throws_rather_than_reporting() {
+        let err = node_evidence_report(
+            read("live-node-epoch4-evidence.json").as_bytes(),
+            &read("live-node-reference-exact.json"),
+            "{}",
+        )
+        .unwrap_err();
+        assert!(err.starts_with("relying party:"), "{err}");
     }
 }

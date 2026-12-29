@@ -1,16 +1,15 @@
 //! Doctor command - diagnose nucleus environment issues
 
 use anyhow::Result;
-use std::path::PathBuf;
 use std::process::Command;
 
-use crate::keychain::{self, SecretKind, SecretStore};
+use crate::keychain;
 use crate::provision;
 #[cfg(target_os = "macos")]
 use crate::setup::{AppleChip, MacOSVersion};
 
 /// Check status indicator
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Ok,
     Warning,
@@ -28,7 +27,11 @@ impl Status {
 }
 
 /// Run all diagnostic checks
-pub async fn diagnose() -> Result<()> {
+pub async fn diagnose(config_path: &str) -> Result<()> {
+    let config = crate::config::Config::load(config_path)?;
+    if let Some(path) = config.node.apple_host_config.as_deref() {
+        return crate::microvm_host::operator::doctor(path).await;
+    }
     println!("Nucleus Environment Check");
     println!("=========================\n");
 
@@ -36,6 +39,10 @@ pub async fn diagnose() -> Result<()> {
 
     // Platform checks
     all_ok &= check_platform();
+    println!();
+
+    // Up front, because it decides whether `setup` can install anything at all.
+    all_ok &= check_guest_release();
     println!();
 
     // Lima checks (macOS only)
@@ -96,6 +103,54 @@ pub async fn diagnose() -> Result<()> {
 fn print_check(name: &str, status: Status, message: &str) -> bool {
     println!("{} {}: {}", status.icon(), name, message);
     !matches!(status, Status::Error)
+}
+
+/// Whether `setup` (with its default `--artifacts auto`) has a guest to
+/// install: this working tree's build, or the pinned release, published.
+///
+/// The same decider `setup` uses ([`provision::release::plan_release`]), so
+/// the two cannot disagree about the pin. An unpublished or unservable pin is
+/// an error; an API that could not be reached is a warning that says so, never
+/// an "ok" (ADR 0007 A-1).
+fn check_guest_release() -> bool {
+    use nucleus_spec::tier2_artifacts::GUEST_RELEASE;
+
+    println!("Guest release");
+    println!("-------------");
+    let arch = std::env::consts::ARCH;
+    if provision::local_build_is_complete(arch) {
+        return print_check(
+            "Guest artifacts",
+            Status::Ok,
+            &format!(
+                "this working tree has a complete {arch} build, which setup installs \
+                 (release v{GUEST_RELEASE} not consulted)"
+            ),
+        );
+    }
+    match provision::release::plan_release(GUEST_RELEASE, provision::lookup_release) {
+        Ok(_) => print_check(
+            "Pinned release",
+            Status::Ok,
+            &format!("v{GUEST_RELEASE} is published"),
+        ),
+        Err(e) => print_check(
+            "Pinned release",
+            unservable_release_status(&e),
+            &e.to_string(),
+        ),
+    }
+}
+
+/// How `doctor` grades a pinned release `setup` would refuse.
+fn unservable_release_status(e: &provision::release::UnservableRelease) -> Status {
+    use provision::release::UnservableRelease;
+    match e {
+        // Looked: setup cannot install it, whatever the network does next.
+        UnservableRelease::NotPublished { .. } | UnservableRelease::Skew(_) => Status::Error,
+        // Did not look: not "ok", and not "missing" either.
+        UnservableRelease::CouldNotLook { .. } => Status::Warning,
+    }
 }
 
 fn check_platform() -> bool {
@@ -312,8 +367,26 @@ fn check_lima() -> bool {
         ),
     };
 
-    // Check KVM inside VM (if running)
-    if nucleus_vm == Some("Running") {
+    // "Running" is Lima's word for "the hypervisor started", not "the guest
+    // booted". A guest stopped at an initramfs prompt is Running forever, and
+    // every `limactl shell` probe below would fail — which this function used to
+    // report as components MISSING, ending in "nucleus setup --force": a
+    // destructive fix for a VM that needed one fsck. Establish reachability
+    // first; if it fails, say why the boot stopped and probe nothing inside.
+    let reachable = match nucleus_vm {
+        Some("Running") => match crate::lima_boot::diagnose(&vm_name()) {
+            crate::lima_boot::BootDiagnosis::Reachable => true,
+            unreachable => {
+                print_check("VM boot", Status::Error, &unreachable.summary());
+                println!("{}", unreachable.remedy(&vm_name()));
+                return false;
+            }
+        },
+        _ => false,
+    };
+
+    // Check KVM inside VM (if reachable)
+    if reachable {
         let kvm_check = Command::new("limactl")
             .args(["shell", &vm_name(), "--", "test", "-e", "/dev/kvm"])
             .status()
@@ -337,6 +410,43 @@ fn check_lima() -> bool {
             } else {
                 "/dev/kvm MISSING - Firecracker cannot start at all (not emulation). \
                  Recreate the VM with nested virtualization: nucleus setup --force"
+            },
+        );
+
+        // br_netfilter, checked here for the same reason /dev/kvm is: it is a
+        // hard requirement that fails LATE and cryptically. Without it a pod
+        // whose spec has a `network` block dies mid-launch on
+        // `sysctl: cannot stat /proc/sys/net/bridge/...` after the veth pair,
+        // bridge and tap already exist (#2382).
+        //
+        // A warning, not an error: pods with no `network` block never touch
+        // this path, so the VM is genuinely usable without it.
+        let brnf_check = Command::new("limactl")
+            .args([
+                "shell",
+                &vm_name(),
+                "--",
+                "test",
+                "-e",
+                "/proc/sys/net/bridge/bridge-nf-call-iptables",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        print_check(
+            "br_netfilter in VM",
+            if brnf_check {
+                Status::Ok
+            } else {
+                Status::Warning
+            },
+            if brnf_check {
+                "loaded (pods with a network block can be filtered)"
+            } else {
+                "MISSING - a pod spec with a `network` block will fail mid-launch. \
+                 Fix: limactl shell nucleus -- sudo modprobe br_netfilter && \
+                 echo br_netfilter | sudo tee /etc/modules-load.d/nucleus.conf"
             },
         );
 
@@ -466,6 +576,12 @@ fn check_docker() -> bool {
     }
 }
 
+/// Secrets an earlier `setup` stored that nothing reads any more.
+///
+/// Setup creates no secret (#3294, #3436), so there is nothing to find
+/// missing. A retired item still stored is a warning naming the remedy: it is
+/// only something to leak, but nothing breaks. "Could not look" is said as
+/// such, never as "none stored" (ADR 0007 A-1).
 fn check_secrets() -> bool {
     println!("Secrets");
     println!("-------");
@@ -479,40 +595,29 @@ fn check_secrets() -> bool {
     #[cfg(target_os = "macos")]
     println!("  (macOS may ask to authorise Keychain access; this waits for you)");
 
-    let mut all_ok = true;
-
-    for kind in SecretKind::all() {
-        let exists = SecretStore::exists(*kind).unwrap_or(false);
-        let status = if exists { Status::Ok } else { Status::Error };
-
-        all_ok &= print_check(
-            kind.account_name(),
-            status,
-            if exists { "configured" } else { "missing" },
-        );
-
-        // Check rotation status
-        if exists {
-            if let Ok(Some(metadata)) = keychain::MetadataStore::get(*kind) {
-                let days = metadata.days_until_rotation();
-                if days <= 0 {
-                    print_check(
-                        &format!("  {} rotation", kind.account_name()),
-                        Status::Warning,
-                        "overdue",
-                    );
-                } else if days <= 14 {
-                    print_check(
-                        &format!("  {} rotation", kind.account_name()),
-                        Status::Warning,
-                        &format!("due in {} days", days),
-                    );
-                }
-            }
+    let mut quiet = true;
+    for (account, found) in keychain::retired_present() {
+        if let Some((status, message)) = retired_secret_finding(&found) {
+            quiet = false;
+            print_check(account, status, &message);
         }
     }
+    if quiet {
+        print_check("retired secrets", Status::Ok, "none stored");
+    }
+    true
+}
 
-    all_ok
+/// What `doctor` says about one retired account: nothing when it is gone.
+fn retired_secret_finding(found: &Result<bool>) -> Option<(Status, String)> {
+    match found {
+        Ok(false) => None,
+        Ok(true) => Some((
+            Status::Warning,
+            "retired, nothing reads it — `nucleus setup` removes it".into(),
+        )),
+        Err(e) => Some((Status::Warning, format!("could not check: {e:#}"))),
+    }
 }
 
 /// Do the Tier 2 components exist WHERE THEY ARE USED?
@@ -535,7 +640,7 @@ fn check_tier2_components() -> bool {
         print_check(
             "Tier 2 host",
             Status::Warning,
-            "none on this platform - Tier 0/1 only",
+            "none reachable (on macOS, see the Lima VM checks above) - Tier 0/1 only",
         );
         return true;
     };
@@ -555,10 +660,13 @@ fn check_tier2_components() -> bool {
             "nucleus-node",
             "test -x /usr/local/bin/nucleus-node".to_string(),
         ),
+        // The env file `setup` writes. It holds no shared secret: the node's
+        // API is mTLS-only (#3294), checked below, and the proxy secrets went
+        // with #2446 step 3.
         (
-            "Node secrets",
+            "Node env",
             format!(
-                "test -s {} && grep -q NUCLEUS_NODE_AUTH_SECRET {}",
+                "test -s {} && grep -q '^NUCLEUS_NODE_DRIVER=' {}",
                 provision::NODE_ENV_PATH,
                 provision::NODE_ENV_PATH
             ),
@@ -586,22 +694,30 @@ fn doctor_tier2_host() -> Option<provision::Tier2Host> {
     if cfg!(target_os = "linux") {
         return Some(provision::Tier2Host::Local);
     }
-    let running = Command::new("limactl")
-        .args(["list", "--format", "{{.Name}} {{.Status}}"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("nucleus Running"))
-        .unwrap_or(false);
-    running.then(|| provision::Tier2Host::Lima("nucleus".to_string()))
+    // Reachable, not merely Running: probing an unbootable VM reports every
+    // component as missing (see `check_lima`).
+    let name = vm_name();
+    crate::lima_boot::ssh_reachable(&name).then_some(provision::Tier2Host::Lima(name))
 }
 
 fn check_config() -> bool {
     println!("Configuration");
     println!("-------------");
 
-    let config_path = dirs::config_dir()
-        .map(|d| d.join("nucleus").join("config.toml"))
-        .unwrap_or_else(|| PathBuf::from("~/.config/nucleus/config.toml"));
+    // `config::default_config_path()`, NOT `dirs::config_dir()`. The two agree
+    // on Linux and disagree on macOS, where `dirs::config_dir()` is
+    // `~/Library/Application Support` and nothing in nucleus ever writes there
+    // — so doctor reported "not found" about a file `setup` had just written,
+    // and named a path no other command uses (#2734). `nucleus_dir()`'s own doc
+    // comment records this same defect being found in `main.rs` on 2026-07-29;
+    // doctor was the third caller, outside the guard that was added then.
+    let Ok(config_path) = crate::config::default_config_path() else {
+        return print_check(
+            "Config file",
+            Status::Warning,
+            "could not determine the home directory",
+        );
+    };
 
     let config_path_str = config_path.display().to_string();
     print_check(
@@ -623,17 +739,35 @@ async fn check_node_connectivity() -> bool {
     println!("Node Connectivity");
     println!("-----------------");
 
-    // Try to connect to default node URL
-    let node_url = "http://127.0.0.1:8080/health";
+    // The node's listener is mTLS-only with no plaintext mode, and its health
+    // route is `/v1/health`. This probe sent plaintext `GET /health`, so it
+    // reported "not reachable" about every healthy node and told the user to
+    // start a node that was already running — the same defect as #2788 in
+    // `start.rs`, in the command that #2734 notes is what `setup` and every
+    // failure message point at to check an install.
+    let node_url = "https://127.0.0.1:8080/v1/health";
 
-    // Create agent with timeout
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(2)))
-        .build();
-    let agent: ureq::Agent = config.into();
+    let client = match crate::provision::mtls_client_from_provisioned_identity() {
+        Ok(client) => client,
+        Err(_) => {
+            // No provisioned identity means this probe cannot complete a
+            // handshake with ANY node, healthy or not. Say that, rather than
+            // reporting the node unreachable for a reason on this side.
+            return print_check(
+                "nucleus-node",
+                Status::Warning,
+                "no CLI identity to check with (run: nucleus setup)",
+            );
+        }
+    };
 
-    match agent.get(node_url).call() {
-        Ok(resp) if resp.status().as_u16() == 200 => {
+    match client
+        .get(node_url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
             print_check("nucleus-node", Status::Ok, "reachable")
         }
         Ok(resp) => print_check(
@@ -644,7 +778,7 @@ async fn check_node_connectivity() -> bool {
         Err(_) => print_check(
             "nucleus-node",
             Status::Warning,
-            "not reachable (start with: nucleus-node)",
+            "not reachable (start with: nucleus start)",
         ),
     }
 }
@@ -701,6 +835,46 @@ mod tests {
         assert_eq!(Status::Ok.icon(), "[OK]");
         assert_eq!(Status::Warning.icon(), "[WARN]");
         assert_eq!(Status::Error.icon(), "[ERR]");
+    }
+
+    /// An unpublished or unservable pin is a red doctor; a lookup that could
+    /// not run is a warning, never an ok and never "missing".
+    #[test]
+    fn an_unpublished_pin_is_an_error_and_an_unreachable_api_a_warning() {
+        use provision::release::{LatestRelease, UnservableRelease};
+        let unpublished = UnservableRelease::NotPublished {
+            pinned: "2.3.0".into(),
+            latest: LatestRelease::Version("2.2.0".into()),
+        };
+        assert_eq!(unservable_release_status(&unpublished), Status::Error);
+        let skewed = provision::release::plan_release("2.2.0", |_| {
+            panic!("a skewed release is refused before the lookup")
+        })
+        .expect_err("2.2.0 is skewed");
+        assert_eq!(unservable_release_status(&skewed), Status::Error);
+        let unreachable = UnservableRelease::CouldNotLook {
+            pinned: "2.3.0".into(),
+            reason: "timed out".into(),
+        };
+        assert_eq!(unservable_release_status(&unreachable), Status::Warning);
+    }
+
+    /// #3436: a stored retired secret is reported with its remedy, an absent
+    /// one is not mentioned, and a store that could not be read says so rather
+    /// than reading as absent. None of them is an error: nothing needs them.
+    #[test]
+    fn a_retired_secret_is_a_warning_and_could_not_look_is_not_absent() {
+        assert_eq!(retired_secret_finding(&Ok(false)), None);
+        let (status, message) = retired_secret_finding(&Ok(true)).unwrap();
+        assert_eq!(status, Status::Warning);
+        assert!(message.contains("nucleus setup"), "{message}");
+        let (status, message) =
+            retired_secret_finding(&Err(anyhow::anyhow!("keychain locked"))).unwrap();
+        assert_eq!(status, Status::Warning);
+        assert!(
+            message.contains("could not check: keychain locked"),
+            "{message}"
+        );
     }
 
     // The platform helpers `check_chip` and `check_macos_version` each spawn a

@@ -28,7 +28,7 @@ use crate::assurance::{
     AssuranceLevel, AttestedSubject, Claim, SvidAttestationBackend, VerifiedAttestation,
 };
 use crate::attestation::AttestationRequirements;
-use crate::{oid, Error, Result};
+use crate::{Error, Result, oid};
 use rustls::pki_types::{CertificateDer, UnixTime};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -113,10 +113,10 @@ fn parse_certify_attest(attest: &[u8]) -> Result<CertifyInfo> {
     }
     let qualified_signer = r.tpm2b()?.to_vec(); // TPM2B_NAME qualifiedSigner
     let _extra_data = r.tpm2b()?; // TPM2B_DATA extraData
-                                  // TPMS_CLOCK_INFO: clock(8) resetCount(4) restartCount(4) safe(1) = 17
+    // TPMS_CLOCK_INFO: clock(8) resetCount(4) restartCount(4) safe(1) = 17
     r.take(17)?;
     r.take(8)?; // UINT64 firmwareVersion
-                // TPMU_ATTEST (certify) = TPMS_CERTIFY_INFO { name, qualifiedName }
+    // TPMU_ATTEST (certify) = TPMS_CERTIFY_INFO { name, qualifiedName }
     let certified_name = r.tpm2b()?.to_vec();
     let _qualified_name = r.tpm2b()?;
     Ok(CertifyInfo {
@@ -164,7 +164,7 @@ fn parse_ecc_public(pub2b: &[u8]) -> Result<PublicKey> {
         }
     }
     let _curve_id = r.u16()?; // TPMI_ECC_CURVE
-                              // kdf: TPMT_KDF_SCHEME { scheme; [details] }
+    // kdf: TPMT_KDF_SCHEME { scheme; [details] }
     if r.u16()? != TPM_ALG_NULL {
         r.u16()?; // hash for the kdf
     }
@@ -296,21 +296,21 @@ pub fn verify_residency(
         Claim::ContinuousLiveness,
         Claim::UnmodifiedArtifact,
     ]);
-    Ok(VerifiedAttestation {
-        backend: "tpm-devid-residency",
-        assurance: AssuranceLevel::L1Software,
-        subject: AttestedSubject::TpmResidentKey {
+    Ok(VerifiedAttestation::new(
+        "tpm-devid-residency",
+        AssuranceLevel::L1Software,
+        AttestedSubject::TpmResidentKey {
             ak_name_sha256: sha256_32(&ak_name),
             subject_name_sha256: sha256_32(&subject_name),
         },
         // A TPM Name is a hash over the TPM public area, not the bare Ed25519
         // public key a receipt signer presents, so this residency proof cannot
         // bind a receipt signer directly (that binding is a later brick).
-        subject_key_sha256: None,
+        None,
         proves,
         not_proven,
-        launch: None,
-    })
+        None,
+    ))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -578,13 +578,20 @@ fn tpm2b(data: &[u8]) -> Vec<u8> {
 /// credential built for one AK fail to activate on another.
 #[cfg(feature = "tpm-devid")]
 fn sensitive_to_credential(seed: &[u8], ak_name: &[u8], secret: &[u8]) -> Vec<u8> {
-    use cfb_mode::cipher::{AsyncStreamCipher, KeyIvInit};
+    // cfb-mode 0.9 / cipher 0.5: `encrypt` is inherent on `Encryptor` (no
+    // `AsyncStreamCipher` import), and key/IV are fixed-size arrays rather than
+    // slices — RustCrypto moved `GenericArray` to `hybrid-array::Array`, which
+    // has no `From<&[u8]>`.
+    use cfb_mode::cipher::KeyIvInit;
 
     let sym_key = kdfa(seed, "STORAGE", ak_name, &[], 128);
+    let sym_key: [u8; 16] = sym_key
+        .as_slice()
+        .try_into()
+        .expect("kdfa(..., 128) yields exactly 16 bytes");
     let mut enc_identity = tpm2b(secret); // plaintext = TPM2B(secret)
     let iv = [0u8; 16];
-    cfb_mode::Encryptor::<aes::Aes128>::new(sym_key.as_slice().into(), (&iv).into())
-        .encrypt(&mut enc_identity);
+    cfb_mode::Encryptor::<aes::Aes128>::new(&sym_key.into(), &iv.into()).encrypt(&mut enc_identity);
 
     let hmac_key = kdfa(seed, "INTEGRITY", &[], &[], 256);
     let mut integrity_input = enc_identity.clone();
@@ -610,7 +617,7 @@ pub fn make_credential_ecc(
     ak_name: &[u8],
     secret: &[u8],
 ) -> Result<CredentialChallenge> {
-    use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
+    use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
 
     if secret.len() > 32 {
         return Err(vfail("credential secret exceeds the SHA-256 digest size"));
@@ -708,7 +715,7 @@ pub fn compose_l2(
     ek: &EkIdentity,
     binding: &AkEkBound,
 ) -> Result<VerifiedAttestation> {
-    let ak_name_sha256 = match &residency.subject {
+    let ak_name_sha256 = match residency.subject() {
         AttestedSubject::TpmResidentKey { ak_name_sha256, .. } => *ak_name_sha256,
         _ => return Err(vfail("residency attestation is not a TPM resident key")),
     };
@@ -740,38 +747,38 @@ pub fn compose_l2(
         Claim::ContinuousLiveness,
         Claim::UnmodifiedArtifact,
     ]);
-    Ok(VerifiedAttestation {
-        backend: "tpm-devid-l2",
-        assurance: AssuranceLevel::L2Device,
-        subject: residency.subject.clone(),
+    Ok(VerifiedAttestation::new(
+        "tpm-devid-l2",
+        AssuranceLevel::L2Device,
+        residency.subject().clone(),
         // Inherits residency's key-binding: still a TPM Name, not a bare
         // Ed25519 receipt-signer key.
-        subject_key_sha256: residency.subject_key_sha256,
+        residency.subject_key_sha256(),
         proves,
         not_proven,
-        launch: None,
-    })
+        None,
+    ))
 }
 
 #[cfg(test)]
 mod l2_composition_tests {
-    use super::{compose_l2, sha256_32, AkEkBound, EkIdentity};
+    use super::{AkEkBound, EkIdentity, compose_l2, sha256_32};
     use crate::assurance::{AssuranceLevel, AttestedSubject, Claim, VerifiedAttestation};
     use std::collections::BTreeSet;
 
     fn residency(ak: [u8; 32]) -> VerifiedAttestation {
-        VerifiedAttestation {
-            backend: "tpm-devid-residency",
-            assurance: AssuranceLevel::L1Software,
-            subject: AttestedSubject::TpmResidentKey {
+        VerifiedAttestation::new(
+            "tpm-devid-residency",
+            AssuranceLevel::L1Software,
+            AttestedSubject::TpmResidentKey {
                 ak_name_sha256: ak,
                 subject_name_sha256: [0u8; 32],
             },
-            subject_key_sha256: None,
-            proves: BTreeSet::from([Claim::KeyNonExportable]),
-            not_proven: BTreeSet::from([Claim::HardwareRootedKey, Claim::StableDeviceIdentity]),
-            launch: None,
-        }
+            None,
+            BTreeSet::from([Claim::KeyNonExportable]),
+            BTreeSet::from([Claim::HardwareRootedKey, Claim::StableDeviceIdentity]),
+            None,
+        )
     }
     fn ek() -> EkIdentity {
         EkIdentity {
@@ -801,7 +808,7 @@ mod l2_composition_tests {
             assert!(va.proves(c), "must prove {c:?}");
         }
         assert!(va.cannot_prove(Claim::MeasuredBoot), "MeasuredBoot is L3");
-        assert!(va.proves.is_disjoint(&va.not_proven));
+        assert!(va.proven_claims().is_disjoint(va.unproven_claims()));
     }
 
     /// **Coherence bite — wrong AK.** A binding for a different AK than the
@@ -832,8 +839,21 @@ mod l2_composition_tests {
     #[test]
     fn residency_without_nonexportable_is_refused() {
         let ak = [7u8; 32];
-        let mut r = residency(ak);
-        r.proves = BTreeSet::new(); // strip KeyNonExportable
+        // Same shape as `residency(ak)`, but with `proves` stripped of
+        // KeyNonExportable — private fields mean this must be built fresh
+        // rather than mutated post-construction.
+        let r = VerifiedAttestation::new(
+            "tpm-devid-residency",
+            AssuranceLevel::L1Software,
+            AttestedSubject::TpmResidentKey {
+                ak_name_sha256: ak,
+                subject_name_sha256: [0u8; 32],
+            },
+            None,
+            BTreeSet::new(),
+            BTreeSet::from([Claim::HardwareRootedKey, Claim::StableDeviceIdentity]),
+            None,
+        );
         let e = ek();
         let b = AkEkBound {
             ak_name_sha256: ak,
@@ -913,7 +933,7 @@ mod credential_activation_tests {
 
 #[cfg(test)]
 mod ek_chain_tests {
-    use super::{verify_ek_chain, EkTrustStore};
+    use super::{EkTrustStore, verify_ek_chain};
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };
@@ -1083,6 +1103,99 @@ impl ResidencyEvidence {
     }
 }
 
+/// Hardware-rooting evidence carried in the `.1.5` extension: the EK certificate
+/// chain, plus the AK↔EK binding tuple the issuer established at enrolment.
+///
+/// The two halves have different trust properties and that is deliberate:
+/// `ek_cert_der`/`intermediates` are re-verified by the relying party against
+/// its OWN pinned roots, while `ak_name_sha256`/`ek_spki_sha256` are vouched for
+/// by the issuer's signature over the certificate — credential activation is
+/// interactive and cannot be replayed from an artifact. See [`oid`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardwareRootingEvidence {
+    /// The endorsement key certificate (DER), as issued by the TPM manufacturer.
+    pub ek_cert_der: Vec<u8>,
+    /// Any intermediates between `ek_cert_der` and a pinned root.
+    pub intermediates: Vec<Vec<u8>>,
+    /// SHA-256 of the AK Name the issuer activated a credential against.
+    pub ak_name_sha256: [u8; 32],
+    /// SHA-256 of the EK SubjectPublicKeyInfo that answered the activation.
+    pub ek_spki_sha256: [u8; 32],
+}
+
+const HW_ROOTING_EVIDENCE_V1: u8 = 1;
+
+impl HardwareRootingEvidence {
+    /// Encodes as the `.1.5` extension value. Same shape as
+    /// [`ResidencyEvidence::encode`]: a version byte then `u16`-length-prefixed
+    /// fields, with a `u16` count for the intermediates.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![HW_ROOTING_EVIDENCE_V1];
+        out.extend_from_slice(&(self.ek_cert_der.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.ek_cert_der);
+        out.extend_from_slice(&(self.intermediates.len() as u16).to_be_bytes());
+        for i in &self.intermediates {
+            out.extend_from_slice(&(i.len() as u16).to_be_bytes());
+            out.extend_from_slice(i);
+        }
+        out.extend_from_slice(&self.ak_name_sha256);
+        out.extend_from_slice(&self.ek_spki_sha256);
+        out
+    }
+
+    /// Parses an extension value produced by [`Self::encode`].
+    pub fn parse(value: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(value);
+        if r.take(1)?[0] != HW_ROOTING_EVIDENCE_V1 {
+            return Err(vfail("hardware-rooting evidence: unsupported version"));
+        }
+        let ek_cert_der = r.tpm2b()?.to_vec();
+        let count = u16::from_be_bytes(
+            r.take(2)?
+                .try_into()
+                .map_err(|_| vfail("hardware-rooting evidence: truncated intermediate count"))?,
+        ) as usize;
+        // A cert chain is small; a large count here is malformed input, not a
+        // deep chain, and allocating on it would be a denial-of-service door.
+        if count > 8 {
+            return Err(vfail(
+                "hardware-rooting evidence: implausible intermediate count",
+            ));
+        }
+        let mut intermediates = Vec::with_capacity(count);
+        for _ in 0..count {
+            intermediates.push(r.tpm2b()?.to_vec());
+        }
+        let ak_name_sha256: [u8; 32] = r
+            .take(32)?
+            .try_into()
+            .map_err(|_| vfail("hardware-rooting evidence: bad ak_name_sha256"))?;
+        let ek_spki_sha256: [u8; 32] = r
+            .take(32)?
+            .try_into()
+            .map_err(|_| vfail("hardware-rooting evidence: bad ek_spki_sha256"))?;
+        Ok(Self {
+            ek_cert_der,
+            intermediates,
+            ak_name_sha256,
+            ek_spki_sha256,
+        })
+    }
+}
+
+/// Extracts hardware-rooting evidence from an X.509 certificate (DER), if present.
+pub fn extract_hardware_rooting_evidence(cert_der: &[u8]) -> Option<HardwareRootingEvidence> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+
+    let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
+    for ext in cert.extensions() {
+        if ext.oid.as_bytes() == oid::OID_NUCLEUS_TPM_HW_ROOTING_BYTES {
+            return HardwareRootingEvidence::parse(ext.value).ok();
+        }
+    }
+    None
+}
+
 /// Extracts TPM-residency evidence from an X.509 certificate (DER), if present.
 pub fn extract_residency_evidence(cert_der: &[u8]) -> Option<ResidencyEvidence> {
     use x509_parser::prelude::{FromDer, X509Certificate};
@@ -1145,7 +1258,7 @@ impl TpmDevidBackend {
             None if require_attestation => {
                 return Err(vfail(
                     "served SVID carries no TPM residency evidence (fail-closed)",
-                ))
+                ));
             }
             None => return Ok(None),
         };
@@ -1210,6 +1323,61 @@ impl SvidAttestationBackend for TpmDevidBackend {
 /// manufacturer-signed EK (a later increment), so an `L2Device` floor currently
 /// refuses **every** SVID — correct fail-closed behavior, not a defect.
 pub fn effective_assurance(cert_der: &[u8], launch_verified: bool) -> Result<AssuranceLevel> {
+    // An EMPTY trust store is exactly the old behaviour: no pinned manufacturer
+    // root, so hardware rooting cannot be established and L2 stays unreachable.
+    // Keeping this signature delegating means every existing caller is bit-for-bit
+    // unchanged, and "an empty store proves nothing" is literal rather than a
+    // comment.
+    effective_assurance_with_roots(cert_der, launch_verified, &EkTrustStore::new())
+}
+
+/// [`effective_assurance`], with the relying party's OWN pinned manufacturer roots.
+///
+/// This is the only path that can reach [`AssuranceLevel::L2Device`]. It stays a
+/// single decision function on purpose: `spiffe-hail` and the tool-proxy
+/// relying-party gate must not be able to disagree about a peer's level, so
+/// there is one place that decides and everything else calls it.
+///
+/// The EK chain is verified against `store` — the *verifier's* roots, never the
+/// issuer's opinion. With an empty store this returns exactly what
+/// [`effective_assurance`] returns.
+pub fn effective_assurance_with_roots(
+    cert_der: &[u8],
+    launch_verified: bool,
+    store: &EkTrustStore,
+) -> Result<AssuranceLevel> {
+    let base_level = effective_assurance_residency_only(cert_der, launch_verified)?;
+
+    // No pinned roots, or no hardware-rooting evidence: nothing further to prove.
+    if store.is_empty() {
+        return Ok(base_level);
+    }
+    let Some(hw) = extract_hardware_rooting_evidence(cert_der) else {
+        return Ok(base_level);
+    };
+    // A residency proof is required: compose_l2 roots hardware in a
+    // *non-exportable* key, so hardware evidence without residency establishes
+    // nothing and must not silently pass as L2.
+    let Some(residency) = TpmDevidBackend::verify_leaf_der(cert_der, false)? else {
+        return Ok(base_level);
+    };
+
+    // Present-but-invalid is an error, never a downgrade: a certificate carrying
+    // a broken EK chain is making a claim it cannot support, which is worse than
+    // making none.
+    let ek = verify_ek_chain(&hw.ek_cert_der, &hw.intermediates, store)?;
+    let binding = AkEkBound {
+        ak_name_sha256: hw.ak_name_sha256,
+        ek_spki_sha256: hw.ek_spki_sha256,
+    };
+    let l2 = compose_l2(&residency, &ek, &binding)?;
+    Ok(base_level.max(l2.assurance()))
+}
+
+fn effective_assurance_residency_only(
+    cert_der: &[u8],
+    launch_verified: bool,
+) -> Result<AssuranceLevel> {
     let base = if launch_verified {
         AssuranceLevel::L1Software
     } else {
@@ -1219,7 +1387,7 @@ pub fn effective_assurance(cert_der: &[u8], launch_verified: bool) -> Result<Ass
     // attestation instead of residency, so *absence* is not itself a failure —
     // but a present-yet-invalid proof still errs (verify_leaf_der is fail-closed).
     match TpmDevidBackend::verify_leaf_der(cert_der, false)? {
-        Some(va) => Ok(base.max(va.assurance)),
+        Some(va) => Ok(base.max(va.assurance())),
         None => Ok(base),
     }
 }
@@ -1265,8 +1433,11 @@ mod tests {
         // The residency proof must NOT be read as hardware rooting.
         assert!(va.cannot_prove(Claim::HardwareRootedKey));
         assert!(va.cannot_prove(Claim::StableDeviceIdentity));
-        assert!(va.proves.is_disjoint(&va.not_proven));
-        assert!(matches!(va.subject, AttestedSubject::TpmResidentKey { .. }));
+        assert!(va.proven_claims().is_disjoint(va.unproven_claims()));
+        assert!(matches!(
+            va.subject(),
+            AttestedSubject::TpmResidentKey { .. }
+        ));
     }
 
     /// RED (revert detector for fixedParent) — clearing the subject's fixedParent
@@ -1380,6 +1551,117 @@ mod tests {
         params.signed_by(&spki, &issuer).unwrap().pem()
     }
 
+    /// Adds the `.1.5` hardware-rooting extension alongside residency.
+    fn build_cert_with_hw(
+        leaf_point: &[u8],
+        residency_ext: Option<&[u8]>,
+        hw_ext: Option<&[u8]>,
+    ) -> String {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CustomExtension, IsCa, Issuer, KeyPair,
+            PKCS_ECDSA_P256_SHA256,
+        };
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let spki = RawSpki(p256_spki_der(leaf_point));
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        if let Some(value) = residency_ext {
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    oid::OID_NUCLEUS_TPM_RESIDENCY_TUPLE,
+                    value.to_vec(),
+                ));
+        }
+        if let Some(value) = hw_ext {
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    oid::OID_NUCLEUS_TPM_HW_ROOTING_TUPLE,
+                    value.to_vec(),
+                ));
+        }
+        params.signed_by(&spki, &issuer).unwrap().pem()
+    }
+
+    fn hw_evidence() -> HardwareRootingEvidence {
+        HardwareRootingEvidence {
+            ek_cert_der: vec![0x30, 0x03, 0x02, 0x01, 0x00],
+            intermediates: vec![],
+            ak_name_sha256: [7u8; 32],
+            ek_spki_sha256: [9u8; 32],
+        }
+    }
+
+    #[test]
+    fn hardware_rooting_evidence_roundtrips() {
+        let ev = hw_evidence();
+        let parsed = HardwareRootingEvidence::parse(&ev.encode()).expect("roundtrip");
+        assert_eq!(parsed, ev);
+    }
+
+    /// A malformed intermediate count must not be turned into a huge allocation.
+    #[test]
+    fn hardware_rooting_evidence_refuses_an_implausible_chain() {
+        let mut bad = hw_evidence().encode();
+        // Overwrite the intermediate count (after version + u16 len + cert).
+        let at = 1 + 2 + hw_evidence().ek_cert_der.len();
+        bad[at] = 0xff;
+        bad[at + 1] = 0xff;
+        assert!(HardwareRootingEvidence::parse(&bad).is_err());
+    }
+
+    /// THE NEGATIVE CONTROL. With no pinned manufacturer root, a certificate
+    /// carrying hardware-rooting evidence must NOT reach L2 — an empty store
+    /// proves nothing, and this is the property the whole rung rests on. If this
+    /// ever passes, the L2 gate is decorative.
+    #[test]
+    fn an_empty_trust_store_cannot_reach_l2() {
+        let pem = build_cert_with_hw(
+            &point_of(&subj_pub()),
+            Some(&evidence().encode()),
+            Some(&hw_evidence().encode()),
+        );
+        let der = crate::certificate::Certificate::from_pem(&pem)
+            .unwrap()
+            .der()
+            .to_vec();
+
+        let empty = EkTrustStore::new();
+        let level = effective_assurance_with_roots(&der, false, &empty).expect("assurance");
+        assert!(
+            level < AssuranceLevel::L2Device,
+            "an empty trust store must not reach L2, got {level:?}"
+        );
+
+        // And the legacy entry point, which is the empty-store case by construction.
+        let legacy = effective_assurance(&der, false).expect("assurance");
+        assert_eq!(
+            legacy, level,
+            "effective_assurance must be the empty-store case"
+        );
+    }
+
+    /// Hardware evidence WITHOUT a residency proof must not reach L2 either:
+    /// `compose_l2` roots hardware in a non-exportable key, so there would be
+    /// nothing to root. Guards the path where a caller supplies only the new
+    /// extension.
+    #[test]
+    fn hardware_evidence_without_residency_does_not_reach_l2() {
+        let pem = build_cert_with_hw(&point_of(&subj_pub()), None, Some(&hw_evidence().encode()));
+        let der = crate::certificate::Certificate::from_pem(&pem)
+            .unwrap()
+            .der()
+            .to_vec();
+        let mut store = EkTrustStore::new();
+        store.pin_root("test-mfr", vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        let level = effective_assurance_with_roots(&der, false, &store).expect("assurance");
+        assert!(level < AssuranceLevel::L2Device, "got {level:?}");
+    }
+
     #[test]
     fn evidence_codec_roundtrips() {
         let ev = evidence();
@@ -1399,7 +1681,10 @@ mod tests {
             .expect("attested");
         assert!(va.proves(Claim::KeyNonExportable));
         assert!(va.cannot_prove(Claim::HardwareRootedKey));
-        assert!(matches!(va.subject, AttestedSubject::TpmResidentKey { .. }));
+        assert!(matches!(
+            va.subject(),
+            AttestedSubject::TpmResidentKey { .. }
+        ));
     }
 
     /// RED (anti-replay) — the SAME valid residency proof embedded in a cert whose
@@ -1418,13 +1703,17 @@ mod tests {
     #[test]
     fn backend_fails_closed_when_evidence_absent() {
         let pem = build_cert(&point_of(&subj_pub()), None);
-        assert!(TpmDevidBackend
-            .verify_svid(&pem, &AttestationRequirements::any(), true)
-            .is_err());
-        assert!(TpmDevidBackend
-            .verify_svid(&pem, &AttestationRequirements::any(), false)
-            .expect("absent-not-required ok")
-            .is_none());
+        assert!(
+            TpmDevidBackend
+                .verify_svid(&pem, &AttestationRequirements::any(), true)
+                .is_err()
+        );
+        assert!(
+            TpmDevidBackend
+                .verify_svid(&pem, &AttestationRequirements::any(), false)
+                .expect("absent-not-required ok")
+                .is_none()
+        );
     }
 
     // ── Inc 2 (live floor): effective_assurance for a relying-party gate ───────

@@ -1,23 +1,92 @@
 //! PodSpec definitions shared by nucleus-node and nucleus-tool-proxy.
 
+pub mod approval_binding;
+pub mod boot_args;
+pub mod companion;
+pub use companion::CompanionSpec;
+pub mod boot_budget;
+#[cfg(test)]
+#[path = "credentialed_egress_fixity_tests.rs"]
+mod credentialed_egress_fixity;
+pub mod decision_gate;
+pub mod dlc_admission;
+pub mod egress_budget;
+#[cfg(test)]
+#[path = "egress_decisions_parity_tests.rs"]
+mod egress_decisions_parity;
+pub mod egress_fence;
+pub mod exit_report_auth;
+pub mod guest_layout;
+pub mod guest_release;
+pub mod host_decide_telemetry;
+pub mod host_effect;
+pub mod host_effect_approval;
+pub mod identity;
+#[cfg(test)]
+mod inline_consent_tests;
+pub mod isolation_profile;
+pub mod live_boot;
+pub mod manifest_hash;
+pub mod microvm_host;
+#[cfg(test)]
+mod policy_required_tests;
+pub mod release_version;
+mod rootfs_source;
 pub mod tier2_artifacts;
+pub mod tool_proxy_audit;
 pub mod vmm_version;
+pub mod workload_admission;
+pub mod workload_egress;
+pub mod workload_result;
+pub mod workspace_review;
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use portcullis::PermissionLattice;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Top-level pod spec document (YAML/JSON).
+pub use egress_budget::{EgressBudgetSpec, EgressRateSpec};
+pub use manifest_hash::{MANIFEST_HASH_DOMAIN, ManifestHash, ManifestHashError};
+/// The operator's effect table an upstream entry carries (#3229), re-exported
+/// so a caller building a spec need not name the protocol crate.
+pub use nucleus_cred_protocol::egress::{
+    DeclaredEffect, EffectTable, EgressMethod, EgressOperation, UpstreamKind,
+};
+use rootfs_source::ImageSpecWire;
+pub use rootfs_source::{OciDigest, OciReference, OciRootfs, RootfsSource};
+
+/// The only API version this build understands.
+///
+/// A `String` here meant `apiVersion: nucleus/v2` — or a typo — parsed happily
+/// and was never compared against anything. Now the parser rejects it, and
+/// adding a version is a deliberate variant rather than a string nobody checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ApiVersion {
+    /// `nucleus/v1`.
+    #[default]
+    #[serde(rename = "nucleus/v1")]
+    NucleusV1,
+}
+
+/// The only kind this build understands.
+///
+/// `kind: Podd` used to parse. It does not now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PodKind {
+    /// `Pod`.
+    #[default]
+    Pod,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PodSpec {
-    /// API version for the spec.
+    /// API version for the spec. Only `nucleus/v1` parses.
     #[serde(rename = "apiVersion")]
-    pub api_version: String,
-    /// Kind of the spec (should be "Pod").
-    pub kind: String,
+    pub api_version: ApiVersion,
+    /// Kind of the spec. Only `Pod` parses.
+    pub kind: PodKind,
     /// Metadata about the pod.
     #[serde(default)]
     pub metadata: Metadata,
@@ -26,11 +95,42 @@ pub struct PodSpec {
 }
 
 impl PodSpec {
+    /// Record the backend's resolved isolation declaration. Shared by node
+    /// admission and controllers predicting the admitted program identity;
+    /// these labels alone are not evidence of actual backend execution.
+    pub fn record_isolation(&mut self, isolation: portcullis::enforcement::EnforcedIsolation) {
+        let portcullis::enforcement::EnforcedIsolation {
+            requested,
+            // The clamp the policy is held to. Not what the label reports: a
+            // backend's floor is delivered whether or not the policy demands it,
+            // and reporting the clamp alone listed microVM pods as
+            // `process=shared` (#3220). `delivered` is that clamp joined with the
+            // floor, decided once in `require_isolation`.
+            enforced: _,
+            delivered,
+            backend,
+        } = isolation;
+        self.metadata.labels.extend([
+            (
+                "isolation.coproduct.one/requested".into(),
+                requested.to_string(),
+            ),
+            (
+                "isolation.coproduct.one/enforced".into(),
+                delivered.to_string(),
+            ),
+            (
+                "isolation.coproduct.one/backend".into(),
+                backend.to_string(),
+            ),
+        ]);
+    }
+
     /// Create a new PodSpec with defaults for version and kind.
     pub fn new(spec: PodSpecInner) -> Self {
         Self {
-            api_version: "nucleus/v1".to_string(),
-            kind: "Pod".to_string(),
+            api_version: ApiVersion::NucleusV1,
+            kind: PodKind::Pod,
             metadata: Metadata::default(),
             spec,
         }
@@ -39,6 +139,7 @@ impl PodSpec {
 
 /// Metadata for a pod.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Metadata {
     /// Optional pod name.
     pub name: Option<String>,
@@ -51,19 +152,29 @@ pub struct Metadata {
     /// Optional labels.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// The task grant this pod runs under (ADR 0004), when it runs under one.
+    /// Carried into the exit report's authority summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_grant_id: Option<String>,
 }
 
 /// Inner spec fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PodSpecInner {
     /// Working directory for the pod.
     #[serde(default = "default_work_dir")]
     pub work_dir: PathBuf,
-    /// Timeout in seconds for pod execution.
+    /// Timeout in seconds for pod execution. It also bounds the pod's
+    /// certificate and task token, and the node refuses more than 30 days.
+    /// The node starts a monotonic deadline before launch and cancels still-running
+    /// pods on its next reaper pass after expiry; cleanup is not an exact-time kill.
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
-    /// Permission policy.
-    #[serde(default)]
+    /// Permission policy. Required: a spec that omits it is refused at parse
+    /// time with an error naming `policy`. Absence does not pick a profile on
+    /// the caller's behalf (ADR 0007 B-2; #3400). To ask for the baseline
+    /// profile, say so: `policy: { type: profile, name: default }`.
     pub policy: PolicySpec,
     /// Optional budget model overrides.
     #[serde(default)]
@@ -105,6 +216,9 @@ pub struct PodSpecInner {
     /// must redact credential values in any debug output or audit logs.
     #[serde(default)]
     pub credentials: Option<CredentialsSpec>,
+    /// Effects that run only with a verified owner decision cited (`decision_gate`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_decision: Vec<decision_gate::DecisionCapability>,
 }
 
 impl PodSpecInner {
@@ -123,21 +237,17 @@ fn default_timeout_seconds() -> u64 {
 }
 
 /// Policy spec for a pod.
+///
+/// No `Default`: a pod's policy is always named by whoever wrote the spec
+/// (ADR 0007 B-1; #3400).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum PolicySpec {
     /// Use a named profile.
     Profile { name: String },
     /// Inline permission lattice.
     Inline { lattice: Box<PermissionLattice> },
-}
-
-impl Default for PolicySpec {
-    fn default() -> Self {
-        Self::Profile {
-            name: "default".to_string(),
-        }
-    }
 }
 
 impl PolicySpec {
@@ -157,7 +267,7 @@ impl PolicySpec {
 
                 // Fall back to legacy hardcoded profiles
                 match name.as_str() {
-                    "default" => Ok(PermissionLattice::default()),
+                    "default" => Ok(PermissionLattice::supervised()),
                     "fix_issue" => Ok(PermissionLattice::fix_issue()),
                     "demo" => Ok(PermissionLattice::demo()),
                     // Workflow profiles for orchestrated agent tasks
@@ -185,13 +295,15 @@ impl PolicySpec {
                     other => Err(PolicyError::UnknownProfile(other.to_string())),
                 }
             }
-            PolicySpec::Inline { lattice } => Ok(lattice.as_ref().clone().normalize()),
+            // Parsing refused undeclared consent; this refuses a lattice built in code.
+            PolicySpec::Inline { lattice } => Ok(lattice.as_ref().clone().validated()?),
         }
     }
 }
 
 /// Budget model override spec.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BudgetModelSpec {
     /// Base cost for any execution.
     pub base_cost_usd: f64,
@@ -205,7 +317,25 @@ pub struct BudgetModelSpec {
 /// insufficient permission bid, this struct describes what payment
 /// would be required to proceed. The actual payment protocol (x402, etc.)
 /// is implemented by the orchestrator, not by nucleus.
+///
+/// # Why these are `f64` when the rest of the econ stack is `MicroUsd`
+///
+/// This is a **reporting** type, not a ledger type. It is constructed to fill in
+/// an HTTP 402 body and is never read back to compute anything — the charging
+/// path is `nucleus::budget::AtomicBudget`, which is integer micro-USD with
+/// `checked_*` arithmetic and rejects NaN, infinity and non-positive amounts
+/// before converting.
+///
+/// So the inconsistency with `nucleus_econ_types::MicroUsd` is real but is not a
+/// precision hazard, and it is recorded here rather than "fixed" because the fix
+/// is a breaking change to a live 402 wire format bought for no safety gain.
+///
+/// **What would change that:** the moment any code reads a field of this struct
+/// back to compute a charge, a split, or a balance, it becomes a ledger type and
+/// must move to `MicroUsd`. Adding such a caller is the trigger, not the passage
+/// of time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PaymentRequiredInfo {
     /// Amount required in USD.
     pub amount_usd: f64,
@@ -224,6 +354,7 @@ pub struct PaymentRequiredInfo {
 /// Classification of the payment requirement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
+#[serde(deny_unknown_fields)]
 pub enum PaymentRequiredKind {
     /// Budget for the pod has been exhausted.
     BudgetExhausted {
@@ -241,6 +372,7 @@ pub enum PaymentRequiredKind {
 
 /// A permission dimension that was denied, with its market price.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeniedDimensionInfo {
     /// Dimension name (e.g. "filesystem", "network_egress").
     pub dimension: String,
@@ -248,17 +380,74 @@ pub struct DeniedDimensionInfo {
     pub price_usd: f64,
 }
 
-/// Resource hints for the pod.
+/// Page size backing the guest's memory.
+///
+/// Firecracker maps guest RAM from a memfd, and Linux offers no way to enable
+/// transparent huge pages for a memfd region, so the default is 4 KiB pages
+/// with no promotion — whatever the host's THP setting says. For a workload
+/// whose resident set is measured in gigabytes that is a great many stage-2
+/// translations, and under nested virtualisation each one is dearer still.
+///
+/// Requesting 2 MiB asks Firecracker for hugetlbfs pages instead, which are
+/// reserved from a distinct pool the operator must provision
+/// (`vm.nr_hugepages`) rather than promoted opportunistically. A node refuses
+/// the request unless its operator offers that pool to pods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HugePages {
+    /// 2 MiB hugetlbfs pages.
+    #[serde(rename = "2M")]
+    TwoMib,
+}
+
+impl HugePages {
+    /// The spelling Firecracker's `machine-config` expects. A spelling it does
+    /// not know is a silently ignored request for the thing that decides
+    /// whether a build takes 84 seconds or does not finish.
+    #[must_use]
+    pub fn as_firecracker(self) -> &'static str {
+        match self {
+            Self::TwoMib => "2M",
+        }
+    }
+}
+
+/// The pod's size.
+///
+/// A node holds every pod to per-pod ceilings its operator sets, and refuses at
+/// create a size above them rather than clamping it. An absent field is the
+/// node's default size, never unlimited, and the node limits the pod to its
+/// size with a cgroup whether or not the spec carries one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceSpec {
     /// CPU cores requested.
     pub cpu_cores: Option<u32>,
     /// Memory size in MiB.
     pub memory_mib: Option<u64>,
+    /// Page size backing guest memory. Absent means Firecracker's default of
+    /// 4 KiB pages.
+    ///
+    /// Skipped when absent so that a spec which does not ask for huge pages
+    /// canonicalises exactly as it did before this field existed, leaving every
+    /// program identity minted to date unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huge_pages: Option<HugePages>,
+    /// Accelerator devices the pod asks for. Absent means none: a pod is never
+    /// given a device it did not name, and zero cannot be written.
+    ///
+    /// A node offers none unless its operator says otherwise, and only a
+    /// driver that can attach one honours the request; every other driver
+    /// refuses the spec at create. A pod that asked for a device is never run
+    /// without it.
+    ///
+    /// Skipped when absent, for the reason `huge_pages` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerators: Option<std::num::NonZeroU32>,
 }
 
 /// Network hints for the pod.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkSpec {
     /// Allowed egress destinations.
     #[serde(default)]
@@ -278,14 +467,50 @@ pub struct NetworkSpec {
     /// the built-in allowlist (text + structured data) is used.
     #[serde(default)]
     pub mime_allow: Option<Vec<String>>,
-    /// Per-pod maximum response body size in bytes for web_fetch.
-    /// When `None`, the proxy's configured cap applies
-    /// (`--web-fetch-max-bytes` / `NUCLEUS_TOOL_PROXY_WEB_FETCH_MAX_BYTES`).
+    /// Per-pod maximum response body size in bytes for web_fetch. It may only
+    /// lower the proxy's configured cap (`--web-fetch-max-bytes` /
+    /// `NUCLEUS_TOOL_PROXY_WEB_FETCH_MAX_BYTES`), which applies when `None` and
+    /// whenever this asks for more.
     #[serde(default)]
     pub max_response_bytes: Option<u64>,
+    /// How many bytes this pod may SEND, and optionally how fast (#2905).
+    ///
+    /// Absent is NOT unbounded: [`NetworkSpec::egress_ceiling`] reads absence
+    /// as [`portcullis::DEFAULT_EGRESS_MAX_BYTES`] (1 GiB), unpaced. A pod that
+    /// needs more names the number here. Skipped when absent so a spec that
+    /// does not set it canonicalises exactly as it did before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<EgressBudgetSpec>,
 }
 
 impl NetworkSpec {
+    /// The egress volume authority of a pod whose network section is
+    /// `network` — the one place absence is decided (ADR 0007 G).
+    ///
+    /// No network section and no `egress` field both mean the finite default,
+    /// never unbounded (ADR 0007 B-2).
+    pub fn egress_ceiling(network: Option<&NetworkSpec>) -> portcullis::EgressCeiling {
+        match network.and_then(|n| n.egress.as_ref()) {
+            Some(declared) => declared.ceiling(),
+            None => portcullis::EgressCeiling::undeclared(),
+        }
+    }
+
+    /// Nothing listed: no allow, deny or DNS entries, so under the node's
+    /// default-deny chain nothing is reachable. What a pod with no network
+    /// section is held to.
+    pub fn nothing_listed() -> Self {
+        Self {
+            allow: vec![],
+            deny: vec![],
+            dns_allow: vec![],
+            url_allow: vec![],
+            mime_allow: None,
+            max_response_bytes: None,
+            egress: None,
+        }
+    }
+
     /// No egress at all — for airgapped workloads.
     ///
     /// Denies all outbound traffic. The pod can only communicate with the
@@ -299,6 +524,7 @@ impl NetworkSpec {
             url_allow: vec![],
             mime_allow: None,
             max_response_bytes: None,
+            egress: None,
         }
     }
 
@@ -331,6 +557,7 @@ impl NetworkSpec {
             url_allow: vec![],
             mime_allow: None,
             max_response_bytes: None,
+            egress: None,
         }
     }
 
@@ -346,32 +573,160 @@ impl NetworkSpec {
             url_allow: vec![],
             mime_allow: None,
             max_response_bytes: None,
+            egress: None,
         }
     }
 }
 
+/// Rootfs isolation is the default; see [`ImageSpec::read_only`] for why (#2784).
+fn default_read_only() -> bool {
+    true
+}
+
 /// VM image configuration for Firecracker pods.
+/// A pinned artifact digest, written `sha-256:<64 lowercase hex>`.
+///
+/// Algorithm-prefixed so moving to another hash later is a new prefix rather than a wire break,
+/// and validated at PARSE time so a malformed digest is a rejected spec instead of a launch that
+/// fails somewhere less obvious.
+///
+/// It exists because `ImageSpec` names its artifacts by PATH. A path is an assertion about which
+/// bytes are meant; a digest is checkable against the bytes that actually boot. Until this was
+/// added, two identical pod specs pointing at two different rootfs files were indistinguishable
+/// to the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ArtifactDigest(String);
+
+impl ArtifactDigest {
+    /// The `sha-256:…` form, as written in the spec.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The 64 hex characters, without the algorithm prefix.
+    pub fn hex(&self) -> &str {
+        self.0.split_once(':').map_or("", |(_, h)| h)
+    }
+
+    /// Parse and validate. The only accepted algorithm today is `sha-256`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let Some((alg, hex)) = s.split_once(':') else {
+            return Err(format!(
+                "artifact digest must be `<algorithm>:<hex>`, got {s:?}"
+            ));
+        };
+        if alg != "sha-256" {
+            return Err(format!(
+                "unsupported digest algorithm {alg:?} (only `sha-256` is understood)"
+            ));
+        }
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "sha-256 digest must be 64 hex characters, got {} in {s:?}",
+                hex.len()
+            ));
+        }
+        if hex.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(format!(
+                "digest hex must be lowercase so equal digests compare equal: {s:?}"
+            ));
+        }
+        Ok(Self(s.to_string()))
+    }
+}
+
+impl<'de> Deserialize<'de> for ArtifactDigest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+// The wire shape carries the rootfs as two optional keys and refuses both-and-neither; this type
+// carries the one that was given. See `rootfs_source` for why the split, and for the defaults.
+// Under `try_from` serde reads `deny_unknown_fields` off the WIRE struct, which carries it; it is
+// kept here so `strict_parsing` still sees this type declare it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(try_from = "ImageSpecWire", into = "ImageSpecWire")]
 pub struct ImageSpec {
     /// Path to the kernel image.
     pub kernel_path: PathBuf,
-    /// Path to the root filesystem image.
-    pub rootfs_path: PathBuf,
-    /// Optional kernel boot args.
-    #[serde(default)]
+    /// Where the root filesystem comes from: `rootfs_path` (a file on the node) or `rootfs_oci`
+    /// (an OCI artifact) on the wire, exactly one. A LOCATION, like `kernel_path`: the program
+    /// identity takes `rootfs_digest`, never this.
+    pub rootfs: RootfsSource,
+    /// Extra guest kernel command line tokens. The node owns the command line. A spec may add only
+    /// the tokens [`boot_args::SpecBootArgs::parse`] admits, and the node refuses any other token
+    /// when the pod is created (#3124).
     pub boot_args: Option<String>,
     /// Whether the root filesystem should be mounted read-only.
-    #[serde(default)]
+    ///
+    /// **Defaults to `true`, and the default is load-bearing** (#2784). A
+    /// writable rootfs is hard-linked into the jail rather than copied — it has
+    /// to be, or the guest's writes would go nowhere — so `read_only: false`
+    /// against the shared installed artifact makes that one file mutable state
+    /// behind every pod booted from it: one pod's writes are visible to the
+    /// next, concurrent pods share a writable block device, and the launch
+    /// measurement `verify-attestation` compares against `--expect-rootfs`
+    /// changes underneath the attestation reporting it.
+    ///
+    /// `#[serde(default)]` on a `bool` is `false`, so a spec that simply omitted
+    /// this field got the unsafe value. Omission now means isolation.
+    ///
+    /// **`false` is refused at create** (#3132). A rootfs a spec can name is the
+    /// node's shared artifact, so there is no private image to write, and the
+    /// node attaches every rootfs read-only. Writable storage is `/work`, on the
+    /// scratch disk. The field stays on the wire so `true` keeps parsing and
+    /// `false` is refused by name rather than as an unknown shape.
     pub read_only: bool,
     /// Optional scratch disk image for writable storage.
-    #[serde(default)]
     pub scratch_path: Option<PathBuf>,
+    /// Expected digest of the kernel image, if the spec pins one.
+    ///
+    /// Absent means unpinned, which is what every spec written before this field says, so absence
+    /// cannot be a refusal without breaking them. What it costs is that the node has nothing to
+    /// check the bytes against — a later flag can turn absence itself into a refusal; today it simply means unchecked.
+    pub kernel_digest: Option<ArtifactDigest>,
+    /// Expected digest of the root filesystem, if the spec pins one. Required for
+    /// `rootfs_oci`: a new source starts pinned (B-2).
+    pub rootfs_digest: Option<ArtifactDigest>,
+    /// Expected digest of the scratch image, if the spec pins one.
+    pub scratch_digest: Option<ArtifactDigest>,
+    /// An additional READ-ONLY filesystem image handed to the guest.
+    ///
+    /// A microVM has no host-directory mount and there never will be one: Firecracker rejected
+    /// virtio-fs on attack-surface grounds, and a p9 implementation before it. So the only way to
+    /// put a corpus of bytes in front of a workload — a source tree, a dataset, a model, a
+    /// reference corpus — is a block device, which is what this is.
+    ///
+    /// Read-only is the whole point and not a convenience:
+    /// * the guest cannot write through to it, so one image safely backs many pods;
+    /// * it is therefore not per-pod writable state, so it does not make the pod unsnapshottable
+    ///   the way a scratch disk does (see `snapshot::clone_safety`);
+    /// * and being immutable, it has a digest, which is what lets it enter the pod's program
+    ///   identity rather than being invisible input.
+    pub data_path: Option<PathBuf>,
+    /// Expected digest of the read-only data image, if the spec pins one.
+    ///
+    /// Load-bearing beyond integrity. Two pods differing only in the CONTENT of this image
+    /// compute different things, so the digest belongs in the program identity — and through it
+    /// in a snapshot's derivation, because Firecracker offers no `drive_overrides` on
+    /// `/snapshot/load` (unlike `network_overrides`). A restored VM reopens its drives at the
+    /// paths baked into the snapshot, so a base is only valid for a pod whose data image holds
+    /// the same bytes. Without this field in the identity, a base could be restored against a
+    /// different corpus and the guest would carry the old one's page cache.
+    pub data_digest: Option<ArtifactDigest>,
 }
 
 /// Vsock configuration for VM communication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VsockSpec {
-    /// Guest CID for vsock.
+    /// Guest CID for vsock. The node owns it and refuses any value but `3` at
+    /// create: the guest binds only CID 3 (#2395), and a guest whose own CID
+    /// were the host's (2) would let a loopback peer pass for the host (#3120).
     pub guest_cid: u32,
     /// Guest vsock port to listen on.
     pub port: u32,
@@ -380,6 +735,7 @@ pub struct VsockSpec {
 /// Seccomp policy for Firecracker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum SeccompSpec {
     /// Use Firecracker defaults.
     Default,
@@ -390,7 +746,12 @@ pub enum SeccompSpec {
 }
 
 /// Cgroup placement and settings for the Firecracker process.
+///
+/// The node always applies its own memory, CPU and pids limits, derived from
+/// the pod's size. Settings here may lower those, or set other files of a
+/// resource controller; a node refuses one that raises or lifts its limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CgroupSpec {
     /// Path to the cgroup directory.
     pub path: PathBuf,
@@ -401,6 +762,7 @@ pub struct CgroupSpec {
 
 /// A single cgroup file + value to write.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CgroupSetting {
     /// File name inside the cgroup directory (e.g. \"cpu.max\").
     pub file: String,
@@ -428,9 +790,12 @@ pub struct CgroupSetting {
 /// values for the `env` map. `workload_identity` entries contain no secret
 /// material so they debug normally.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CredentialsSpec {
     /// Environment variables containing credentials.
     /// Keys are the variable names (e.g., `LLM_API_TOKEN`), values are the secrets.
+    /// The node refuses at create a name in the runtime's `NUCLEUS_` namespace
+    /// (bar `NUCLEUS_TASK_CMD`) or an `LD_` loader variable (#3120).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 
@@ -494,6 +859,13 @@ impl CredentialsSpec {
 
 /// A single OIDC workload-identity binding.
 ///
+/// **Superseded by ADR 0010** (`docs/adr/0010-a-credential-minted-per-exchange-never-stored.md`).
+/// This type would write a JWT *into the guest* and refresh it there, so a
+/// workload could read, copy, and replay it. ADR 0010 goes the other way: the
+/// node mints an assertion per exchange after the PDP approves a call, holds
+/// the resulting token on the host, and the guest receives only the upstream's
+/// response. Kept so existing specs still parse; do not give it a consumer.
+///
 /// **Status: draft RFC, no runtime consumer in this repo today.** This type
 /// parses and serializes; nothing in `nucleus`, `nucleus-tool-proxy`,
 /// `nucleus-node`, or `nucleus-mcp` reads `credentials.workload_identity` yet.
@@ -509,6 +881,7 @@ impl CredentialsSpec {
 /// This type is provider-agnostic. The orchestrator (or operator) chooses the
 /// `audience` value for whichever relying party the workload calls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkloadIdentitySpec {
     /// Logical name (e.g. "llm-provider", "prod-sts"). Used in audit records.
     pub name: String,
@@ -540,6 +913,7 @@ pub struct WorkloadIdentitySpec {
 /// Token refresh policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum RefreshPolicy {
     /// Refresh when the token has consumed `fraction` of its lifetime.
     /// Value is in basis points (0–10000) so the type stays `Eq`.
@@ -558,6 +932,7 @@ impl Default for RefreshPolicy {
 /// Source of the workload identity token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum IdentitySource {
     /// Fetch from the local SPIFFE Workload API (e.g. SPIRE Agent socket).
     /// `socket_path` defaults to the SPIFFE-standard well-known location when
@@ -588,26 +963,31 @@ impl Default for IdentitySource {
     }
 }
 
-/// Remote audit sink configuration for deletion-resistant log shipping.
+/// A request to ship this pod's audit log to one of the node's audit sinks.
 ///
-/// When configured, audit entries are written to an S3-compatible object store
+/// When admitted, audit entries are written to an S3-compatible object store
 /// in addition to the local HMAC-signed JSONL log. Each entry is a separate
 /// object with `if_none_match("*")` to enforce append-only semantics.
 ///
-/// Compatible with: any S3-compatible object store (e.g. AWS S3, MinIO).
+/// **The destination belongs to the node operator, not to the spec (#3131).**
+/// The node writes with the operator's cloud credentials. A spec that chose
+/// the bucket or endpoint would choose where the operator's key signs writes,
+/// which is a confused deputy, and it could point that key at a server it runs.
+/// So a spec names a sink the operator configured on the node (`nucleus-node
+/// --audit-sinks`), and may narrow that sink's key prefix. A spec cannot carry
+/// a bucket, region or endpoint, because this type has no field for one. The
+/// earlier `s3_*` fields are refused as unknown fields. The node refuses at
+/// create a sink name it does not configure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditSinkSpec {
-    /// S3 bucket name.
-    pub s3_bucket: String,
-    /// Key prefix for audit objects (e.g. "audit/pod-name/").
+    /// The name of an audit sink configured on the node.
+    pub sink: String,
+    /// A key prefix UNDER the operator's prefix for that sink, e.g. `team-a/run-7`.
+    /// It only narrows: the node appends it to the operator's prefix and never
+    /// lets it replace that prefix.
     #[serde(default)]
-    pub s3_prefix: Option<String>,
-    /// AWS region (defaults to us-east-1 if not set).
-    #[serde(default)]
-    pub s3_region: Option<String>,
-    /// Custom S3 endpoint URL (for MinIO, R2, Tigris, etc.).
-    #[serde(default)]
-    pub s3_endpoint: Option<String>,
+    pub prefix: Option<String>,
 }
 
 /// Compute SHA-256 of a byte slice and return the hex string.
@@ -621,6 +1001,7 @@ pub fn sha256_bytes_hex(data: &[u8]) -> String {
 /// Contains a deterministic workspace content hash and the audit chain tail
 /// so the host (nucleus-node) can build an `ExecutionReceipt`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExitReport {
     /// SHA-256 of workspace contents at exit.
     pub workspace_hash: String,
@@ -703,6 +1084,14 @@ pub struct ExitReport {
     pub art12_records: u64,
     #[serde(default)]
     pub art12_dropped: u64,
+
+    // ── Authority (ADR 0004, written by the tool proxy at shutdown) ──────
+    /// What the session was granted and what it used: the dimensions above
+    /// `Never`, the dimensions decisions exercised, ρ (granted ÷ used),
+    /// allowed / denied / approval-gated decision counts, and the task grant
+    /// it ran under. `None` on a report written before this field existed.
+    #[serde(default)]
+    pub authority: Option<portcullis::AuthoritySummary>,
 }
 
 /// An upstream the workload may call without holding the credential.
@@ -726,6 +1115,7 @@ pub struct ExitReport {
 /// hold). The mitigation is structural: this proxy is per-pod and holds one
 /// pod's credentials, not a fleet's. Do not turn it into a shared gateway.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CredentialedEgressSpec {
     /// Name the workload refers to this upstream by.
     pub name: String,
@@ -752,15 +1142,85 @@ pub struct CredentialedEgressSpec {
     ///
     /// An unset or empty variable registers nothing and the broker refuses that
     /// upstream by absence.
+    ///
+    /// # Empty means "not an environment variable", and that is all it says
+    ///
+    /// An operator registry entry whose credential is `federated` — minted per
+    /// exchange on the host, ADR 0010 — has no variable, and its projection
+    /// into this type carries `""` here. A pod selects it by writing the entry
+    /// with this field empty (or absent: it defaults). What the spec does NOT
+    /// gain is any description of the federation itself — token endpoint,
+    /// audience, parameters. On Firecracker this type is baked into the guest
+    /// rootfs, so those stay in the node's registry, where the guest can
+    /// neither read nor choose them. Admission's whole-struct equality then
+    /// holds on what the guest can see, and the source is resolved from the
+    /// registry by that equality.
+    #[serde(default)]
     pub credential_env: String,
     /// Header the credential is injected as (e.g. `authorization`).
     pub header: String,
     /// Optional prefix for the header value (e.g. `Bearer `).
     #[serde(default)]
     pub value_prefix: String,
+    /// The operator's effect classification for this upstream (#3229): which
+    /// requests are which policy operation, and whether an unclassified write
+    /// is refused. Copied from the registry entry, and compared with it at
+    /// admission like every other field, so the guest classifies by the
+    /// operator's table and cannot hold a weaker one. Omitted when it is
+    /// [`EffectTable::unclassified`](nucleus_cred_protocol::EffectTable::unclassified),
+    /// so a spec that declares none serialises as it did before.
+    #[serde(
+        default = "nucleus_cred_protocol::EffectTable::unclassified",
+        skip_serializing_if = "nucleus_cred_protocol::EffectTable::is_unclassified"
+    )]
+    pub effects: nucleus_cred_protocol::EffectTable,
 }
 
 impl CredentialedEgressSpec {
+    /// The action term a call to an upstream at `url` is decided as: the
+    /// operation and the level the guest kernel checks it at, and so what the
+    /// pod's capability ceiling must grant.
+    ///
+    /// One constructor for the parties that need it: the guest's broker
+    /// admission (`nucleus-tool-proxy`'s `decide_for_broker`), which decides
+    /// every call, and `nucleus run --egress`, which refuses before a pod
+    /// exists when the run's policy could never admit one (#3218). A model
+    /// call is ambient web egress today; when it becomes its own declared
+    /// dimension (#2703) it changes here, for both (ADR 0007 G-1).
+    #[must_use]
+    pub fn call_term(url: &str) -> portcullis::ActionTerm {
+        portcullis::ActionTerm::from_operation(portcullis::Operation::WebFetch, url)
+    }
+
+    /// What a pod spec selects an operator registry entry by: the entry's
+    /// projection into this type. `env_var` is the entry's `credential.env.var`
+    /// (the variable's NAME), or `None` for a federated entry, which projects
+    /// to `""`.
+    ///
+    /// One function for the two parties that compute it: the node, building
+    /// its admission ceiling from the registry, and `nucleus run --egress`,
+    /// building the request that ceiling must admit field for field. Two
+    /// copies would let a request the operator meant to grant drift into one
+    /// the node refuses (ADR 0007 G-1).
+    #[must_use]
+    pub fn registry_projection(
+        name: String,
+        base_url: String,
+        header: String,
+        value_prefix: String,
+        env_var: Option<String>,
+        effects: nucleus_cred_protocol::EffectTable,
+    ) -> Self {
+        Self {
+            name,
+            upstream: base_url,
+            credential_env: env_var.unwrap_or_default(),
+            header,
+            value_prefix,
+            effects,
+        }
+    }
+
     /// Resolve a caller-supplied path against this upstream's FIXED base.
     ///
     /// # This is the fixity property, and it lives here so there is one of it
@@ -811,6 +1271,11 @@ impl CredentialedEgressSpec {
             // fixes. Same host, so it is not a redirect; it is still the guest
             // choosing a path the operator did not grant.
             || path.to_ascii_lowercase().contains("%2e")
+            // A query or fragment smuggled into the PATH would bypass the
+            // query rule (`workload_egress::check_query`), which is the only
+            // way a query reaches the upstream.
+            || path.contains('?')
+            || path.contains('#')
         {
             return None;
         }
@@ -818,7 +1283,53 @@ impl CredentialedEgressSpec {
         let path = path.trim_start_matches('/');
         Some(format!("{base}/{path}"))
     }
+
+    /// Whether this entry is one the `ceiling` already grants, WHOLE.
+    ///
+    /// # One definition, for the same reason `url_for` has one
+    ///
+    /// Two components decide which upstreams a pod may hold: the node, when it
+    /// admits a pod (against its operator registry or the parent pod's admitted
+    /// set), and the in-guest tool-proxy, when an agent asks for a sub-pod. They
+    /// ask the same question, and a copy in each would be two chances to widen
+    /// one and not the other.
+    ///
+    /// # Whole-struct equality, not a hand-listed field set
+    ///
+    /// An entry carries BOTH halves of an exfiltration primitive: `upstream`,
+    /// where the request goes, and `credential_env`, which of the node's
+    /// environment variables rides along. Matching on `name` would let a caller
+    /// keep a granted `credential_env` and change `upstream`, re-targeting a real
+    /// credential at a server it chose. Matching on an enumerated set of fields
+    /// would let a field added later (another header, a prefix, a credential
+    /// source) silently widen what may be inherited. The derived `PartialEq`
+    /// covers every field, including ones not yet written.
+    ///
+    /// Decided by `nucleus_cred_protocol::extracted::admission::admitted_by`,
+    /// generic over the entry, which is the definition extracted to Lean.
+    #[must_use]
+    pub fn admitted_by(&self, ceiling: &[Self]) -> bool {
+        nucleus_cred_protocol::extracted::admission::admitted_by(self, ceiling)
+    }
+
+    /// Split `requested` into what the `ceiling` grants and what it does not.
+    ///
+    /// Dropping rather than refusing is the caller's policy, not this
+    /// function's: it returns both halves so each caller can log what it
+    /// removed (by `name`, never by `credential_env`) and keep what survived.
+    ///
+    /// Decided by `nucleus_cred_protocol::extracted::admission::clamp`, which
+    /// copies each entry into its half; `requested` is dropped after.
+    #[must_use]
+    pub fn clamp(requested: Vec<Self>, ceiling: &[Self]) -> (Vec<Self>, Vec<Self>) {
+        nucleus_cred_protocol::extracted::admission::clamp(&requested, ceiling)
+    }
 }
+
+mod workload_namespace;
+pub use workload_namespace::{
+    AdmittedNamespace, NamespaceEnforcement, NamespaceRefused, NamespaceSetup, WorkloadNamespace,
+};
 
 /// A process the pod runs under its own mediation.
 ///
@@ -839,6 +1350,7 @@ impl CredentialedEgressSpec {
 /// allowlist. Nothing vendor-specific belongs in this struct or in the runtime
 /// that reads it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WorkloadSpec {
     /// Executable to run. Resolved inside the guest, not on the host.
     pub command: String,
@@ -852,6 +1364,11 @@ pub struct WorkloadSpec {
     /// key — see `workload_env`.
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// Outputs made available to receipt readers after execution: artifact name
+    /// to relative workspace path. Undeclared files cannot be collected through
+    /// the node's receipt API. Included in the declared program identity.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub artifacts: std::collections::BTreeMap<String, String>,
     /// UID to run the workload as.
     ///
     /// # Why this matters more than it looks
@@ -869,6 +1386,54 @@ pub struct WorkloadSpec {
     /// without one.
     #[serde(default)]
     pub uid: Option<u32>,
+    /// A second process the runtime starts beside the workload, under its own
+    /// uid. See [`CompanionSpec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<CompanionSpec>,
+    /// Namespace placement requested for the workload. Absent means
+    /// [`WorkloadNamespace::Runtime`], and the wire shape of such a spec is
+    /// unchanged. A private placement is admitted only where the runtime sets
+    /// it up, and needs `uid` stated (see [`WorkloadNamespace::admit`]).
+    #[serde(
+        default = "WorkloadNamespace::runtime",
+        skip_serializing_if = "WorkloadNamespace::is_runtime"
+    )]
+    pub namespace: WorkloadNamespace,
+    /// Show a directory of the work dir, read-only, at an existing empty
+    /// directory of the image, in the workload's private mount namespace.
+    /// MicroVM-only, and only with [`WorkloadNamespace::PrivateUserNetwork`]
+    /// placement; see [`WorkspaceBind`] for what is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_bind: Option<WorkspaceBind>,
+}
+
+/// A read-only bind the trusted launcher performs for the workload
+/// ([`WorkloadSpec::workspace_bind`]).
+///
+/// Some builds embed the absolute path of their sources, so their bytes match
+/// a pinned digest only when the sources sit at the canonical builder's path.
+/// That path is a directory of the read-only image, and a confined workload
+/// may not mount. The launcher's init, still root inside the workload's own
+/// mount namespace, binds `source` over `target` before it forks the workload.
+/// Only the workload's namespace sees the bind.
+///
+/// Refused at admission: off MicroVM; with [`WorkloadNamespace::Runtime`]
+/// placement (a bind is made only where the workload also has its own user and
+/// network namespaces); a `source` that is not a relative path to a directory
+/// inside the work dir (no `..`, no symlink on the way); a `target` that is not
+/// an existing, empty, non-symlink directory strictly under
+/// [`guest_layout::WORKSPACE_BIND_ROOT`], on a read-only filesystem. The bind
+/// is always read-only, `nosuid`, `nodev` and `noexec`: it adds a second name
+/// for bytes the workload can already read, and no new write or exec path. The
+/// launch receipt records it (`bind=`), and the execution claim commits to that
+/// receipt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceBind {
+    /// Directory to show, relative to the work dir.
+    pub source: String,
+    /// Absolute path of the empty image directory to show it at.
+    pub target: String,
 }
 
 /// Errors resolving policies.
@@ -877,106 +1442,9 @@ pub enum PolicyError {
     /// The named profile was not found.
     #[error("unknown policy profile: {0}")]
     UnknownProfile(String),
-}
-
-#[cfg(test)]
-mod credentialed_egress_fixity {
-    use super::*;
-
-    fn spec() -> CredentialedEgressSpec {
-        CredentialedEgressSpec {
-            name: "model-api".into(),
-            upstream: "https://upstream.invalid/v1".into(),
-            credential_env: "NUCLEUS_TEST_EGRESS_CRED".into(),
-            header: "authorization".into(),
-            value_prefix: "Bearer ".into(),
-        }
-    }
-
-    /// **The control, first.** Everything below asserts a refusal, and an
-    /// implementation that refused every path would satisfy all of them while
-    /// being completely broken. This says the ordinary case still works.
-    #[test]
-    fn an_ordinary_path_resolves_under_the_configured_base() {
-        assert_eq!(
-            spec().url_for("/messages").as_deref(),
-            Some("https://upstream.invalid/v1/messages")
-        );
-        assert_eq!(
-            spec().url_for("messages").as_deref(),
-            Some("https://upstream.invalid/v1/messages")
-        );
-    }
-
-    /// **A caller cannot redirect where the credential is sent.** This is the
-    /// property; the guest picks the path and must not thereby pick the host.
-    #[test]
-    fn a_path_cannot_redirect_the_upstream() {
-        for hostile in [
-            "https://attacker.invalid/steal",
-            "http://attacker.invalid/steal",
-            "../../../other",
-            "messages/../../escape",
-        ] {
-            assert!(
-                spec().url_for(hostile).is_none(),
-                "{hostile:?} must not resolve to an upstream URL"
-            );
-        }
-    }
-
-    /// Percent-encoded traversal, which a plain `..` scan does not see.
-    ///
-    /// The path reaches the upstream verbatim, so an upstream that decodes
-    /// before it normalises treats `%2e%2e/` exactly as `../`. Same host, so
-    /// this is not a redirect — it is reaching a path above the base the
-    /// operator fixed, which the base exists to prevent.
-    #[test]
-    fn percent_encoded_traversal_is_refused_in_any_case() {
-        for hostile in [
-            "%2e%2e/admin",
-            "%2E%2E/admin",
-            "messages/%2e%2e/%2e%2e/admin",
-            "%2e%2E/admin",
-        ] {
-            assert!(
-                spec().url_for(hostile).is_none(),
-                "{hostile:?} decodes to traversal at an upstream that decodes first"
-            );
-        }
-    }
-
-    /// **The join is what makes protocol-relative paths harmless**, and the
-    /// docs say so — so this pins it rather than leaving the claim unchecked.
-    ///
-    /// `url_for` deliberately does NOT test for a leading `//`, because
-    /// trimming leading `/` from the path already puts it under the base. If
-    /// the concatenation ever changes so a leading `//` survives, the doc
-    /// comment silently becomes false; this test fails at that moment instead.
-    #[test]
-    fn a_protocol_relative_path_stays_under_the_base() {
-        let url = spec()
-            .url_for("//attacker.invalid/steal")
-            .expect("not refused — it is neutralised by the join, not rejected");
-        assert_eq!(url, "https://upstream.invalid/v1/attacker.invalid/steal");
-        assert!(
-            url.starts_with("https://upstream.invalid/v1/"),
-            "a protocol-relative path escaped the base: {url}"
-        );
-    }
-
-    /// A base with a trailing slash must not produce a doubled separator, and
-    /// more importantly must not produce `https://host//x` — which some proxies
-    /// and origin servers do not treat as `https://host/x`.
-    #[test]
-    fn a_trailing_slash_on_the_base_does_not_double_the_separator() {
-        let mut s = spec();
-        s.upstream = "https://upstream.invalid/v1/".into();
-        assert_eq!(
-            s.url_for("messages").as_deref(),
-            Some("https://upstream.invalid/v1/messages")
-        );
-    }
+    /// An inline lattice with undeclared or contradictory consent, named per op.
+    #[error("inline policy refused: {0}")]
+    Consent(#[from] portcullis::ConsentError),
 }
 
 #[cfg(test)]
@@ -1168,7 +1636,7 @@ mod tests {
     fn test_credentials_spec_yaml_serialization() {
         let creds = CredentialsSpec::new().with_env("LLM_API_TOKEN", "test-token");
 
-        let yaml = serde_yaml::to_string(&creds).expect("should serialize");
+        let yaml = nucleus_yaml::to_string(&creds).expect("should serialize");
 
         // YAML should contain the actual value (for transmission to nucleus-node)
         assert!(yaml.contains("test-token"));
@@ -1224,8 +1692,8 @@ mod tests {
     fn test_credentials_spec_workload_identity_yaml_roundtrip() {
         let creds = CredentialsSpec::new().with_workload_identity(sample_workload_identity());
 
-        let yaml = serde_yaml::to_string(&creds).expect("should serialize");
-        let parsed: CredentialsSpec = serde_yaml::from_str(&yaml).expect("should parse");
+        let yaml = nucleus_yaml::to_string(&creds).expect("should serialize");
+        let parsed: CredentialsSpec = nucleus_yaml::from_str(&yaml).expect("should parse");
 
         assert_eq!(parsed.workload_identity.len(), 1);
         assert_eq!(parsed.workload_identity[0], sample_workload_identity());
@@ -1236,7 +1704,7 @@ mod tests {
         // Backwards compat: existing CredentialsSpec YAML without
         // workload_identity should serialize without the field.
         let creds = CredentialsSpec::new().with_env("LLM_API_TOKEN", "x");
-        let yaml = serde_yaml::to_string(&creds).expect("should serialize");
+        let yaml = nucleus_yaml::to_string(&creds).expect("should serialize");
         assert!(
             !yaml.contains("workload_identity"),
             "empty workload_identity should be skipped: {yaml}"
@@ -1247,7 +1715,7 @@ mod tests {
     fn test_credentials_spec_legacy_yaml_still_parses() {
         // YAML written before this field existed must continue to parse.
         let yaml = "env:\n  LLM_API_TOKEN: secret\n";
-        let creds: CredentialsSpec = serde_yaml::from_str(yaml).expect("legacy YAML must parse");
+        let creds: CredentialsSpec = nucleus_yaml::from_str(yaml).expect("legacy YAML must parse");
         assert_eq!(creds.env.get("LLM_API_TOKEN"), Some(&"secret".to_string()));
         assert!(creds.workload_identity.is_empty());
     }
@@ -1275,7 +1743,7 @@ spec:
           type: spiffe
 "#;
 
-        let spec: PodSpec = serde_yaml::from_str(yaml).expect("should parse");
+        let spec: PodSpec = nucleus_yaml::from_str(yaml).expect("should parse");
         let creds = spec
             .spec
             .credentials
@@ -1301,7 +1769,7 @@ source:
   kubelet_audience: sts.amazonaws.com
   expiration_seconds: 3600
 "#;
-        let wi: WorkloadIdentitySpec = serde_yaml::from_str(yaml).expect("should parse");
+        let wi: WorkloadIdentitySpec = nucleus_yaml::from_str(yaml).expect("should parse");
         match wi.source {
             IdentitySource::KubernetesProjected {
                 kubelet_audience,
@@ -1325,7 +1793,7 @@ source:
   type: static_file
   path: /etc/test/jwt
 "#;
-        let wi: WorkloadIdentitySpec = serde_yaml::from_str(yaml).expect("should parse");
+        let wi: WorkloadIdentitySpec = nucleus_yaml::from_str(yaml).expect("should parse");
         match wi.source {
             IdentitySource::StaticFile { path } => {
                 assert_eq!(path, PathBuf::from("/etc/test/jwt"));
@@ -1379,7 +1847,7 @@ spec:
       REGISTRY_TOKEN: "test-registry-token"
 "#;
 
-        let spec: PodSpec = serde_yaml::from_str(yaml).expect("should parse");
+        let spec: PodSpec = nucleus_yaml::from_str(yaml).expect("should parse");
 
         // Credentials should be parsed
         assert!(spec.spec.credentials.is_some());
@@ -1408,7 +1876,7 @@ spec:
     name: default
 "#;
 
-        let spec: PodSpec = serde_yaml::from_str(yaml).expect("should parse");
+        let spec: PodSpec = nucleus_yaml::from_str(yaml).expect("should parse");
 
         // Credentials should be None when not specified
         assert!(spec.spec.credentials.is_none());
@@ -1433,7 +1901,7 @@ spec:
       REGISTRY_TOKEN: "test-registry-supersecret"
 "#;
 
-        let spec: PodSpec = serde_yaml::from_str(yaml).expect("should parse");
+        let spec: PodSpec = nucleus_yaml::from_str(yaml).expect("should parse");
 
         // Debug format the entire PodSpec
         let debug_output = format!("{:?}", spec);
@@ -1476,7 +1944,7 @@ spec:
     name: default
 "#;
         let spec: PodSpec =
-            serde_yaml::from_str(yaml_no_ns).expect("should parse without namespace");
+            nucleus_yaml::from_str(yaml_no_ns).expect("should parse without namespace");
         assert!(spec.metadata.namespace.is_none());
         assert_eq!(spec.metadata.name.as_deref(), Some("test-pod"));
 
@@ -1494,7 +1962,7 @@ spec:
     name: default
 "#;
         let spec: PodSpec =
-            serde_yaml::from_str(yaml_with_ns).expect("should parse with namespace");
+            nucleus_yaml::from_str(yaml_with_ns).expect("should parse with namespace");
         assert_eq!(spec.metadata.namespace.as_deref(), Some("agents"));
         assert_eq!(spec.metadata.name.as_deref(), Some("coder-alpha"));
     }
@@ -1547,6 +2015,32 @@ spec:
     }
 
     #[test]
+    fn metadata_task_grant_id_round_trips_and_is_absent_by_default() {
+        let bare = Metadata::default();
+        let yaml = nucleus_yaml::to_string(&bare).expect("serialize");
+        assert!(!yaml.contains("task_grant_id"), "{yaml}");
+        let with = Metadata {
+            task_grant_id: Some("6f1c0000-0000-0000-0000-000000000001".into()),
+            ..Default::default()
+        };
+        let yaml = nucleus_yaml::to_string(&with).expect("serialize");
+        let back: Metadata = nucleus_yaml::from_str(&yaml).expect("parse");
+        assert_eq!(
+            back.task_grant_id.as_deref(),
+            Some("6f1c0000-0000-0000-0000-000000000001")
+        );
+    }
+
+    #[test]
+    fn an_exit_report_without_an_authority_summary_still_parses() {
+        let json = r#"{"workspace_hash":"w","audit_tail_hash":"t","audit_entry_count":0,"timestamp_unix":1}"#;
+        let report: ExitReport = serde_json::from_str(json).expect("older report parses");
+        assert!(report.authority.is_none());
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"authority\":null"), "{json}");
+    }
+
+    #[test]
     fn test_metadata_namespace_roundtrip() {
         let metadata = Metadata {
             name: Some("test-agent".to_string()),
@@ -1554,10 +2048,10 @@ spec:
             ..Default::default()
         };
 
-        let yaml = serde_yaml::to_string(&metadata).expect("should serialize");
+        let yaml = nucleus_yaml::to_string(&metadata).expect("should serialize");
         assert!(yaml.contains("namespace: agents"));
 
-        let parsed: Metadata = serde_yaml::from_str(&yaml).expect("should deserialize");
+        let parsed: Metadata = nucleus_yaml::from_str(&yaml).expect("should deserialize");
         assert_eq!(parsed.namespace.as_deref(), Some("agents"));
         assert_eq!(parsed.name.as_deref(), Some("test-agent"));
     }
@@ -1717,5 +2211,202 @@ spec:
             }
             // If no uninhabitable_state, profile is safe by construction — no assertion needed
         }
+    }
+}
+
+#[cfg(test)]
+mod strict_parsing {
+    //! A misspelled key in a pod spec used to parse.
+    //!
+    //! `deny_unknown_fields` appeared ZERO times across these types, and serde's
+    //! default is to ignore what it does not recognise. So
+    //!
+    //! ```yaml
+    //! spec:
+    //!   netwrok:          # typo
+    //!     egress: deny
+    //! ```
+    //!
+    //! parsed successfully, `network` stayed `None`, the pod took the default,
+    //! and the operator believed they had denied egress. No error, no warning,
+    //! different enforcement than was written — the worst failure available to a
+    //! runtime whose product IS enforcement, because a crash would at least be
+    //! visible.
+
+    use super::*;
+
+    /// The exact hazard: a near-miss key must be refused, and the error must
+    /// name it. Anything less leaves the operator guessing at an indent.
+    #[test]
+    fn a_misspelled_key_is_rejected_and_named() {
+        let yaml = r#"
+apiVersion: nucleus/v1
+kind: Pod
+spec:
+  netwrok:
+    deny: ["*"]
+"#;
+        let err =
+            nucleus_yaml::from_str::<PodSpec>(yaml).expect_err("a misspelled key must not parse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("netwrok"),
+            "the error must name the offending key, got: {msg}"
+        );
+    }
+
+    /// Non-vacuity for the test above: the SAME spec spelled correctly must
+    /// parse. Without this, `a_misspelled_key_is_rejected` would still pass if
+    /// the parser had simply broken.
+    #[test]
+    fn the_correctly_spelled_spec_still_parses() {
+        let yaml = r#"
+apiVersion: nucleus/v1
+kind: Pod
+spec:
+  policy:
+    type: profile
+    name: default
+  network:
+    deny: ["*"]
+"#;
+        let spec: PodSpec = nucleus_yaml::from_str(yaml).expect("valid spec must parse");
+        assert!(
+            spec.spec.network.is_some(),
+            "the field must actually land, or the strictness is meaningless"
+        );
+    }
+
+    #[test]
+    fn an_unknown_kind_is_rejected() {
+        let yaml = "apiVersion: nucleus/v1\nkind: Podd\nspec:\n  policy:\n    type: profile\n    name: default\n";
+        assert!(
+            nucleus_yaml::from_str::<PodSpec>(yaml).is_err(),
+            "`kind: Podd` used to parse because nothing compared it to anything"
+        );
+    }
+
+    #[test]
+    fn an_unknown_api_version_is_rejected() {
+        let yaml = "apiVersion: nucleus/v2\nkind: Pod\nspec:\n  policy:\n    type: profile\n    name: default\n";
+        assert!(
+            nucleus_yaml::from_str::<PodSpec>(yaml).is_err(),
+            "an unrecognised apiVersion must not silently parse as v1"
+        );
+    }
+
+    /// **The tripwire, and the reason this module matters more than the 23
+    /// attributes it protects.**
+    ///
+    /// Adding a new `Deserialize` spec type without `deny_unknown_fields`
+    /// silently reopens the hole for that type, and no behavioural test would
+    /// catch it — you would have to think to write one. So assert the property
+    /// over the source itself: every deserializable type here is strict.
+    ///
+    /// Source-scanning is ugly and it is the honest tool for this job: the
+    /// property is about the SET of types, which no value-level test can see.
+    #[test]
+    fn every_deserializable_spec_type_denies_unknown_fields() {
+        // `rootfs_source.rs` too: `ImageSpec` deserializes THROUGH its wire struct there, so
+        // that struct is where the strictness actually lives (`try_from` ignores the attribute
+        // on `ImageSpec` itself).
+        let src = concat!(
+            include_str!("lib.rs"),
+            "\n",
+            include_str!("rootfs_source.rs")
+        );
+        let lines: Vec<&str> = src.lines().collect();
+        let mut offenders = Vec::new();
+        let mut checked = 0;
+
+        for (i, line) in lines.iter().enumerate() {
+            if !(line.starts_with("#[derive(") && line.contains("Deserialize")) {
+                continue;
+            }
+            // Walk the attributes between the derive and the declaration.
+            let mut j = i + 1;
+            let mut strict = false;
+            while j < lines.len() && lines[j].starts_with("#[") {
+                if lines[j].contains("deny_unknown_fields") {
+                    strict = true;
+                }
+                j += 1;
+            }
+            let Some(decl) = lines.get(j) else { continue };
+            // Only types with named fields can carry unknown ones.
+            if !(decl.starts_with("pub struct ") || decl.starts_with("pub enum "))
+                || !decl.trim_end().ends_with('{')
+            {
+                continue;
+            }
+            // A unit-variant-only enum has no field to be unknown: serde already
+            // rejects an unrecognised variant, so the attribute would be a no-op.
+            // Skipping them keeps the assertion about types that can actually
+            // carry a silent typo.
+            if decl.starts_with("pub enum ") {
+                let mut k = j + 1;
+                let mut has_fields = false;
+                while k < lines.len() && !lines[k].starts_with('}') {
+                    let t = lines[k].trim();
+                    // Attributes and doc comments are not variant declarations —
+                    // `#[serde(rename = "...")]` must not read as a tuple variant.
+                    let is_decl = !t.starts_with('#') && !t.starts_with("//") && !t.is_empty();
+                    if is_decl && (t.ends_with('{') || t.contains('(')) {
+                        has_fields = true;
+                    }
+                    k += 1;
+                }
+                if !has_fields {
+                    continue;
+                }
+            }
+            checked += 1;
+            if !strict {
+                offenders.push(decl.trim().to_string());
+            }
+        }
+
+        assert!(
+            checked >= 20,
+            "the scanner found only {checked} types — it has stopped matching the \
+             source and would pass vacuously"
+        );
+        assert!(
+            offenders.is_empty(),
+            "these deserializable spec types accept unknown fields, so a typo in \
+             them is silently ignored:\n  {}",
+            offenders.join("\n  ")
+        );
+    }
+
+    /// #2784: `#[serde(default)]` on a `bool` is `false`, so a spec that simply
+    /// omitted `read_only` got a WRITABLE rootfs — which is hard-linked into
+    /// the jail, so the guest writes through to the shared installed artifact.
+    /// Omission must mean isolation.
+    #[test]
+    fn an_image_that_omits_read_only_is_read_only() {
+        let spec: ImageSpec = serde_json::from_str(
+            r#"{"kernel_path":"/var/lib/nucleus/vmlinux",
+                "rootfs_path":"/var/lib/nucleus/rootfs.ext4"}"#,
+        )
+        .expect("an image with only its two required paths must deserialize");
+
+        assert!(
+            spec.read_only,
+            "an omitted read_only used to mean `false`, which hard-links the \
+             shared rootfs artifact into the jail and lets one pod's writes \
+             reach the next"
+        );
+    }
+
+    /// `read_only: false` still PARSES, so the node can refuse it by name at
+    /// create (`spec_posture::admit`, #3132) rather than the author meeting a
+    /// deserialization error that does not say why. Parsing is not granting.
+    #[test]
+    fn an_explicit_writable_rootfs_parses_so_the_node_can_refuse_it_by_name() {
+        let spec: ImageSpec =
+            serde_json::from_str(r#"{"kernel_path":"/k","rootfs_path":"/r","read_only":false}"#)
+                .expect("an explicit read_only must deserialize");
+        assert!(!spec.read_only);
     }
 }

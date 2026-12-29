@@ -12,6 +12,8 @@ use crate::{
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+mod certificate_harnesses;
+
 fn level_from_u8(value: u8) -> CapabilityLevel {
     match value % 3 {
         0 => CapabilityLevel::Never,
@@ -75,6 +77,13 @@ fn base_permission() -> PermissionLattice {
         derived_from: None,
         capabilities: CapabilityLattice::default(),
         obligations: Obligations::default(),
+        // Every operation `CapabilityLattice::default()` permits, autonomous.
+        autonomous: Obligations {
+            approvals: CapabilityLattice::default()
+                .permitted_operations()
+                .into_iter()
+                .collect(),
+        },
         paths: PathLattice::block_sensitive(),
         budget: BudgetLattice::with_cost_limit(1.0),
         commands: CommandLattice::restrictive(),
@@ -177,6 +186,32 @@ fn proof_normalize_monotone() {
     let lhs_norm = lhs.normalize();
     let rhs_norm = rhs.normalize();
     assert!(lhs_norm.leq(&rhs_norm));
+}
+
+/// #2907: the syscall classes a pod's children are denied are monotone in the
+/// lattice. A tighter capability lattice (`a = b ∧ c`, so `a ≤ b`) with less
+/// egress denies at least every class the looser one does, over every
+/// assignment of all thirteen core dimensions and all three egress cases
+/// (`None < Ipv4Only < Declared`).
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(4)]
+fn proof_seccomp_policy_monotone() {
+    use crate::seccomp_policy::{NetworkEgress, SeccompPolicy};
+    let egress = |pick: u8| match pick % 3 {
+        0 => NetworkEgress::None,
+        1 => NetworkEgress::Ipv4Only,
+        _ => NetworkEgress::Declared,
+    };
+    let b = arbitrary_caps();
+    let c = arbitrary_caps();
+    let a = b.meet(&c);
+    assert!(a.leq(&b));
+    let eb = egress(kani::any());
+    let ea = eb.min(egress(kani::any()));
+    let tight = SeccompPolicy::from_capabilities(&a, ea);
+    let loose = SeccompPolicy::from_capabilities(&b, eb);
+    assert!(tight.at_least_as_tight_as(&loose));
 }
 
 /// Generate an arbitrary `CapabilityLattice` from 12 symbolic `u8` values.
@@ -1520,9 +1555,9 @@ fn proof_isolation_at_least_reflexive() {
 // as a *deflationary idempotent kernel operator*, NOT a frame-theoretic
 // nucleus (which would additionally require meet-preservation).
 //
-// The Kani harness below formally disproves
-// meet-preservation via `proof_nucleus_not_meet_preserving`. The harness
-// below reproduces that concrete counterexample witness using the production
+// Meet-preservation was first disproved by a Verus proof (removed with Verus);
+// `proof_nucleus_counterexample_witness` below is the surviving machine check.
+// It reproduces that concrete counterexample witness using the production
 // Rust types so that any future code change that accidentally "fixes" meet-
 // preservation (incorrectly, by masking the obligation union) is caught.
 
@@ -1561,8 +1596,8 @@ fn proof_nucleus_deflationary() {
 
 /// **N3 — Counterexample witness: nucleus does NOT preserve meets**.
 ///
-/// This is the concrete witness from the Kani proof
-/// `proof_nucleus_not_meet_preserving` (in this module):
+/// This is the concrete witness that disproves meet-preservation (originally a
+/// Verus proof, removed with Verus; this harness is its replacement):
 ///
 /// - `a`: full caps (uninhabitable-complete), empty obligations
 /// - `b`: no private-access caps (read_files/glob/grep=Never), empty obligations
@@ -1661,7 +1696,7 @@ fn proof_decision_token_unforgeable() {
     if matches!(decision.verdict, Verdict::Allow) {
         assert!(token.is_some());
         let t = token.unwrap();
-        assert!(t.operation() == op);
+        assert!(t.operation == op);
         assert!(t.sequence() == decision.sequence);
     } else {
         assert!(token.is_none());
@@ -1687,7 +1722,7 @@ fn proof_denied_ops_have_no_token() {
 
 /// **E3 — Token operation matches decision operation.**
 ///
-/// For any operation, when a token is produced, its `operation()` and
+/// For any operation, when a token is produced, its `operation` field and
 /// `sequence()` must match the decision's fields exactly.
 #[kani::proof]
 #[kani::solver(cadical)]
@@ -1698,7 +1733,7 @@ fn proof_token_operation_matches_decision() {
     let op = arbitrary_operation();
     let (decision, token) = kernel.decide(op, "subject");
     if let Some(t) = token {
-        assert!(t.operation() == decision.operation);
+        assert!(t.operation == decision.operation);
         assert!(t.sequence() == decision.sequence);
     }
 }
@@ -1723,7 +1758,7 @@ fn proof_issue_approved_token_is_audited() {
     let token = kernel.issue_approved_token(op, "external-approval");
 
     // Token carries the correct operation
-    assert!(token.operation() == op);
+    assert!(token.operation == op);
     // Trace grew — the operation is auditable
     assert!(kernel.trace().len() > trace_len_before);
     // Exposure is monotonic — never decreases
@@ -1753,7 +1788,7 @@ fn proof_approved_token_bypass_is_audited() {
     let token = kernel.issue_approved_token(Operation::RunBash, "external-override");
 
     // But the bypass is audited
-    assert!(token.operation() == Operation::RunBash);
+    assert!(token.operation == Operation::RunBash);
     assert!(kernel.trace().len() > trace_len_before);
 }
 
@@ -1761,7 +1796,7 @@ fn proof_approved_token_bypass_is_audited() {
 // FlowGraph BMC harnesses — causal DAG invariants
 // ═══════════════════════════════════════════════════════════════════════════
 
-use crate::flow_graph::{FlowGraph, FlowGraphError};
+use crate::flow_graph::{ActionParents, FlowGraph, FlowGraphError};
 use portcullis_core::flow::{FlowVerdict, NodeKind};
 
 /// **G1 — Sentinel parent is always rejected.**
@@ -1807,7 +1842,14 @@ fn proof_denied_nodes_cannot_be_parents() {
         .insert_observation(NodeKind::WebContent, &[], 1000)
         .unwrap();
     let denied = g
-        .insert_action(Operation::WriteFiles, &[web], 1000)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[],
+                data: &[web],
+            },
+            1000,
+        )
         .unwrap();
     // Verify it was actually denied
     kani::assume(matches!(denied.verdict, FlowVerdict::Deny(_)));
@@ -1849,6 +1891,11 @@ fn proof_graph_propagation_monotone() {
 #[kani::proof]
 fn proof_web_ancestor_blocks_privileged_action() {
     let mut g = FlowGraph::new();
+    // The user's instruction is the control chain, so the deny below is the
+    // web content's doing and not the absence of authority (#3459).
+    let user = g
+        .insert_observation(NodeKind::UserPrompt, &[], 1000)
+        .unwrap();
     let web = g
         .insert_observation(NodeKind::WebContent, &[], 1000)
         .unwrap();
@@ -1864,7 +1911,16 @@ fn proof_web_ancestor_blocks_privileged_action() {
         _ => Operation::CreatePr,
     };
 
-    let result = g.insert_action(op, &[web], 1000).unwrap();
+    let result = g
+        .insert_action(
+            op,
+            ActionParents {
+                control: &[user],
+                data: &[web],
+            },
+            1000,
+        )
+        .unwrap();
     assert!(
         matches!(result.verdict, FlowVerdict::Deny(_)),
         "Web-tainted privileged action must be denied"
@@ -1886,7 +1942,14 @@ fn proof_clean_parents_allow_action() {
         .unwrap();
 
     let result = g
-        .insert_action(Operation::WriteFiles, &[file], 1000)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[file],
+            },
+            1000,
+        )
         .unwrap();
     assert_eq!(
         result.verdict,
@@ -1935,7 +1998,14 @@ fn proof_denied_node_cannot_be_parent() {
 
     // Insert an action that depends on web content — should be denied
     let decision = g
-        .insert_action(Operation::WriteFiles, &[web_id], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[],
+                data: &[web_id],
+            },
+            now,
+        )
         .unwrap();
 
     // The action should be denied due to authority escalation
@@ -1951,7 +2021,14 @@ fn proof_denied_node_cannot_be_parent() {
         );
 
         // Also verify it fails for insert_action
-        let result2 = g.insert_action(Operation::ReadFiles, &[denied_id], now);
+        let result2 = g.insert_action(
+            Operation::ReadFiles,
+            ActionParents {
+                control: &[],
+                data: &[denied_id],
+            },
+            now,
+        );
         assert!(
             matches!(result2, Err(FlowGraphError::DeniedParent(id)) if id == denied_id),
             "Denied node must not be usable as action parent"
@@ -1975,11 +2052,27 @@ fn proof_denied_set_persists() {
         .insert_observation(NodeKind::WebContent, &[], now)
         .unwrap();
     let d1 = g
-        .insert_action(Operation::WriteFiles, &[web_id], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[],
+                data: &[web_id],
+            },
+            now,
+        )
         .unwrap();
 
     // Setup: another denied action
-    let d2 = g.insert_action(Operation::GitPush, &[web_id], now).unwrap();
+    let d2 = g
+        .insert_action(
+            Operation::GitPush,
+            ActionParents {
+                control: &[],
+                data: &[web_id],
+            },
+            now,
+        )
+        .unwrap();
 
     // Insert a valid observation (should work)
     let ok_id = g.insert_observation(NodeKind::FileRead, &[], now).unwrap();
@@ -2006,11 +2099,14 @@ fn proof_denied_set_persists() {
 // Certificate invariant harnesses — lattice monotonicity in delegation
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// **C1 — Delegated permissions must be ≤ parent's permissions.**
+/// **C1 — The meet is deflationary on the capability dimension.**
 ///
-/// For any two PermissionLattice values, if child.leq(parent) is false,
-/// then the delegation should be rejected. This verifies the monotone
-/// attenuation invariant that verify_certificate checks.
+/// For symbolic capability levels, `meet(parent, child) ≤ parent`, and when
+/// `child ≤ parent` the meet is also `≤ child`. This is a property of
+/// `PermissionLattice::meet`/`leq` ALONE — it does not call
+/// `verify_certificate`; the harness that drives the real verifier over a
+/// hand-built chain is `proof_verify_certificate_accepts_only_attenuating_children`
+/// below (#2476).
 #[kani::proof]
 #[kani::solver(cadical)]
 fn proof_delegation_monotone_attenuation() {
@@ -2020,13 +2116,15 @@ fn proof_delegation_monotone_attenuation() {
 
     let parent = PermissionLattice::builder()
         .description("parent")
-        .capabilities(parent_caps.clone())
-        .build();
+        .capabilities_with(parent_caps.clone(), crate::ConsentMode::Autonomous)
+        .build()
+        .expect("consent is declared");
 
     let child = PermissionLattice::builder()
         .description("child")
-        .capabilities(child_caps.clone())
-        .build();
+        .capabilities_with(child_caps.clone(), crate::ConsentMode::Autonomous)
+        .build()
+        .expect("consent is declared");
 
     // The meet of parent and child should always be ≤ parent (deflationary)
     let delegated = parent.meet(&child);
@@ -2062,23 +2160,6 @@ fn proof_hash_determinism() {
     let r2 = h2.finalize();
     assert_eq!(r1[0], r2[0], "SHA-256 must be deterministic");
     assert_eq!(r1[1], r2[1]);
-}
-
-/// **C3 — Chain depth check is monotone.**
-///
-/// verify_certificate rejects chains deeper than max_chain_depth.
-/// Verify that for any n > max, n blocks are rejected.
-#[kani::proof]
-fn proof_chain_depth_rejects_deep() {
-    let n: usize = kani::any();
-    let max: usize = kani::any();
-    kani::assume(n > 0 && n <= 10);
-    kani::assume(max > 0 && max <= 10);
-
-    if n > max {
-        // A chain of n blocks with max_chain_depth = max should be rejected
-        assert!(n > max, "deep chain must exceed limit");
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2123,9 +2204,10 @@ fn proof_io_confinement_never_capability_blocks() {
 
     let perms = PermissionLattice::builder()
         .description("io-confinement-test")
-        .capabilities(caps)
+        .capabilities_with(caps, crate::ConsentMode::Autonomous)
         .commands(CommandLattice::permissive())
-        .build();
+        .build()
+        .expect("consent is declared");
 
     let mut kernel = Kernel::new(perms);
     let (decision, _token) = kernel.decide(operation, "test-subject");
@@ -2231,4 +2313,107 @@ fn proof_compartment_transition_no_leak() {
         fresh_id <= 1,
         "fresh graph should have at most the sentinel node"
     );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E-series: Budget conservation across spawn (#2426, #2445)
+//
+// The ledger is the shipped type (`budget_ledger::LedgerCore`), not a model:
+// fixed-slot, `u64` micro-USD, no heap — see the module doc for why that
+// shape was chosen so the proof and production share one implementation.
+// Amounts are symbolic `u8`s: the arithmetic is the same at any width, and
+// the small domain keeps the unwinding cheap.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// **E1 — Allocation conserves the parent's budget**:
+///
+/// For any parent `(max, consumed)` and ANY sequence of three allocation
+/// attempts (symbolic child ids and amounts, each of which may succeed or
+/// be refused), `Σ live allocations + consumed ≤ max` holds after every
+/// attempt. This is the invariant `PermissionLattice::delegate_to` alone
+/// cannot give (it reads the parent's remaining budget and decrements
+/// nothing), and the reason a fan-out of N children could previously be
+/// granted N× the parent's budget.
+#[kani::proof]
+#[kani::unwind(8)]
+#[kani::solver(cadical)]
+fn proof_budget_ledger_conserves() {
+    let max: u8 = kani::any();
+    let consumed: u8 = kani::any();
+    let mut ledger = crate::budget_ledger::LedgerCore::<u64, 4>::new(max as u64, consumed as u64);
+    assert!(
+        ledger.conserves(),
+        "constructor must establish the invariant"
+    );
+
+    let mut step = 0u8;
+    while step < 3 {
+        let child: u8 = kani::any();
+        let amount: u8 = kani::any();
+        let _ = ledger.try_allocate(child as u128, amount as u64);
+        assert!(
+            ledger.conserves(),
+            "Σ allocations + consumed must never exceed max"
+        );
+        step += 1;
+    }
+}
+
+/// **E2 — Release never manufactures budget**:
+///
+/// After a child is released with ANY reported consumption, the invariant
+/// still holds, the parent's consumption grew by at most that child's
+/// allocation, and the refund plus the folded-in spend equals exactly the
+/// allocation (nothing is created, nothing is lost).
+#[kani::proof]
+#[kani::unwind(8)]
+#[kani::solver(cadical)]
+fn proof_budget_ledger_release_conserves() {
+    let max: u8 = kani::any();
+    let consumed: u8 = kani::any();
+    let mut ledger = crate::budget_ledger::LedgerCore::<u64, 4>::new(max as u64, consumed as u64);
+
+    let amount: u8 = kani::any();
+    let other: u8 = kani::any();
+    let _ = ledger.try_allocate(1, amount as u64);
+    let _ = ledger.try_allocate(2, other as u64);
+
+    let consumed_before = ledger.parent_consumed_units();
+    let allocation = ledger.allocation_of(1);
+    let reported: u8 = kani::any();
+    let result = ledger.release(1, reported as u64);
+
+    match (allocation, result) {
+        (Some(a), Ok(refund)) => {
+            let folded = ledger.parent_consumed_units() - consumed_before;
+            assert!(
+                folded <= a,
+                "parent consumption grows by at most the allocation"
+            );
+            assert!(refund + folded == a, "refund + folded spend == allocation");
+        }
+        (None, Err(_)) => {}
+        _ => panic!("release must succeed exactly when the child was allocated"),
+    }
+    assert!(ledger.conserves());
+    assert!(ledger.allocation_of(1).is_none(), "released child is gone");
+}
+
+/// Every core operation remains bounded by the verified request certificate,
+/// even when the market-effective input is arbitrary (including widened).
+#[kani::proof]
+#[kani::unwind(16)]
+fn proof_request_ceiling_leq_verified() {
+    let boot = arbitrary_caps();
+    let effective = arbitrary_caps();
+    let verified = arbitrary_caps();
+    let index: usize = kani::any();
+    kani::assume(index < Operation::ALL.len());
+    let op = Operation::ALL[index];
+    let ceiling = boot.request_ceiling(op, &effective, &verified);
+    assert!(ceiling <= verified.level_for(op));
+    assert!(ceiling <= effective.level_for(op));
+    assert!(ceiling <= boot.level_for(op));
+    kani::cover!(ceiling == CapabilityLevel::Never);
+    kani::cover!(ceiling == CapabilityLevel::Always);
 }

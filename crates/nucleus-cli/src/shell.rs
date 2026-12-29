@@ -4,22 +4,20 @@
 //! then launches the agent CLI in interactive mode with only sandboxed tools
 //! visible. All tool calls flow through the permission lattice.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use nucleus_spec::{CredentialsSpec, PodSpec as SpecPodSpec, PodSpecInner, PolicySpec};
 use portcullis::PermissionLattice;
 use rust_decimal::Decimal;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::profiles;
-use crate::run::{build_mcp_allowed_tools, write_mcp_config, McpEnvConfig};
+use crate::run::{McpEnvConfig, McpProxyAuth, build_mcp_allowed_tools, write_mcp_config};
 
 /// Launch an interactive agent session with nucleus as the security context.
 ///
@@ -27,6 +25,7 @@ use crate::run::{build_mcp_allowed_tools, write_mcp_config, McpEnvConfig};
 /// flow through the nucleus permission lattice. The tool-proxy enforces
 /// capabilities, budget, command restrictions, and exposure tracking.
 #[derive(Args, Debug)]
+#[command(mut_args = |a| a.hide_env_values(true))]
 pub struct ShellArgs {
     /// Working directory (default: current directory)
     #[arg(short = 'd', long, default_value = ".")]
@@ -78,16 +77,57 @@ pub struct ShellArgs {
     #[arg(long)]
     pub print_config: bool,
 
-    /// Additional arguments to pass to the agent CLI
-    #[arg(last = true)]
+    /// The agent CLI to launch (required; no default). Its leading arguments
+    /// go after `--`. Falls back to `[agent] command` in the config file.
+    #[arg(long, env = "NUCLEUS_AGENT", value_name = "PROGRAM")]
+    pub agent: Option<String>,
+
+    /// Arguments for the agent program, placed before nucleus's own flags.
+    #[arg(last = true, value_name = "AGENT_ARGS")]
     pub agent_args: Vec<String>,
+
+    /// Accept that the agent runs on THIS host, as your user, outside any
+    /// microVM. Required: `shell` has no in-pod mode. Prints a banner and
+    /// records the launch in ~/.config/nucleus/audit/host-agent-launches.jsonl.
+    #[arg(long)]
+    pub unsandboxed: bool,
 }
 
 /// Execute the shell command
-pub async fn execute(args: ShellArgs) -> Result<()> {
+pub async fn execute(mut args: ShellArgs, global_config_path: &str) -> Result<()> {
+    // Which agent runs is the user's decision; refuse before starting anything
+    // when none was named. `--print-config` launches nothing, so it may print
+    // its advice with a placeholder instead.
+    let global_config = crate::config::Config::load(global_config_path)?;
+    crate::agent::fold_config_default(&mut args.agent, &mut args.agent_args, &global_config.agent);
+    let agent = match crate::agent::AgentCommand::named(args.agent.as_deref(), &args.agent_args) {
+        Ok(agent) => agent,
+        Err(_) if args.print_config => {
+            crate::agent::AgentCommand::named(Some("<agent>"), &args.agent_args)?
+        }
+        Err(refusal) => return Err(refusal),
+    };
+
     // Resolve working directory
     let work_dir = shellexpand::tilde(&args.dir).to_string();
     let work_dir = PathBuf::from(&work_dir).canonicalize()?;
+
+    // `shell` launches the agent on this host, outside any microVM, so it does
+    // so only on the operator's own `--unsandboxed` (owner decision D9).
+    // Declared before anything starts; `--print-config` launches nothing.
+    let declared = if args.print_config {
+        None
+    } else {
+        Some(crate::host_tier::HostAgentOptIn::declare(
+            args.unsandboxed,
+            "shell",
+            &agent,
+            &work_dir,
+        )?)
+    };
+    if declared.is_some() {
+        crate::workspace_scan::warn(&work_dir, "the agent runs in it on this host");
+    }
 
     // Build permission lattice
     let policy = if let Some(ref config_path) = args.config {
@@ -107,26 +147,24 @@ pub async fn execute(args: ShellArgs) -> Result<()> {
     let policy = policy.normalize();
 
     let run_id = Uuid::new_v4();
-    let tmp_dir = std::env::temp_dir().join(format!("nucleus-shell-{run_id}"));
+    let tmp_dir = crate::local_proxy::run_dir("nucleus-shell", &run_id);
     fs::create_dir_all(&tmp_dir)?;
 
-    // Generate per-session auth secrets
-    let auth_secret = hex::encode(rand::random::<[u8; 32]>());
-    let approval_secret = hex::encode(rand::random::<[u8; 32]>());
+    // The session task token, from the policy the proxy's spec will carry.
+    // Without it the proxy starts `Missing` and InScopeWithTask refuses every
+    // action (see `crate::session_token`).
+    let task_token =
+        crate::session_token::mint_local(&run_id.to_string(), &policy, args.timeout, None)?;
+
+    // The socket, the approval key, and the run's identity as sandbox proof;
+    // see `crate::local_proxy`.
+    let transport = crate::local_proxy::LocalProxyTransport::new(&tmp_dir, &run_id)?;
 
     // Build PodSpec
     let spec_path = tmp_dir.join("pod.yaml");
     let pod_spec = build_shell_pod_spec(&args, &policy, &work_dir)?;
-    let yaml = serde_yaml::to_string(&pod_spec)?;
+    let yaml = nucleus_yaml::to_string(&pod_spec)?;
     fs::write(&spec_path, &yaml)?;
-
-    // Generate sandbox token
-    let spec_hash = hex::encode(Sha256::digest(yaml.as_bytes()));
-    let sandbox_token = nucleus_client::generate_sandbox_token(
-        auth_secret.as_bytes(),
-        &run_id.to_string(),
-        &spec_hash,
-    );
 
     let announce_path = tmp_dir.join("proxy.addr");
     let audit_path = tmp_dir.join("audit.log");
@@ -141,22 +179,19 @@ pub async fn execute(args: ShellArgs) -> Result<()> {
         "Starting nucleus shell"
     );
 
+    // The bare host tier, declared: this command passes the tool-proxy's
+    // explicit opt-in and says so (owner decision 1, 2026-10-02).
+    crate::host_tier::announce("shell");
+
     // Spawn tool-proxy as subprocess
-    let mut proxy_child = tokio::process::Command::new(&proxy_bin)
-        .arg("--spec")
-        .arg(&spec_path)
-        .arg("--listen")
-        .arg("127.0.0.1:0")
-        .arg("--announce-path")
-        .arg(&announce_path)
-        .arg("--auth-secret")
-        .arg(&auth_secret)
-        .arg("--approval-secret")
-        .arg(&approval_secret)
-        .arg("--audit-log")
-        .arg(&audit_path)
-        .env("NUCLEUS_SANDBOX_TOKEN", &sandbox_token)
-        .env("NUCLEUS_TOOL_PROXY_DRAND_ENABLED", "false")
+    let mut proxy_child = transport
+        .command(
+            &proxy_bin,
+            &spec_path,
+            &announce_path,
+            &audit_path,
+            &task_token,
+        )
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -164,8 +199,8 @@ pub async fn execute(args: ShellArgs) -> Result<()> {
         .context("failed to spawn nucleus-tool-proxy")?;
 
     // Wait for proxy readiness
-    let proxy_addr = wait_for_proxy_ready(&announce_path, Duration::from_secs(10)).await?;
-    let proxy_url = format!("http://{proxy_addr}");
+    // `unix:///…/p.sock`: the announcement is the URL the bridge dials.
+    let proxy_url = wait_for_proxy_ready(&announce_path, Duration::from_secs(10)).await?;
 
     info!(proxy_url = %proxy_url, "Tool-proxy ready");
 
@@ -178,11 +213,9 @@ pub async fn execute(args: ShellArgs) -> Result<()> {
         &mcp_command_path,
         &McpEnvConfig {
             proxy_url: &proxy_url,
-            auth_secret: Some(&auth_secret),
-            approval_secret: Some(&approval_secret),
+            auth: McpProxyAuth::PeerVerifiedSocket,
             spec_path: &spec_path,
             kernel_trace: args.kernel_trace.as_deref(),
-            sandbox_token: Some(&sandbox_token),
         },
     )?;
 
@@ -202,13 +235,19 @@ pub async fn execute(args: ShellArgs) -> Result<()> {
         println!("Allowed tools: {}", allowed_tools.join(","));
         println!();
         println!("Launch the agent CLI with:");
-        println!(
-            "  {} --mcp-config {} --allowedTools {} --disallowedTools {}",
-            crate::constants::AGENT_CLI_BIN,
-            mcp_config_path.display(),
-            allowed_tools.join(","),
-            crate::constants::DISALLOWED_BUILTIN_TOOLS,
-        );
+        // The printed line is advice someone will paste, so it carries the
+        // confinement flags too — without them the pasted command lets the
+        // working directory register its own hooks and MCP servers. Rendered
+        // from the same constructor the launch uses, so the two cannot drift.
+        let mut advice = agent.printed_advice();
+        advice
+            .arg("--mcp-config")
+            .arg(&mcp_config_path)
+            .arg("--allowedTools")
+            .arg(allowed_tools.join(","))
+            .arg("--disallowedTools")
+            .arg(crate::constants::DISALLOWED_BUILTIN_TOOLS);
+        println!("  {}", crate::agent::render_for_shell(&advice));
         println!();
         println!("Tool-proxy: {proxy_url}");
         println!("Audit log: {}", audit_path.display());
@@ -248,17 +287,29 @@ pub async fn execute(args: ShellArgs) -> Result<()> {
     //   attempt to use them (they'd fail anyway, but this prevents wasted tokens
     //   on tool definitions and failed invocations).
     //
-    // The agent CLI's session env var (intrinsic interop: `CLAUDECODE`) must be
-    // removed to allow launching the agent CLI from within an existing agent
-    // session (e.g. testing nucleus shell from inside one).
-    let mut cmd = Command::new(crate::constants::AGENT_CLI_BIN);
+    // Runtime complete mediation (see `crate::mediation`): the PreToolUse
+    // hook denies every tool that is not an allowed nucleus MCP tool, so the
+    // static denylist above is defence in depth rather than the boundary.
+    //
+    // Nothing agent-specific is removed from the environment here: an agent
+    // CLI that refuses to start inside its own session is launched with that
+    // variable unset by the caller (examples/agents/README.md).
+    let settings_path = crate::mediation::write_hook_settings(&tmp_dir)?;
+
+    // Confined by construction: `launch` applies the confinement flags, and
+    // the user's `-- ARGS` already lead the command line.
+    let declared = declared
+        .ok_or_else(|| anyhow!("no --unsandboxed declaration for the host agent launch"))?;
+    let mut cmd = agent.launch(declared);
     cmd.arg("--mcp-config")
         .arg(&mcp_config_path)
         .arg("--allowedTools")
         .arg(allowed_tools.join(","))
         .arg("--disallowedTools")
         .arg(crate::constants::DISALLOWED_BUILTIN_TOOLS)
-        .env_remove("CLAUDECODE")
+        .arg("--settings")
+        .arg(settings_path.as_path())
+        .env(crate::mediation::ALLOWED_TOOLS_ENV, allowed_tools.join(","))
         .current_dir(&work_dir);
 
     // Non-interactive prompt mode: run a single prompt and exit
@@ -266,17 +317,12 @@ pub async fn execute(args: ShellArgs) -> Result<()> {
         cmd.arg("-p").arg(prompt).arg("--output-format").arg("json");
     }
 
-    // Pass through any additional agent-CLI args
-    for arg in &args.agent_args {
-        cmd.arg(arg);
-    }
-
     let status = cmd
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .status()
-        .with_context(|| format!("failed to spawn {}", crate::constants::AGENT_CLI_BIN))?;
+        .with_context(|| format!("failed to spawn agent `{}`", agent.program()))?;
 
     // Kill tool-proxy
     let _ = proxy_child.kill().await;
@@ -291,8 +337,8 @@ pub async fn execute(args: ShellArgs) -> Result<()> {
         Ok(())
     } else {
         bail!(
-            "{} exited with code {:?}",
-            crate::constants::AGENT_CLI_BIN,
+            "agent `{}` exited with code {:?}",
+            agent.program(),
             status.code()
         )
     }
@@ -341,6 +387,7 @@ fn build_shell_pod_spec(
         cgroup: None,
         audit_sink: None,
         credentials,
+        requires_decision: Vec::new(),
     }))
 }
 
@@ -356,14 +403,12 @@ fn resolve_binary_path(path: &str) -> Result<PathBuf> {
         && !path.contains(std::path::MAIN_SEPARATOR)
         && !path.contains('/')
         && !path.contains('\\')
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
     {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let sibling = dir.join(path);
-                if sibling.exists() {
-                    return Ok(sibling);
-                }
-            }
+        let sibling = dir.join(path);
+        if sibling.exists() {
+            return Ok(sibling);
         }
     }
 
@@ -376,10 +421,10 @@ fn load_permission_config(path: &str) -> Result<PermissionLattice> {
     let content = fs::read_to_string(&expanded)?;
     let config: toml::Value = toml::from_str(&content)?;
 
-    if let Some(profile) = config.get("profile").and_then(|v| v.as_str()) {
-        if let Some(lattice) = profiles::resolve(profile) {
-            return Ok(lattice);
-        }
+    if let Some(profile) = config.get("profile").and_then(|v| v.as_str())
+        && let Some(lattice) = profiles::resolve(profile)
+    {
+        return Ok(lattice);
     }
 
     Ok(PermissionLattice::restrictive())

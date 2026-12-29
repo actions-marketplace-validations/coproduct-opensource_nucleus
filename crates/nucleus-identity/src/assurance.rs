@@ -25,8 +25,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::attestation::{verify_attested_svid, AttestationRequirements, LaunchAttestation};
 use crate::Result;
+use crate::attestation::{AttestationRequirements, LaunchAttestation, verify_attested_svid};
 
 /// Normalized assurance level, comparable across attestation roots.
 ///
@@ -123,14 +123,43 @@ pub enum AttestedSubject {
 ///
 /// `not_proven` is carried deliberately: it is what makes over-reading unsayable
 /// rather than merely undocumented.
+///
+/// Sealed (#2450): fields are private. The production constructor
+/// ([`Self::new`]) is `pub(crate)` — callable from anywhere in this crate
+/// (this module's own backends, and [`crate::tpm_devid`]'s residency/L2
+/// composition), but no struct literal compiles outside it, even within this
+/// crate. A second constructor, [`Self::for_test`], is gated behind
+/// `#[cfg(any(test, feature = "test-helpers"))]`: it exists so that A
+/// DIFFERENT crate's tests (`nucleus-tool-proxy`, which unit-tests
+/// `verify_attested_receipt` against controlled field combinations) can build
+/// a synthetic attestation without standing up a real SVID chain, while
+/// staying unreachable from any normal build — a crate must opt into
+/// `test-helpers` in its `[dev-dependencies]` to reach it at all.
+///
+/// ```compile_fail
+/// // This code does NOT compile — the fields are private and both
+/// // constructors are inaccessible here (`new` is `pub(crate)`; `for_test`
+/// // needs `test-helpers`, which this doctest does not enable).
+/// use nucleus_identity::assurance::{AssuranceLevel, AttestedSubject, VerifiedAttestation};
+/// use std::collections::BTreeSet;
+/// let forged = VerifiedAttestation {
+///     backend: "self-measured",
+///     assurance: AssuranceLevel::L3MeasuredBoot,
+///     subject: AttestedSubject::SelfMeasuredNode,
+///     subject_key_sha256: None,
+///     proves: BTreeSet::new(),
+///     not_proven: BTreeSet::new(),
+///     launch: None,
+/// };
+/// ```
 #[derive(Clone, Debug)]
 pub struct VerifiedAttestation {
     /// Stable backend identifier (e.g. `"self-measured"`).
-    pub backend: &'static str,
+    backend: &'static str,
     /// Normalized assurance this result carries.
-    pub assurance: AssuranceLevel,
+    assurance: AssuranceLevel,
     /// What the backend names as the attested subject.
-    pub subject: AttestedSubject,
+    subject: AttestedSubject,
     /// SHA-256 of the attested subject's **signing key** — the 32-byte Ed25519
     /// public key that this subject signs on its own behalf with — when the
     /// backend binds such a key. This is what lets a relying party close the
@@ -148,16 +177,81 @@ pub struct VerifiedAttestation {
     /// binding only when this is `Some`, and its contract requires the caller to
     /// have obtained `signer_pubkey` from the attested SVID itself when it is
     /// `None`.
-    pub subject_key_sha256: Option<[u8; 32]>,
+    subject_key_sha256: Option<[u8; 32]>,
     /// Claims the backend affirmatively established.
-    pub proves: BTreeSet<Claim>,
+    proves: BTreeSet<Claim>,
     /// Claims the backend explicitly could NOT establish.
-    pub not_proven: BTreeSet<Claim>,
+    not_proven: BTreeSet<Claim>,
     /// The launch measurement, when this backend is measurement-based.
-    pub launch: Option<LaunchAttestation>,
+    launch: Option<LaunchAttestation>,
 }
 
 impl VerifiedAttestation {
+    /// Private outside this crate — see the struct's own doc comment.
+    pub(crate) fn new(
+        backend: &'static str,
+        assurance: AssuranceLevel,
+        subject: AttestedSubject,
+        subject_key_sha256: Option<[u8; 32]>,
+        proves: BTreeSet<Claim>,
+        not_proven: BTreeSet<Claim>,
+        launch: Option<LaunchAttestation>,
+    ) -> Self {
+        Self {
+            backend,
+            assurance,
+            subject,
+            subject_key_sha256,
+            proves,
+            not_proven,
+            launch,
+        }
+    }
+
+    /// Test-only synthetic constructor — see the struct's own doc comment.
+    /// Bypasses all backend verification; never reachable from a normal build.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn for_test(
+        backend: &'static str,
+        assurance: AssuranceLevel,
+        subject: AttestedSubject,
+        subject_key_sha256: Option<[u8; 32]>,
+        proves: BTreeSet<Claim>,
+        not_proven: BTreeSet<Claim>,
+        launch: Option<LaunchAttestation>,
+    ) -> Self {
+        Self::new(
+            backend,
+            assurance,
+            subject,
+            subject_key_sha256,
+            proves,
+            not_proven,
+            launch,
+        )
+    }
+
+    /// Stable backend identifier (e.g. `"self-measured"`).
+    pub fn backend(&self) -> &'static str {
+        self.backend
+    }
+
+    /// What the backend names as the attested subject.
+    pub fn subject(&self) -> &AttestedSubject {
+        &self.subject
+    }
+
+    /// SHA-256 of the attested subject's bound signing key, when the backend
+    /// established one. See the field's own doc comment for the `None` contract.
+    pub fn subject_key_sha256(&self) -> Option<[u8; 32]> {
+        self.subject_key_sha256
+    }
+
+    /// The launch measurement, when this backend is measurement-based.
+    pub fn launch(&self) -> Option<&LaunchAttestation> {
+        self.launch.as_ref()
+    }
+
     /// True iff the backend affirmatively proved `claim`.
     pub fn proves(&self, claim: Claim) -> bool {
         self.proves.contains(&claim)
@@ -172,6 +266,20 @@ impl VerifiedAttestation {
     /// The normalized assurance level.
     pub fn assurance(&self) -> AssuranceLevel {
         self.assurance
+    }
+
+    /// The full set of claims the backend affirmatively established. Prefer
+    /// [`Self::proves`] for a single membership check; this is for whole-set
+    /// operations (e.g. disjointness with [`Self::unproven_claims`]).
+    pub fn proven_claims(&self) -> &BTreeSet<Claim> {
+        &self.proves
+    }
+
+    /// The full set of claims the backend explicitly could NOT establish. Prefer
+    /// [`Self::cannot_prove`] for a single membership check; this is for
+    /// whole-set operations.
+    pub fn unproven_claims(&self) -> &BTreeSet<Claim> {
+        &self.not_proven
     }
 }
 
@@ -210,10 +318,21 @@ pub trait SvidAttestationBackend: Send + Sync {
 /// [`Claim::UnmodifiedArtifact`], conditional on trusting the node's key, and
 /// explicitly does not prove a hardware-rooted key, a stable device identity,
 /// measured boot, or continuous liveness.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SelfMeasuredBackend;
+///
+/// It holds the trust bundle of the node whose CA signs the SVIDs it verifies: a
+/// launch claim is worth only the signature over it, so there is no constructor
+/// without one, and no `Default` (ADR 0007 B-1).
+#[derive(Debug, Clone)]
+pub struct SelfMeasuredBackend {
+    trust_bundle: crate::TrustBundle,
+}
 
 impl SelfMeasuredBackend {
+    /// A backend that accepts only SVIDs chaining to `trust_bundle`.
+    pub fn new(trust_bundle: crate::TrustBundle) -> Self {
+        Self { trust_bundle }
+    }
+
     /// The claims a self-measured software attestation can / cannot establish.
     fn claim_profile() -> (BTreeSet<Claim>, BTreeSet<Claim>) {
         let proves = BTreeSet::from([Claim::UnmodifiedArtifact]);
@@ -243,7 +362,12 @@ impl SvidAttestationBackend for SelfMeasuredBackend {
         requirements: &AttestationRequirements,
         require_attestation: bool,
     ) -> Result<Option<VerifiedAttestation>> {
-        match verify_attested_svid(chain_pem, requirements, require_attestation)? {
+        match verify_attested_svid(
+            chain_pem,
+            &self.trust_bundle,
+            requirements,
+            require_attestation,
+        )? {
             Some(launch) => {
                 let (proves, not_proven) = Self::claim_profile();
                 // Self-measurement attests the launched artifact, not a key — but
@@ -255,15 +379,15 @@ impl SvidAttestationBackend for SelfMeasuredBackend {
                 let subject_key_sha256 = pem::parse(chain_pem).ok().and_then(|leaf| {
                     crate::attestation::extract_mediation_key_binding(leaf.contents())
                 });
-                Ok(Some(VerifiedAttestation {
-                    backend: self.id(),
-                    assurance: self.assurance(),
-                    subject: AttestedSubject::SelfMeasuredNode,
+                Ok(Some(VerifiedAttestation::new(
+                    self.id(),
+                    self.assurance(),
+                    AttestedSubject::SelfMeasuredNode,
                     subject_key_sha256,
                     proves,
                     not_proven,
-                    launch: Some(launch),
-                }))
+                    Some(launch),
+                )))
             }
             None => Ok(None),
         }
@@ -276,8 +400,7 @@ mod tests {
     use crate::{CaClient, CsrOptions, Identity, SelfSignedCa};
     use std::time::Duration;
 
-    async fn mint_chain(attested: bool) -> (String, LaunchAttestation) {
-        let ca = SelfSignedCa::new("test.local").unwrap();
+    async fn mint_chain(ca: &SelfSignedCa, attested: bool) -> (String, LaunchAttestation) {
         let identity = Identity::for_pod("test.local", "pod-1");
         let cs = CsrOptions::new(identity.to_spiffe_uri())
             .generate()
@@ -315,8 +438,9 @@ mod tests {
 
     #[tokio::test]
     async fn self_measured_backend_normalizes_and_carries_not_proven() {
-        let backend = SelfMeasuredBackend;
-        let (chain, att) = mint_chain(true).await;
+        let ca = SelfSignedCa::new("test.local").unwrap();
+        let backend = SelfMeasuredBackend::new(ca.trust_bundle().clone());
+        let (chain, att) = mint_chain(&ca, true).await;
         let req = AttestationRequirements::exact(
             *att.kernel_hash(),
             *att.rootfs_hash(),
@@ -328,9 +452,9 @@ mod tests {
             .expect("verify ok")
             .expect("attestation present");
 
-        assert_eq!(va.backend, "self-measured");
+        assert_eq!(va.backend(), "self-measured");
         assert_eq!(va.assurance(), AssuranceLevel::L1Software);
-        assert_eq!(va.subject, AttestedSubject::SelfMeasuredNode);
+        assert_eq!(va.subject(), &AttestedSubject::SelfMeasuredNode);
         // Proves exactly the artifact match…
         assert!(va.proves(Claim::UnmodifiedArtifact));
         // …and is explicit about the hardware-root gap it CANNOT close.
@@ -343,8 +467,9 @@ mod tests {
 
     #[tokio::test]
     async fn self_measured_backend_reds_on_drift_and_fails_closed_on_absent() {
-        let backend = SelfMeasuredBackend;
-        let (chain, att) = mint_chain(true).await;
+        let ca = SelfSignedCa::new("test.local").unwrap();
+        let backend = SelfMeasuredBackend::new(ca.trust_bundle().clone());
+        let (chain, att) = mint_chain(&ca, true).await;
 
         // Drift: one wrong expected hash → Err.
         let mut wrong = *att.kernel_hash();
@@ -353,13 +478,17 @@ mod tests {
         assert!(backend.verify_svid(&chain, &drifted, true).is_err());
 
         // Absent + require → Err (fail-closed); absent + !require → Ok(None).
-        let (plain, _) = mint_chain(false).await;
-        assert!(backend
-            .verify_svid(&plain, &AttestationRequirements::any(), true)
-            .is_err());
-        assert!(backend
-            .verify_svid(&plain, &AttestationRequirements::any(), false)
-            .expect("absent-not-required ok")
-            .is_none());
+        let (plain, _) = mint_chain(&ca, false).await;
+        assert!(
+            backend
+                .verify_svid(&plain, &AttestationRequirements::any(), true)
+                .is_err()
+        );
+        assert!(
+            backend
+                .verify_svid(&plain, &AttestationRequirements::any(), false)
+                .expect("absent-not-required ok")
+                .is_none()
+        );
     }
 }

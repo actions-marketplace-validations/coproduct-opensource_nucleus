@@ -59,8 +59,8 @@
 //! runtime-threading (PR2) obligation, flagged here so it cannot be lost.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use portcullis_core::delegation::DelegationScope;
 use portcullis_core::Operation;
+use portcullis_core::delegation::DelegationScope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -134,6 +134,15 @@ pub struct BlockClaim {
     pub ttl: u64,
     /// Ed25519 verifying-key bytes of the block's issuer/attenuator.
     pub issuer_vk: [u8; 32],
+    /// The authority this token was derived from (#2486): the fingerprint of
+    /// the `LatticeCertificate` the issuing node had granted the task. Signed
+    /// (it is inside `signing_bytes`), carried UNCHANGED across attenuation
+    /// hops (`verify` refuses a chain that switches it), and optional so a
+    /// token minted before certificate-bound tokens still verifies: absent
+    /// means "no field", and `skip_serializing_if` keeps its signing bytes
+    /// byte-identical to the v1 layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<[u8; 32]>,
 }
 
 /// A [`BlockClaim`] plus the issuer's Ed25519 signature over its
@@ -203,6 +212,8 @@ pub enum TokenError {
     /// (replay / stale token).
     #[error("effective nonce mismatch (replay)")]
     NonceMismatch,
+    #[error("block {block} names a different authority than its parent")]
+    AuthoritySwitched { block: usize },
 }
 
 /// Domain-tagged canonical bytes a block's issuer signs over. Binds the
@@ -227,6 +238,57 @@ fn block_hash(task_id: &str, claim: &BlockClaim) -> [u8; 32] {
     out
 }
 
+/// The three strings a tool-proxy is launched with to verify its session task
+/// token: `NUCLEUS_TASK_TOKEN`, `NUCLEUS_TASK_TOKEN_NONCE`,
+/// `NUCLEUS_TASK_TOKEN_ISSUER`.
+#[derive(Clone)]
+pub struct MintedTaskToken {
+    /// `serde_json` serialization of the [`SignedTaskRef`].
+    pub token_json: String,
+    /// Lowercase hex of the 16-byte effective nonce.
+    pub nonce_hex: String,
+    /// Lowercase hex of the 32-byte issuer PUBLIC key (never the private half).
+    pub issuer_hex: String,
+}
+
+/// Mint a session task token granting exactly `operations`, the one mint
+/// every launcher of a tool-proxy uses.
+///
+/// Callers pass `PermissionLattice::granted_operations()` of the policy the
+/// proxy will enforce -- that call is the scope decision; this function only
+/// signs it. A fresh CSPRNG nonce is drawn per call, so no two sessions share
+/// an effective nonce. `authority` binds the token to a pod certificate's
+/// fingerprint when the proxy is launched with one (#2486).
+///
+/// It lives here, beside the token, because it has two callers: the node,
+/// minting per pod, and the local launchers (`nucleus shell`, `nucleus run
+/// --local`), which minted nothing -- so their proxies started `Missing` and
+/// every preflight's `InScopeWithTask` refused, `ls` included (2026-09-29).
+pub fn mint_session_task_token(
+    task_id: &str,
+    operations: Vec<Operation>,
+    ttl_secs: u64,
+    now_unix: u64,
+    issuer: &SigningKey,
+    authority: Option<[u8; 32]>,
+) -> Result<MintedTaskToken, serde_json::Error> {
+    use rand_core::RngCore as _;
+    let mut nonce = [0u8; 16];
+    rand_core::OsRng.fill_bytes(&mut nonce);
+    let scope = TokenScope::new(operations, Vec::new());
+    let token = match authority {
+        Some(fp) => SignedTaskRef::issue_under_authority(
+            task_id, scope, nonce, now_unix, ttl_secs, issuer, fp,
+        ),
+        None => SignedTaskRef::issue(task_id, scope, nonce, now_unix, ttl_secs, issuer),
+    };
+    Ok(MintedTaskToken {
+        token_json: serde_json::to_string(&token)?,
+        nonce_hex: hex::encode(nonce),
+        issuer_hex: hex::encode(issuer.verifying_key().to_bytes()),
+    })
+}
+
 impl SignedTaskRef {
     /// Issue a fresh root token: a single block granting `scope`, signed by
     /// `issuer`. (The `SigningKey` is supplied by the caller — e.g. a
@@ -239,6 +301,41 @@ impl SignedTaskRef {
         ttl: u64,
         issuer: &SigningKey,
     ) -> Self {
+        Self::issue_with(task_id, scope, nonce, issued_at, ttl, issuer, None)
+    }
+
+    /// [`Self::issue`] bound to an authority: the fingerprint of the
+    /// certificate the issuer had granted the task (#2486). A verifier that
+    /// holds that certificate refuses a token naming another.
+    pub fn issue_under_authority(
+        task_id: impl Into<String>,
+        scope: TokenScope,
+        nonce: [u8; 16],
+        issued_at: u64,
+        ttl: u64,
+        issuer: &SigningKey,
+        authority: [u8; 32],
+    ) -> Self {
+        Self::issue_with(
+            task_id,
+            scope,
+            nonce,
+            issued_at,
+            ttl,
+            issuer,
+            Some(authority),
+        )
+    }
+
+    fn issue_with(
+        task_id: impl Into<String>,
+        scope: TokenScope,
+        nonce: [u8; 16],
+        issued_at: u64,
+        ttl: u64,
+        issuer: &SigningKey,
+        authority: Option<[u8; 32]>,
+    ) -> Self {
         let task_id = task_id.into();
         let claim = BlockClaim {
             scope,
@@ -247,6 +344,7 @@ impl SignedTaskRef {
             issued_at,
             ttl,
             issuer_vk: issuer.verifying_key().to_bytes(),
+            authority,
         };
         let sig = issuer
             .sign(&signing_bytes(&task_id, &claim))
@@ -287,6 +385,8 @@ impl SignedTaskRef {
             issued_at,
             ttl,
             issuer_vk: attenuator.verifying_key().to_bytes(),
+            // The authority is the ROOT's and never changes across hops.
+            authority: parent.claim.authority,
         };
         let sig = attenuator
             .sign(&signing_bytes(&next.task_id, &claim))
@@ -300,6 +400,11 @@ impl SignedTaskRef {
     /// only for an empty (invalid) token.
     pub fn effective_scope(&self) -> Option<&TokenScope> {
         self.blocks.last().map(|b| &b.claim.scope)
+    }
+
+    /// The authority the root block was issued under, if any (#2486).
+    pub fn authority(&self) -> Option<[u8; 32]> {
+        self.blocks.first().and_then(|b| b.claim.authority)
     }
 
     /// **The verification gate.** Returns the effective granted scope, or a
@@ -371,6 +476,11 @@ impl SignedTaskRef {
                 if !block.claim.scope.is_subset_of(&parent.claim.scope) {
                     return Err(TokenError::ScopeWidened { block: i });
                 }
+                // 5b. The authority is fixed at the root: a hop may not re-home
+                //     the token under another certificate (#2486).
+                if block.claim.authority != parent.claim.authority {
+                    return Err(TokenError::AuthoritySwitched { block: i });
+                }
             }
         }
 
@@ -393,9 +503,12 @@ mod tests {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    const N0: [u8; 16] = [0u8; 16];
-    const N1: [u8; 16] = [1u8; 16];
-    const N2: [u8; 16] = [2u8; 16];
+    fn fresh_nonce() -> [u8; 16] {
+        use rand_core::RngCore as _;
+        let mut rng = rand_core::OsRng;
+        let high = u128::from(rng.next_u64()) << 64;
+        (high | u128::from(rng.next_u64())).to_be_bytes()
+    }
 
     fn root_scope() -> TokenScope {
         TokenScope::new(
@@ -404,18 +517,19 @@ mod tests {
         )
     }
 
-    fn root_token(issuer: &SigningKey) -> SignedTaskRef {
-        SignedTaskRef::issue("task-1", root_scope(), N0, 1_000, 500, issuer)
+    fn root_token(issuer: &SigningKey, nonce: [u8; 16]) -> SignedTaskRef {
+        SignedTaskRef::issue("task-1", root_scope(), nonce, 1_000, 500, issuer)
     }
 
     // 1. A valid, honestly-signed token verifies under the issuer key.
     #[test]
     fn valid_token_verifies() {
+        let root_nonce = fresh_nonce();
         let issuer = key(1);
         let vk = issuer.verifying_key().to_bytes();
-        let token = root_token(&issuer);
+        let token = root_token(&issuer, root_nonce);
         let scope = token
-            .verify(&vk, 1_200, &N0)
+            .verify(&vk, 1_200, &root_nonce)
             .expect("honest token must verify");
         assert_eq!(scope, &root_scope());
     }
@@ -423,9 +537,10 @@ mod tests {
     // 2a. A tampered scope byte (mutated after signing) is rejected.
     #[test]
     fn tampered_scope_is_rejected() {
+        let root_nonce = fresh_nonce();
         let issuer = key(1);
         let vk = issuer.verifying_key().to_bytes();
-        let mut token = root_token(&issuer);
+        let mut token = root_token(&issuer, root_nonce);
         // Widen the signed scope after the fact — signature no longer matches.
         token.blocks[0]
             .claim
@@ -433,7 +548,7 @@ mod tests {
             .allowed_operations
             .push(Operation::RunBash);
         assert_eq!(
-            token.verify(&vk, 1_200, &N0),
+            token.verify(&vk, 1_200, &root_nonce),
             Err(TokenError::BadSignature { block: 0 })
         );
     }
@@ -441,13 +556,14 @@ mod tests {
     // 2b. A signature made by the wrong key is rejected (root issuer pinned).
     #[test]
     fn wrong_key_signature_is_rejected() {
+        let root_nonce = fresh_nonce();
         let issuer = key(1);
         let attacker = key(9);
         // Token signed by the attacker, but verified against the honest root.
-        let token = root_token(&attacker);
+        let token = root_token(&attacker, root_nonce);
         let honest_vk = issuer.verifying_key().to_bytes();
         assert_eq!(
-            token.verify(&honest_vk, 1_200, &N0),
+            token.verify(&honest_vk, 1_200, &root_nonce),
             Err(TokenError::RootIssuerMismatch)
         );
     }
@@ -461,18 +577,22 @@ mod tests {
             task_id: "task-1".to_string(),
             blocks: Vec::new(),
         };
-        assert_eq!(token.verify(&vk, 1_200, &N0), Err(TokenError::Empty));
+        assert_eq!(
+            token.verify(&vk, 1_200, &fresh_nonce()),
+            Err(TokenError::Empty)
+        );
     }
 
     // 3b. A block with an empty signature is rejected (malformed → BadSignature).
     #[test]
     fn empty_signature_block_is_rejected() {
+        let root_nonce = fresh_nonce();
         let issuer = key(1);
         let vk = issuer.verifying_key().to_bytes();
-        let mut token = root_token(&issuer);
+        let mut token = root_token(&issuer, root_nonce);
         token.blocks[0].sig = Vec::new();
         assert_eq!(
-            token.verify(&vk, 1_200, &N0),
+            token.verify(&vk, 1_200, &root_nonce),
             Err(TokenError::BadSignature { block: 0 })
         );
     }
@@ -480,19 +600,20 @@ mod tests {
     // 4. child ⊆ parent attenuation is accepted (check-all-blocks passes).
     #[test]
     fn child_subset_attenuation_accepted() {
+        let child_nonce = fresh_nonce();
         let root = key(1);
         let child = key(2);
         let root_vk = root.verifying_key().to_bytes();
-        let token = root_token(&root).attenuate(
+        let token = root_token(&root, fresh_nonce()).attenuate(
             // Tighten: drop EditFiles, narrow paths under src/**.
             TokenScope::new(vec![Operation::ReadFiles], vec!["src/lib.rs".to_string()]),
-            N1,
+            child_nonce,
             1_000,
             500,
             &child,
         );
         let scope = token
-            .verify(&root_vk, 1_200, &N1)
+            .verify(&root_vk, 1_200, &child_nonce)
             .expect("subset attenuation must verify");
         assert_eq!(
             scope,
@@ -503,22 +624,23 @@ mod tests {
     // 5a. A child that adds an operation not held by the parent is rejected.
     #[test]
     fn widening_operation_is_rejected() {
+        let child_nonce = fresh_nonce();
         let root = key(1);
         let child = key(2);
         let root_vk = root.verifying_key().to_bytes();
-        let token = root_token(&root).attenuate(
+        let token = root_token(&root, fresh_nonce()).attenuate(
             // RunBash is NOT in the parent scope → widening.
             TokenScope::new(
                 vec![Operation::ReadFiles, Operation::RunBash],
                 vec!["src/lib.rs".to_string()],
             ),
-            N1,
+            child_nonce,
             1_000,
             500,
             &child,
         );
         assert_eq!(
-            token.verify(&root_vk, 1_200, &N1),
+            token.verify(&root_vk, 1_200, &child_nonce),
             Err(TokenError::ScopeWidened { block: 1 })
         );
     }
@@ -527,14 +649,15 @@ mod tests {
     // it is caught even when it is a *deep* block (check-ALL-blocks).
     #[test]
     fn widening_path_in_deep_block_is_rejected() {
+        let grandchild_nonce = fresh_nonce();
         let root = key(1);
         let child = key(2);
         let grandchild = key(3);
         let root_vk = root.verifying_key().to_bytes();
-        let token = root_token(&root)
+        let token = root_token(&root, fresh_nonce())
             .attenuate(
                 TokenScope::new(vec![Operation::ReadFiles], vec!["src/**".to_string()]),
-                N1,
+                fresh_nonce(),
                 1_000,
                 500,
                 &child,
@@ -542,13 +665,13 @@ mod tests {
             .attenuate(
                 // "etc/**" is outside the parent's "src/**" → widening at block 2.
                 TokenScope::new(vec![Operation::ReadFiles], vec!["etc/**".to_string()]),
-                N2,
+                grandchild_nonce,
                 1_000,
                 500,
                 &grandchild,
             );
         assert_eq!(
-            token.verify(&root_vk, 1_200, &N2),
+            token.verify(&root_vk, 1_200, &grandchild_nonce),
             Err(TokenError::ScopeWidened { block: 2 })
         );
     }
@@ -556,26 +679,30 @@ mod tests {
     // 6a. An expired token (issued_at + ttl < now) is rejected.
     #[test]
     fn expired_token_is_rejected() {
+        let root_nonce = fresh_nonce();
         let issuer = key(1);
         let vk = issuer.verifying_key().to_bytes();
-        let token = root_token(&issuer); // issued_at=1000, ttl=500 → deadline 1500
+        let token = root_token(&issuer, root_nonce); // issued_at=1000, ttl=500 → deadline 1500
         assert_eq!(
-            token.verify(&vk, 1_501, &N0),
+            token.verify(&vk, 1_501, &root_nonce),
             Err(TokenError::Expired { block: 0 })
         );
         // Exactly at the deadline is still valid (deadline < now is the reject).
-        assert!(token.verify(&vk, 1_500, &N0).is_ok());
+        assert!(token.verify(&vk, 1_500, &root_nonce).is_ok());
     }
 
     // 6b. A replay with the wrong (stale) nonce is rejected.
     #[test]
     fn nonce_mismatch_is_rejected() {
+        let root_nonce = fresh_nonce();
         let issuer = key(1);
         let vk = issuer.verifying_key().to_bytes();
-        let token = root_token(&issuer);
+        let token = root_token(&issuer, root_nonce);
         // Correct signature, in-date, but the presenter's nonce is stale.
+        let mut stale = root_nonce;
+        stale[0] ^= 1;
         assert_eq!(
-            token.verify(&vk, 1_200, &N1),
+            token.verify(&vk, 1_200, &stale),
             Err(TokenError::NonceMismatch)
         );
     }
@@ -583,12 +710,13 @@ mod tests {
     // 6c. A spliced/reordered chain (bad parent_hash) is rejected.
     #[test]
     fn broken_lineage_is_rejected() {
+        let child_nonce = fresh_nonce();
         let root = key(1);
         let child = key(2);
         let root_vk = root.verifying_key().to_bytes();
-        let mut token = root_token(&root).attenuate(
+        let mut token = root_token(&root, fresh_nonce()).attenuate(
             TokenScope::new(vec![Operation::ReadFiles], vec!["src/lib.rs".to_string()]),
-            N1,
+            child_nonce,
             1_000,
             500,
             &child,
@@ -601,7 +729,7 @@ mod tests {
             .to_bytes()
             .to_vec();
         assert_eq!(
-            token.verify(&root_vk, 1_200, &N1),
+            token.verify(&root_vk, 1_200, &child_nonce),
             Err(TokenError::BrokenLineage { block: 1 })
         );
     }
@@ -615,6 +743,7 @@ mod tests {
     //    reverted to non-strict `.verify()`, this token would (wrongly) pass.
     #[test]
     fn small_order_issuer_key_is_rejected_by_verify_strict() {
+        let root_nonce = fresh_nonce();
         // Identity/neutral point encoding — a small-order public key.
         let mut id = [0u8; 32];
         id[0] = 1;
@@ -625,10 +754,11 @@ mod tests {
         let claim = BlockClaim {
             scope: root_scope(),
             parent_hash: None,
-            nonce: N0,
+            nonce: root_nonce,
             issued_at: 1_000,
             ttl: 500,
             issuer_vk: id,
+            authority: None,
         };
         let token = SignedTaskRef {
             task_id: "task-1".to_string(),
@@ -640,7 +770,7 @@ mod tests {
         // Pin the trust anchor to the small-order key itself, so the ONLY thing
         // standing between the forgery and acceptance is verify_strict.
         assert_eq!(
-            token.verify(&id, 1_200, &N0),
+            token.verify(&id, 1_200, &root_nonce),
             Err(TokenError::BadSignature { block: 0 }),
             "small-order identity key must be REJECTED by verify_strict; a revert \
              to non-strict verify() would ACCEPT this forged root token"
@@ -651,13 +781,15 @@ mod tests {
     // rejected too — from_bytes/verify_strict refuse it.
     #[test]
     fn all_zeros_issuer_key_is_rejected() {
+        let root_nonce = fresh_nonce();
         let claim = BlockClaim {
             scope: root_scope(),
             parent_hash: None,
-            nonce: N0,
+            nonce: root_nonce,
             issued_at: 1_000,
             ttl: 500,
             issuer_vk: [0u8; 32],
+            authority: None,
         };
         let token = SignedTaskRef {
             task_id: "task-1".to_string(),
@@ -667,8 +799,98 @@ mod tests {
             }],
         };
         assert_eq!(
-            token.verify(&[0u8; 32], 1_200, &N0),
+            token.verify(&[0u8; 32], 1_200, &root_nonce),
             Err(TokenError::BadSignature { block: 0 })
         );
+    }
+
+    // ── #2486: the authority claim ──────────────────────────────────────────
+
+    const AUTH: [u8; 32] = [0xaa; 32];
+
+    /// Minted under an authority, the token carries it, verifies, and an
+    /// attenuation hop carries the SAME authority forward.
+    #[test]
+    fn an_authority_bound_token_carries_it_through_attenuation() {
+        let root_nonce = fresh_nonce();
+        let child_nonce = fresh_nonce();
+        let issuer = key(1);
+        let vk = issuer.verifying_key().to_bytes();
+        let token = SignedTaskRef::issue_under_authority(
+            "task-1",
+            root_scope(),
+            root_nonce,
+            1_000,
+            500,
+            &issuer,
+            AUTH,
+        );
+        assert_eq!(token.authority(), Some(AUTH));
+        assert!(token.verify(&vk, 1_200, &root_nonce).is_ok());
+
+        let child = token.attenuate(
+            TokenScope::new(vec![Operation::ReadFiles], vec!["src/**".to_string()]),
+            child_nonce,
+            1_100,
+            300,
+            &key(2),
+        );
+        assert_eq!(child.blocks[1].claim.authority, Some(AUTH));
+        assert!(child.verify(&vk, 1_200, &child_nonce).is_ok());
+
+        // Round-trips through JSON with the field present.
+        let json = serde_json::to_string(&token).unwrap();
+        assert!(json.contains("\"authority\""));
+        let back: SignedTaskRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, token);
+    }
+
+    /// A hop that re-homes the token under another authority is refused —
+    /// even when the hop is otherwise honestly signed and narrower.
+    #[test]
+    fn a_hop_that_switches_authority_is_refused() {
+        let child_nonce = fresh_nonce();
+        let issuer = key(1);
+        let vk = issuer.verifying_key().to_bytes();
+        let token = SignedTaskRef::issue_under_authority(
+            "task-1",
+            root_scope(),
+            fresh_nonce(),
+            1_000,
+            500,
+            &issuer,
+            AUTH,
+        );
+        let mut child = token.attenuate(
+            TokenScope::new(vec![Operation::ReadFiles], vec!["src/**".to_string()]),
+            child_nonce,
+            1_100,
+            300,
+            &key(2),
+        );
+        // Re-home and re-sign the hop with its own (attenuator) key.
+        child.blocks[1].claim.authority = Some([0xbb; 32]);
+        child.blocks[1].sig = key(2)
+            .sign(&signing_bytes(&child.task_id, &child.blocks[1].claim))
+            .to_bytes()
+            .to_vec();
+        assert_eq!(
+            child.verify(&vk, 1_200, &child_nonce),
+            Err(TokenError::AuthoritySwitched { block: 1 })
+        );
+    }
+
+    /// Compatibility: a token minted with no authority (the v1 layout) still
+    /// verifies, has no authority, and its JSON carries no field at all —
+    /// so its signing bytes are byte-identical to before #2486.
+    #[test]
+    fn a_token_without_an_authority_still_verifies_and_serializes_as_before() {
+        let root_nonce = fresh_nonce();
+        let issuer = key(1);
+        let vk = issuer.verifying_key().to_bytes();
+        let token = root_token(&issuer, root_nonce);
+        assert_eq!(token.authority(), None);
+        assert!(token.verify(&vk, 1_200, &root_nonce).is_ok());
+        assert!(!serde_json::to_string(&token).unwrap().contains("authority"));
     }
 }

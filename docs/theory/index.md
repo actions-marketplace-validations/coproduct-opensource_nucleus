@@ -14,27 +14,24 @@ its verification status (Lean proofs, Kani BMC, or unit tests).
   retraction, Galois connection, and free-forgetful adjunction between raw
   and checked ActionTerms.
 
-- [IFC Semilattice](ifc-semilattice.md) — The `IFCLabel` join operation as
-  a bounded semilattice with covariant (confidentiality, provenance) and
-  contravariant (integrity, authority) dimensions. Lean proofs in
-  `IFCSemilatticeProofs.lean`. Implements `Lattice` trait.
+- [GKAT's fixed point](gkat-fixed-point.md) — Why the guarded fragment, what
+  the `while` axiom costs (unique fixed point + guardedness, completeness open),
+  and the bridge to the least-fixed-point exposure ratchet
+  (`GkatGuardedLoopBridge.lean`). Every `Gkat*.lean` file is in the proven
+  tier — on the `lake build` list of
+  `.github/workflows/portcullis-core-proven-lean.yml`, on no research-tier
+  allowlist, and so under the `sorry` ban.
+
+- [GKAT inexpressibility](gkat-inexpressibility-plan.md) — Research plan for the
+  first machine-checked "no GKAT expression denotes `L`" result, via the nesting
+  coequation `W`. Milestone 1 landed; 2–5 open. Sections are appended in
+  discovery order, so the later ones supersede the earlier "honest assessment".
+
+- [From a label to a decision](labels-and-decisions.md) — Follow mixed-trust
+  inputs through the IFC join, labeled types, Heyting implication, Belnap
+  verdicts and affine discharge witnesses.
 
 ## Implemented (not yet documented)
-
-- **Belnap Bilattice** — `Verdict` in `bilattice.rs`. Four-valued policy
-  logic with truth and knowledge orderings. Implements `Lattice` (truth axis)
-  and `BoundedLattice`. De Morgan duality verified by unit tests.
-
-- **Heyting Algebra** — `CapabilityLattice` in `heyting.rs`. 13-dimensional
-  product of bounded chains. Implements `Lattice`, `BoundedLattice`,
-  `DistributiveLattice`, `HeytingAlgebra`. Adjunction verified by Kani.
-
-- **Labeled Type System** — `Labeled<T, I, C>` in `labeled.rs`. Compile-time
-  IFC via phantom types. `IntegAtLeast<Floor>` and `ConfAtMost<Ceiling>` as
-  subtyping constraints.
-
-- **Discharge Witnesses** — `Discharged<O>` in `discharge.rs`. Linear proof
-  tokens with private `Seal` field. `RepairHint` for automated self-repair.
 
 - **Galois Connections** — `TrustDomainBridge` in `galois.rs`. Principled
   trust domain translation with adjunction verification.

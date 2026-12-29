@@ -30,6 +30,26 @@
 //! the Lean-parity proptests, signed receipts, or HTTP contracts.
 
 #![forbid(unsafe_code)]
+// ADR 0007 totality: a function whose signature says it returns is lying if it
+// panics. Denied for the shipped build only — `assert!` IS a panic, so denying
+// inside `#[cfg(test)]` would forbid the thing tests are made of. This is the
+// same line `is_production_path` draws when it strips the test region.
+//
+// Added because this crate measures ZERO of all seven lints today, per
+// `clippy.toml`'s own rule: entries are added only when the tree is already
+// clean of them.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo
+    )
+)]
 
 use std::fmt;
 use std::str::FromStr;
@@ -168,7 +188,7 @@ impl From<MicroUsd> for u64 {
 impl From<MicroUsd> for u128 {
     #[inline]
     fn from(m: MicroUsd) -> Self {
-        m.0 as u128
+        u128::from(m.0)
     }
 }
 
@@ -491,10 +511,10 @@ mod laws {
         #[test]
         fn saturating_from_u128_clamps(v in any::<u128>()) {
             let got = MicroUsd::saturating_from_u128(v);
-            if v > u64::MAX as u128 {
+            if v > u128::from(u64::MAX) {
                 prop_assert_eq!(got, MicroUsd::MAX);
             } else {
-                prop_assert_eq!(got.get() as u128, v);
+                prop_assert_eq!(u128::from(got.get()), v);
             }
         }
 

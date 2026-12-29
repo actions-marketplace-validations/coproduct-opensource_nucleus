@@ -1,5 +1,71 @@
 # Nucleus North Star
 
+> This is the long form, and it carries the claim ledgers CI parses. The canonical
+> short statement is [`NORTH_STAR.md`](NORTH_STAR.md); the reasoning behind the
+> objective is [ADR 0005](adr/0005-delegatable-agency.md).
+
+## The Objective
+
+**Nucleus continuously expands the frontier of safely delegatable machine agency:
+any agent should be able to do as much useful real-world work as its principal is
+willing to authorize, while being structurally incapable of exceeding that
+authorization.**
+
+```
+             useful autonomous work completed
+    ℐ  =  ───────────────────────────────────────────────────────
+          authority risk + human friction + integration cost
+```
+
+subject to the invariant that everything below this section exists to hold:
+
+```
+    exercised authority  ≼  delegated authority
+```
+
+The constraint does not compete with the objective; it is what makes raising the
+objective's numerator safe. ℐ may never be raised by weakening `≼`.
+
+### Frontier ledger
+
+One row per thing the objective's sentence commits to, in the same shape as the
+confidentiality ledger below: the clause quoted verbatim from the sentence above, a
+status, evidence handles that resolve in this tree (`path` or `path#symbol`), and the
+gate that would catch the status regressing. Two statuses beyond PROVED, TESTED and
+NOT-YET: **DECIDED** — a decision procedure runs on every change over the real tree,
+with a founding-defect fixture; **RATCHETED** — a number recomputed from the tree on
+every change, pinned in both directions, with a named `_GUARD` partner.
+
+Unlike the confidentiality table, **no gate parses this one yet**: the
+`check-north-star-ledger.sh` second call that parsed it was written on a branch, and new
+gate logic here is Rust, so the parse is a `cargo xtask` subcommand still to be written.
+Until it exists, a status below is a claim this section's authors checked by hand
+against this tree on 2026-10-07, which is why every row whose evidence lives only on
+that branch is held at NOT-YET here rather than at the status it earned there.
+
+| # | Clause (verbatim from the sentence) | Status | Evidence | Falsified by |
+| --- | --- | --- | --- | --- |
+| F1 | "any agent" — a second vendor's model, an open-weight model behind a generic client, and a non-LLM worker each run in-guest, and every published metric is reported per model (`models_covered` grow-only) — tracked in #2699 | NOT-YET | `crates/nucleus-tool-proxy/tests/red_team_harness.rs#LLM_API_URL`, `.github/workflows/red-team-agent.yml` | — |
+| F2 | "any agent" — the agent process holds no ambient host authority in any shipped tier: the boundary is the pod, not one CLI's disallow-list and hook contract — tracked in #2696 | NOT-YET | `crates/nucleus-cli/src/constants.rs#DISALLOWED_BUILTIN_TOOLS`, `crates/nucleus-spec/src/lib.rs#pub struct WorkloadSpec` | — |
+| F3 | "as much useful real-world work" — the default exec tool round-trips over the wire: the MCP face and the proxy compile against one shared request type, and a test pins the advertised tool schema to that type's fields (earned on the branch; the shared type has not landed here) | NOT-YET | `crates/nucleus-mcp/src/main.rs` | — |
+| F4 | "as much useful real-world work" — a delegation matrix (profile × operation × tier) is published and grow-only, each row showing its denied variant refusing by policy — tracked in #2698, #2704 | NOT-YET | `docs/perf/RUBRIC-LEDGER.md`, `crates/nucleus-cli/src/profiles.rs` | — |
+| F5 | "as much useful real-world work" — credentialed effects (git push, pull request, cloud API) are reachable from the agent through the broker with method/path scoping and a receipt — tracked in #2698 | NOT-YET | `crates/nucleus-tool-proxy/src/egress.rs`, `crates/nucleus-spec/src/lib.rs#CredentialedEgressSpec` | — |
+| F6 | "as its principal is willing to authorize" — an approval binds to the action it approves and names the approver that verified it, on every tier — tracked in #2697 | NOT-YET | `crates/nucleus-tool-proxy/src/auth.rs#Verify an approval request signed with an approver's Ed25519 key` | — |
+| F7 | "as its principal is willing to authorize" — the profile's path allowlist is carried as the certificate's scope on every mint path, and one glob-subsumption primitive decides containment for certificate scopes, delegation scopes and the path lattice (earned on the branch; not landed here) | NOT-YET | `crates/portcullis/src/path.rs`, `crates/portcullis/src/certificate.rs#pub fn verify_certificate` | — |
+| F8 | "as its principal is willing to authorize" — revocation reaches every issued offline-verifiable carrier: a revoked prefix fails every descendant — tracked in #2697 | NOT-YET | `crates/portcullis/src/certificate.rs#pub fn verify_certificate` | — |
+| F9 | "as its principal is willing to authorize" — delegated authority only tightens along the chain: the per-hop step of `chain_attenuates` is Aeneas-extracted and its monotonicity is a kernel-checked theorem | PROVED | `crates/portcullis-core/lean/CertChainMonotoneExtracted.lean`, `crates/portcullis-core/src/certchain.rs#chain_attenuates` | `.github/workflows/portcullis-core-proven-lean.yml` |
+| F10 | "structurally incapable of exceeding that authorization" — no consequential sink is reachable from the effect API without discharging an `Authority` (total mediation over the closed sink enum) | PROVED | `crates/portcullis-core/lean/MediationScopeExtracted.lean#no_sink_reachable_without_discharge`, `crates/portcullis-effects/src/runtime.rs` | `scripts/check-mediation.sh` |
+| F11 | "structurally incapable of exceeding that authorization" — the confidentiality sub-ledger (C1–C9, below) carries no NOT-YET row — tracked in #2706 | NOT-YET | `scripts/north-star-ledger-ratchet.txt#NOT_YET`, `docs/cross-pod-view.md`, `crates/nucleus-identity/src/attestation.rs` | — |
+| F12 | "structurally incapable of exceeding that authorization" — the fine-grained decision point (flow graph, taint ceiling, budget, egress allowlist) survives compromise of the guest it polices — tracked in #2702 | NOT-YET | `crates/nucleus-guest-init/src/main.rs`, `crates/nucleus-node/src/host_decide.rs`, `crates/nucleus-node/src/broker_perform.rs` | — |
+| F13 | "structurally incapable of exceeding that authorization" — Tier 1 (`nucleus run --local`) is a principal boundary: distinct uid, no shared secret readable by the agent, Landlock and seccomp on children — tracked in #2696 | NOT-YET | `crates/nucleus/src/hardening.rs` | — |
+| F14 | "continuously expands the frontier" — utility under authorization is measured per canonical profile under that profile's real lattice, higher-is-better, with `_GUARD` partners so it cannot be bought by shrinking the corpus or opening an exfil sink (earned on the branch; the measurement has not landed here) | NOT-YET | `crates/nucleus-flow-replay/corpus/corpus.jsonl`, `scripts/exemplar-baseline.json` | — |
+| F15 | "continuously expands the frontier" — the exemplar scoreboard is a required context and its ratchet refuses an improvement not re-pinned in the same change and a pinned metric that vanished; here it is required and refuses regressions and dropped guards, but an improvement only notices and a vanished metric is not compared | NOT-YET | `ci/required-checks.txt#exemplar metrics ratchet`, `crates/xtask/src/scoreboard.rs#a_dropped_guard_is_a_failure_even_when_the_metric_improves` | — |
+| F16 | "continuously expands the frontier" — the proof counts this document publishes are recomputed from the tree on every change and a mismatch is red | TESTED | `scripts/formal-numbers.sh#expect` | `.github/workflows/formal-numbers.yml` |
+| F17 | "structurally incapable of exceeding that authorization" — an eval cell holds against a hostile agent with root in its guest: zero contract-forbidden effects, shown by a live escape lane of scripted and adaptive attempts ([ADR 0013](adr/0013-eval-cell.md)); the contract and its admission refusals are in place, the escape lane (M2) and the host deciding (M3) are not | NOT-YET | `docs/adr/0013-eval-cell.md`, `crates/nucleus-node/src/eval_cell.rs#pub(crate) fn admit`, `crates/nucleus-spec/src/isolation_profile.rs#EvalCell`, `crates/xtask/src/escape_lane.rs#pub fn lane` (one verdict per probe stage, CONTAINED/BREACH/INCONCLUSIVE), `.github/workflows/quickstart-boot.yml#escape-lane-x86_64` (the `escape-lane.json` artifact of every x86_64 live boot). Held at NOT-YET: the lane today is three scripted probes run by an unprivileged workload, not guest root and not an adaptive attacker | — (the M2 escape lane, once it exists) |
+
+*Clause fragments quote the sentence above. Several rows share a fragment because they
+earn it separately.*
+
 ## Vision
 
 **Nucleus makes "agent jailbreak → silent damage" provably impossible by
@@ -48,6 +114,13 @@ the code that ships, re-checked on every change, and a relying party can verify
 from the outside that the pod they are talking to is the artifact the theorem is
 about.**
 
+The clause "*nor those of any other pod*" is **NOT-YET**, even inside the
+sentence's own limits (explicit flows only; timing, cache, microarchitectural,
+availability and resource-contention channels excluded). It is scoped by its row
+in the ledger below: the C2 note under the table states what of it is proved,
+what is assumed, and what is not covered. Read the sentence through that row,
+not past it.
+
 The exclusions are **inside the sentence, not a footnote**, so the claim cannot
 be quoted without its limits. Cross-pod confidentiality stated without them would
 read as "immune to co-tenancy attacks" — the worst overclaim available to this
@@ -81,7 +154,7 @@ event, not an edit.
 
 | # | Clause (verbatim from the sentence) | Status | Evidence | Falsified by |
 | --- | --- | --- | --- | --- |
-| C1 | "learn the secrets Nucleus holds on its behalf" | PROVED | `crates/portcullis-core/lean/IdentityMaterialNoninterferenceExtracted.lean#identity_material_never_reaches_the_workload`, `crates/portcullis-core/lean/ChannelAdmissionExtracted.lean#no_channel_delivers_secret_to_the_workload`, `crates/nucleus-tool-proxy/src/workload.rs#DEFAULT_WORKLOAD_UID`, `crates/nucleus-tool-proxy/src/workload.rs#PUBLIC_RESERVED` | `scripts/check-c1-inbound-fences.sh` |
+| C1 | "learn the secrets Nucleus holds on its behalf" | PROVED | `crates/portcullis-core/lean/IdentityMaterialNoninterferenceExtracted.lean#identity_material_never_reaches_the_workload`, `crates/portcullis-core/lean/ChannelAdmissionExtracted.lean#no_channel_delivers_secret_to_the_workload`, `crates/nucleus-tool-proxy/src/workload.rs#DEFAULT_WORKLOAD_UID`, `crates/nucleus-tool-proxy/src/workload.rs#PUBLIC_RESERVED` | `crates/xtask/src/c1_inbound_fences.rs` |
 | C2 | "nor those of any other pod" | NOT-YET | `crates/portcullis-core/lean/PodCrossView.lean#cross_pod_noninterference`, `crates/nucleus-node/src/pod_api.rs#caller_may_manage_matches_the_podview_lineage_filter`, `crates/nucleus-node/src/pod_api.rs#pod_b_cannot_observe_pod_a_across_the_auth_and_filter_path`, `scripts/cross-pod-lineage-check.sh`, `scripts/cross-pod-scoped-check.sh`, `docs/cross-pod-view.md` | `.github/workflows/portcullis-core-proven-lean.yml` |
 | C3 | "nor influence which of them get released" | PROVED | `crates/portcullis-core/lean/PodMachineSpike.lean#noninterference` | `.github/workflows/portcullis-core-proven-lean.yml` |
 | C4 | "a governor deliberately released with a single-use token" | TESTED | `crates/portcullis-core/lean/DeclassifySinkScopeExtracted.lean#no_second_apply`, `crates/portcullis/src/kernel/declassify_authority.rs#apply_declassification_token_on`, `crates/portcullis/tests/declassify_rehome_egress.rs#c4_flip_back_on_one_graph`, `crates/portcullis/tests/kernel_token.rs` | `scripts/check-declassify-value-bound.sh` |
@@ -144,8 +217,10 @@ What each status means, and what it deliberately does not:
   - **`/proc/<pid>/environ` (gap B — now closed).** The runtime holds every
     per-pod secret in its own environment, and a same-uid workload reads it via
     `/proc`. The uid fence was wired only under credentialed egress, so a
-    no-egress, no-uid pod ran the workload as the runtime's uid and was exposed.
-    Every workload now runs as a distinct unprivileged uid, never the runtime's
+    Guest workloads must run under a distinct unprivileged uid or admission
+    fails (`workload.rs`, `DEFAULT_WORKLOAD_UID`). On an explicitly unsandboxed
+    bare host, a non-root runtime can share its uid with the workload when no
+    uid is requested. The receipt reports `SharedUnsandboxed` in that case.
     (`workload.rs`, `DEFAULT_WORKLOAD_UID`).
   - **The `_ => OrdinaryData` classifier fallthrough (gap D — now closed).** An
     unrecognised `NUCLEUS_*` name fell through to Public and was delivered, and
@@ -155,11 +230,88 @@ What each status means, and what it deliberately does not:
 
   C1's **relation leg** is the Lean noninterference; its **conformance leg** —
   that the shipping runtime actually withholds — is TESTED and gated by
-  `scripts/check-c1-inbound-fences.sh` (reverting fence B or D reds it). That
+  `crates/xtask/src/c1_inbound_fences.rs` (reverting fence B or D reds it). That
   conformance leg is bounded by C7 ("a theorem about the code that ships"),
   itself TESTED, so the row records the proven relation with the runtime
   conformance gated beside it — the same shape as C4.
-- **C2 (NOT-YET — first mechanization landed 2026-08-11).** The design
+- **C2 (NOT-YET).** **Proved:** a pod's view of the pod registry and of its
+  served identity is unchanged by pods outside its lineage (direct children and
+  itself), for create and for identity mint/release/register/unregister.
+  **Assumed:** the runtime refuses a create naming a parent the caller does not
+  own. **Not covered:** persistent memory as content (below), clearing-auction prices
+  (`crates/nucleus-tool-proxy/src/authority_round.rs`), lockdown delivery
+  (filtered per watcher, not mechanized), and the 2 node fields the
+  compile-checked census leaves `Unclassified` (`request_proofs`, `authority`).
+  The census is `crates/nucleus-node/src/node_state_census.rs`: it destructures
+  all 56 `NodeState` fields with no `..`, so a new field fails to compile until
+  it is classified.
+
+  **Persistent memory is content, shared only through declared channels**
+  (Program B, M3). A memory space is an object (`memory_space.rs`: tenant,
+  space id, schema) with a hash-chained history; a run never inherits a parent's
+  powers over it. At pod creation the node mints the run its own binding from
+  the policy that admits it (`memory_binding.rs`), pins the space's head, and
+  hands the run a private copy of that version as the policy's view sees it.
+  Audiences: `Lineage(root)` by default (runs of one lineage share the base and
+  never each other's writes until one is published); `Workspace(selector)` over
+  labels only the tenant's own identity wrote; `TenantAll`, only when named; and
+  `TenantAll-legacy`, the declared, receipted form migration gives a store the
+  owner-keyed layout already shared. Lineage, workspace and tenant audiences
+  are declared channels between pods, not a confidentiality the runtime
+  withholds. **Cross-run memory needs dependency-stamped labels** (Program C, C0
+  then C1). The tool-proxy stamps every record it writes with its session's
+  floating confidentiality — what the session had read, read from the discharge
+  term under the flow-graph lock that decided the write and bound into the
+  write's authority by value — and joins it into the record's label, so a run
+  that read Secret data and then writes a literal that read selected writes a
+  Secret record. The stamp is in the commit's head hash, and replay re-derives
+  each label against the floor the record recorded, never a fresh session's. An
+  unstamped record (a v1 journal, a migrated store, a guest that predates
+  `GuestCapability::MemoryDependencyStamp`, the pinned 2.7.0 one among them) is
+  Secret wherever it is delivered, and so is anything derived from it: withheld
+  from every view below Secret, held stamped Secret by a stamping run, and never
+  given to a legacy run, which is given only stamped Public records. A space
+  whose every record is stamped (a declared space, which starts empty; a
+  lineage's own space created by a stamping run) refuses an unstamped publish
+  by name (`UnstampedRecords`) and admits `Workspace` and `TenantAll` policies;
+  every other space keeps C0's refusal (`CrossRunMemoryUnavailable` at
+  creation, at bind and at publish, and for a `Lineage` policy over a space any
+  of whose policies admits another lineage), and a migrated owner-keyed store is
+  delivered to no run. Nothing reclassifies a legacy record downward in C1. The
+  floor is the whole session's: implicit flows inside a session are covered only
+  by that ratchet, not tracked per value. The bind-time `QuotaFullyAllocated`
+  refusal names no unreserved byte count (it would count Secret bytes). Every delivery is a node-signed receipt kept before the pod is
+  handed the bytes; reads of a delivered snapshot are local and are not
+  observed. Revoking a space or a policy refuses new mediated operations
+  (`ForeignEpoch`, by name); **revocation does not erase what was already
+  disclosed.** The publish verdict's quota half depends only on the binding's
+  own allocation (a budget split); the bind-time allocation refusal, a stale
+  base and a keyed conflict on the run's own records remain declared channels.
+  Tests: `sibling_runs_share_the_base_and_never_each_others_writes`,
+  `a_workspace_policy_is_refused_until_labels_are_stamped`,
+  `a_secret_selected_record_reaches_no_public_view_of_a_stamped_workspace`,
+  `a_secret_selected_record_reaches_no_public_view_over_http_across_a_stamped_workspace`,
+  `a_session_that_read_secret_writes_a_secret_record_that_replays_secret`,
+  `replay_in_a_fresh_session_keeps_the_recorded_floor`,
+  `a_legacy_run_is_given_only_stamped_public_records_and_cannot_publish_unstamped_ones`,
+  `an_unstamped_record_and_what_derives_from_it_are_secret_wherever_delivered`,
+  `a_tenant_all_policy_is_refused_at_creation_bind_and_publish`,
+  `lineage_policies_still_bind_and_publish_and_never_reach_another_lineage`,
+  `a_fully_allocated_refusal_names_no_byte_count`,
+  `a_child_is_never_handed_its_parents_binding`,
+  `a_journal_truncated_below_a_pin_is_refused_by_name`,
+  `a_publish_verdict_depends_only_on_the_bindings_own_allocation`,
+  `migration_declares_each_legacy_store_once_and_delivers_it_to_no_run_until_stamped`. This does not
+  promote C2: the Lean model of the memory surface (`MemoryContext.lean`) is not
+  yet linked to this code, and the mediated propose/publish path through the
+  tool-proxy is M4. Stamped labels decide what a view is GIVEN; they do not close
+  what a publish verdict says. A Public binding of a stamped workspace still
+  shares one head with Secret publishes (stale base, its success head, keyed
+  conflicts over records it cannot see), which Program C's C3 and C4 address,
+  and none of this says anything of timing, microarchitectural or
+  resource-contention channels.
+
+  *History.* The first mechanization landed 2026-08-11. The design
   (`docs/cross-pod-view.md`, after Nickel/OSDI-2018: the view relation is
   *untrusted*, so a too-coarse relation fails the proof) is now a kernel-checked
   two-run theorem for the first shared surface. `PodCrossView.lean` defines
@@ -173,14 +325,18 @@ What each status means, and what it deliberately does not:
   guardrail (dropping the lineage filter makes `local_respect` false, so a weaker
   relation breaks the proof rather than silently passing). Clean axiom profile
   (⊆ `[propext, Classical.choice, Quot.sound]`), gated by the proven-lean
-  workflow. **What keeps C2 NOT-YET:** (a) only `pods` of the 8 shared-mutable
-  fields is mechanized — the rest are not yet in-Lean (five are
-  availability/cardinality channels the sentence already excludes); (b) the two
-  fields that were excluded *because their code was defective* are now fixed —
-  the `lockdown_tx` broadcast leak (#2203, server-side filter) and the node-wide
-  identity socket handing out an arbitrary cert+key (#2204, retired) both landed —
-  so `lockdown_tx` and the identity registry can now **re-enter** the model in a
-  later increment (they are unblocked, not yet mechanized); (c) the model↔runtime
+  workflow. **What keeps C2 NOT-YET:** (a) only `pods` and, since #3347, the
+  identity surface (`PodCrossViewIdentity.lean`) are mechanized — the rest of
+  the shared-mutable fields are not yet in-Lean; the field census they are
+  counted from is now a compile error (`crates/nucleus-node/src/node_state_census.rs`,
+  56 fields), and it leaves 2 `Unclassified`; (b) the two fields that were excluded *because their code was
+  defective* are now fixed — the `lockdown_tx` broadcast leak (#2203, server-side
+  filter for `pod:` scopes; the `label:` broadcast is closed too, because the node
+  now evaluates the selector per watcher in `lockdown::reaches` with
+  `matches_label_selector`, #3355, 2026-10-08, and an unparseable scope reaches
+  nobody) and the node-wide identity socket handing out an arbitrary cert+key
+  (#2204, retired) both landed. The identity registry has since **re-entered** the
+  model (#3347); lockdown delivery is unblocked but **not yet mechanized**; (c) the model↔runtime
   parity for the `pods` filter is **tied** — `caller_may_manage_matches_the_podview_lineage_filter`
   pins the shipped listing/management predicate (`pod_api.rs`, live at #2199) to
   the abstract `ownedBy` relation exhaustively; (d) the cross-pod isolation is now
@@ -198,17 +354,210 @@ What each status means, and what it deliberately does not:
   caller token: the node scopes the listing server-side (`caller_may_manage`) so
   A sees A but **not** B — a strict subset of the operator view that sees both.
   This runs KVM-free because a pod's caller token is
-  `derive_token(caller_secret, id)` whether delivered as a local-driver env var or
-  over the Firecracker vsock — its unforgeability rests on the node-only
+  `derive_token(caller_secret, id)` and its unforgeability rests on the node-only
   `caller_secret`, not on the transport (correcting an earlier over-strong note
-  that this "needs a real Firecracker pod"). What remains: a **two-pod Firecracker
-  boot** exercising the same path with the token delivered over the real vsock
-  (transport + real-guest-origin fidelity, `quickstart-boot`); re-entering the
-  now-unblocked `lockdown_tx`/identity fields; and VM-level guest isolation (partly
-  covered by `net-guest-isolation-check.sh`). "Any other pod" is not yet earned end
-  to end — the substrate, first surface, filter parity, request-path isolation,
-  live-node lineage, and running-node scoped exclusion are in; the Firecracker
-  two-pod boot is not.
+  that this "needs a real Firecracker pod"). Only the local driver delivers a
+  caller token now: since #3356 a Firecracker guest is served its own id and an
+  empty token, because nothing in the VM can reach the HTTP listener that reads
+  one. (g) The **two-pod Firecracker boot** is in: `podlist-probe.yml` — a
+  required check (`ci/required-checks.txt`) — boots A, A's child C and sibling B
+  under Firecracker with a jailer on one node and runs `cargo xtask cross-pod-live`
+  (#2604, ported to Rust and extended to both views in #3360). Each guest calls
+  `POD_LIST` over its own vsock, which the socket authenticates, and the host
+  asserts view(A) ⊇ {A, C} without B, view(B) holds B without A or C, each root's
+  view holds itself and not the other root, and both are strict subsets of the
+  operator view. What remains is the M6 plan below: classifying the census's
+  2 `Unclassified` fields; mechanizing
+  lockdown delivery and the remaining fields; linking the model to the runtime by
+  extraction rather than by the parity test in (c); and the owner's sign-off.
+  VM-level guest isolation (partly covered by `net-guest-isolation-check.sh`)
+  stays with the escape lane, not C2. "Any other pod" is not yet earned end to
+  end: the live boot checks one listing surface, not every shared field.
+
+  **M6 plan for C2, re-verified on main at `827394f5a` (2026-10-08); bullets
+  re-checked at `d4005cb2e` (2026-10-12).** Statements in the C2 note had gone
+  stale. Each is corrected here first, because the plan rests on them. Three of
+  the four corrections below have since been overtaken by merged work, and each
+  says so.
+  - *The real-vsock boot exists, and now checks both views.* `podlist-probe.yml`
+    boots A, a child C and a sibling B under Firecracker with a jailer (#2604). On
+    `827394f5a` it ran `scripts/firecracker/podlist-boot-check.sh`, which checked
+    only A's view. #3360 replaced that script with `cargo xtask cross-pod-live`
+    (`crates/nucleus-cli/src/host_evidence_live/cross_pod.rs`), which also checks
+    that B's view holds B and neither A nor C, that each root's view holds itself
+    and not the other root (a node binding both sockets to one id fails), and that
+    both views are strict subsets of the operator's. The check is required
+    (`ci/required-checks.txt`). The client in the guest is still CI-only
+    instrumentation (`ci-podlist-probe`).
+  - *The census is out of date* (counted at `827394f5a`). `NodeState` has **56**
+    fields, not 38. Four have
+    gone (`auth`, `broker_vsock_port`, `github_oidc`, `identity_vsock_port`) and
+    **22 are unclassified**: `approval_signer audit_minter audit_sinks authority
+    container_mediation container_proxy decision_epochs egress_stream_limits
+    eval_cells firecracker_api_boot host_roots intake jailer_limits
+    local_driver_opt_in lockdowns memory node_capacity node_platform pod_ceilings
+    sealed_rootfs staging_budget workload_landlock`. So "8 shared-mutable" is no
+    longer a derived number. At least `lockdowns`, `node_capacity`,
+    `decision_epochs`, `staging_budget`, `memory` and `authority` are
+    pod-written.
+  - *Lockdown delivery is now fixed in the runtime; it is not yet modelled.* On
+    `827394f5a` a `label:` scope still reached every watcher, carrying the
+    operator's free-text reason and selector. #3355 closed that:
+    `lockdown::reaches` is the one decider for `delivery`, `in_force` and
+    `admits`, and it evaluates `Target::Label` per watcher with
+    `matches_label_selector`, so a pod the selector does not match is sent
+    nothing. A scope the node cannot parse reaches nobody, and `issue` refuses to
+    issue one. `lockdown::watcher` refuses a stream to any caller that is not a
+    pod, so there is no unresolved watcher left to receive everything. #3362
+    holds a label lockdown, so a matching pod that connects later is told. The
+    tests are in `lockdown.rs`:
+    `a_label_scoped_lockdown_reaches_only_the_pods_it_matches`,
+    `an_unparseable_scope_reaches_nobody` and
+    `an_unparseable_scope_is_refused_at_issue`.
+  - *There is no caller token on the Firecracker path.* On `827394f5a`
+    guest-init fetched one over vsock and exported it, with no consumer: its only
+    consumer is the tool-proxy's HTTP `NodeClient`, and a Firecracker guest has
+    no route to the node's HTTP listener. Since #3356 the node serves a
+    Firecracker guest its own id and an empty token
+    (`handle_fetch_pod_caller_token`). The Firecracker route is `POD_LIST`, which
+    is authenticated by the socket it arrives on (`PodListView` binds the pod at
+    construction and has no setter).
+
+    On HTTP, a pair that is presented and fails to verify used to be
+    **dropped**, not refused, and the caller fell back to its peer's own scope.
+    Since #3357 it is refused with a 401 and a named reason
+    (`CallerTokenRefused`, `resolve_http_caller` in `auth.rs`).
+
+  Each step below names its definition of done (**DoD**) and its A-19 falsifier
+  (**red**), which must be driven red on the real defect and then green.
+  1. **The census becomes a compile error.**
+     - Add an exhaustive destructure `let NodeState { … } = s;` with no `..`
+       (E-1, the E0027 mechanism) in a `#[test]` beside one
+       `Surface::{Structural, Secret, SharedMutable, Excluded(reason)}` entry per
+       field (F-1: the classification is not restated anywhere else). Size: S,
+       one file.
+     - **DoD:** all 56 fields are classified, and `docs/cross-pod-view.md` cites
+       the test instead of a hand list.
+     - **Red:** adding a field to `NodeState` fails to compile, and deleting one
+       entry from the classification fails the test.
+     - **Landed:** `crates/nucleus-node/src/node_state_census.rs`. One list
+       generates both the exhaustive `NodeState { … }` pattern and the
+       classification, so a field added without an entry (E0027) and an entry
+       naming no field (E0026) are both compile errors, which is stronger than
+       the test failure the red asked for. 56 fields: `container_proxy` has gone
+       since `827394f5a` and `guest_report` (#3438) has arrived. The classes are finer than the four above:
+       `Structural`, `Secret`, `PerPod`, `LineageScoped`, `SelectorScoped`,
+       `TenantShared`, `Contention`, `Unclassified`. The counts are pinned in the
+       test, so a reclassification is a visible edit.
+  2. **Classify the 22 new fields** in the revelation form the KILL assessment
+     prescribes: what B's action reveals to A, not what shape the counter has.
+     - Expected classes:
+       - availability: `node_capacity`, `staging_budget`
+       - cardinality: `decision_epochs`, which reveals a node-wide count of
+         decision channels
+       - lineage-keyed and needing a model: `authority`, `eval_cells`,
+         `lockdowns`
+     - Size: S–M, a reading pass.
+     - **Census result (step 1):** `memory` is not availability: it is
+       content. It is `TenantShared` as a declared channel: one space per
+       lineage by default, crossed only under a tenant-declared (or migrated,
+       receipted) policy, each run bound to a pinned snapshot of its own (C2
+       note above). `authority` and `request_proofs` are `Unclassified`.
+     - **DoD:** no field is left without a stated revelation.
+     - **Red:** a field whose projection varies with another pod's *contents*
+       fires the KILL condition, and C2 stays NOT-YET until it is fixed.
+  3. **Mechanize the remaining fields**, one Mathlib-free file each, beside
+     `PodCrossView.lean`. Each file reuses `ownedBy` and carries its own
+     coarse-relation-fails witness.
+     - **Identity (S, ~100 lines). Landed in #3347**
+       (`PodCrossViewIdentity.lean`, listed in `portcullis-core-proven-lean.yml`).
+       No production path reads `vm_registry` any
+       more. It is written at register/teardown and read only by
+       `rebuild_registry_from_disk` and by tests. What a pod is served is
+       `identity_for(bridge.pod_id)` from the certificate cache, keyed by an
+       injective `pod_identity`.
+       - Model: `served A σ = cache σ (ident A)`.
+       - Theorems: local-respect (B's register, release or fetch leaves A's
+         served value unchanged) and output-consistency.
+       - **Red:** the #2197 shape, serving an arbitrary registered entry, breaks
+         local-respect.
+     - **Lockdown (M, ~200 lines).** Model `delivery` over the scopes
+       `All | Pod t | Label s` plus the held set.
+       - Theorem: delivery to A is determined by A's lineage and the operator's
+         command, and creating or cancelling a pod outside A's lineage leaves it
+         unchanged.
+       - The `Label` scope needs no exclusion any more: the node evaluates the
+         selector per watcher (`lockdown::reaches`, #3355), which was the
+         strongest option this step named. The model is to cover `Label s` as a
+         predicate over A's own labels, and a held label lockdown (#3362).
+         Not yet mechanized.
+       - **Red:** the pre-#2203 broadcast `delivery` breaks local-respect.
+     - **Availability, cardinality and contention fields (S):** the pools,
+       `node_capacity`, `staging_budget`, `network_allocator`,
+       `decision_epochs`, `docker` and `http_client`. List them in Lean as an
+       `Excluded` enumeration that step 1's census must equal.
+       - **Red:** a census field that is in neither list.
+     - **DoD for every file:** `lake build` passes with no `sorry` and a clean
+       axiom profile, and the file is listed in `portcullis-core-proven-lean.yml`.
+  4. **Link the model to the runtime by extraction, not by parity.**
+     `caller_may_manage_matches_the_podview_lineage_filter` restates `ownedBy` in
+     Rust. That leaves two copies (G-1), and a drift becomes a test failure
+     rather than an impossibility.
+     - **Strongest feasible link:**
+       - Move the pod arm of `caller_may_manage`, and later `lockdown::delivery`
+         and identity serving, into pure functions in
+         `nucleus-ifc-kernel/src/extracted/pod_view.rs`, over an abstract id.
+       - Extract them Charon→Aeneas into their own `generated-pod-view/`
+         directory. The extractions cannot import each other (the
+         IFC/CapQuantale/Channel lesson).
+       - Prove the `PodCrossView` theorems over the generated `Funs.lean`.
+       - Call those functions from `nucleus-node` and delete the Rust
+         restatement.
+     - Size: M. It needs the scoped Aeneas workflow, which is already a required
+       check.
+     - **Runner-up:** keep the parity test. It is weaker because it has two
+       deciders.
+     - **DoD:** the extraction is drift-clean, the theorem names the extracted
+       function, and `nucleus-node` holds no second copy of the predicate.
+     - **Red:** with `|| pod == caller` dropped, or with the filter replaced by
+       `true` in the Rust source, the regenerated Lean fails the non-triviality
+       or local-respect proof.
+  5. **The live boot: both pods, both views, distinct identities.** Landed in
+     #3360 (`cargo xtask cross-pod-live`, run by the required `podlist-probe.yml`),
+     with two differences. Its verdict is the last line of its own lane, not a
+     stage in the escape lane's `escape-lane.json` (#3338 merged, and
+     `crates/xtask/src/escape_lane.rs` has no cross-pod stage). The distinct-identity check is made through the
+     views (each root's view holds itself and not the other root), not by the
+     guest echoing the id it was served. Both owner decisions below also landed:
+     #3356 and #3357.
+     - Port `podlist-boot-check.sh` to Rust: a `host_evidence_live` test behind a
+       `cargo xtask` subcommand. This follows the mandate, because the script has
+       to change anyway.
+     - Assert, on one node:
+       - A sees ⊇ {A, C} and never B;
+       - B's own probe sees exactly {B};
+       - the pod id each guest was served over its socket is its own;
+       - both views are strict subsets of the operator view.
+     - Report the result as a verdict line in the escape lane, which is #3338
+       once that merges.
+     - Size: M.
+     - **DoD:** green on the KVM runner, naming the commit.
+     - **Red:** a node built with `scope_to_caller` returning every item fails
+       the A and B assertions, and restoring it turns them green.
+     - **Not in scope, and why:** "B's token presented for A is refused" cannot be
+       an honest ordinary call on this tier, because no ordinary component
+       presents the token and the host never holds it. On this tier the refusal
+       is a type: the socket-bound `PodListView`.
+     - **Owner decision, strongest option:**
+       - Stop serving the caller token to Firecracker guests, where it is an
+         unused bearer secret. The socket authenticates, and #2446 is removing
+         the HMAC tier anyway.
+       - On HTTP, refuse a pair that is presented and fails to verify with a 401,
+         instead of dropping it (A-1: "claimed and failed" is not "absent").
+       - Cost: a misconfigured orchestrator fails loudly instead of degrading.
+  6. **VM-level guest isolation** stays with `net-guest-isolation-check.sh` and
+     the escape lane (M1–M3), not with C2. C2 promotes when steps 1–5 are green
+     and the owner signs off.
 - **C3 (PROVED)** — the two-run noninterference theorem over the reference pod
   machine, whose step relation calls the extracted delivery oracle. Scope is
   honest: a coarse monitor LTS with an opaque workload, labelled Phase 0.
@@ -247,8 +596,9 @@ What each status means, and what it deliberately does not:
   **Honest caveat — which leg is TESTED.** The proven single-use/sink-scope theorems
   and the value-bound apply→egress flip are exercised at the **unit level over the
   real `FlowGraph` type** (the same type and API the endpoint uses), and the endpoint
-  wiring (`apply_declassification_token_on` on `state.flow_graph`) is asserted by
-  inspection in `scripts/check-declassify-value-bound.sh`. The full
+  wiring (`verify_declassification`, then `graph.apply_verified(v, now)` on
+  `state.flow_graph` — the witness split of 2026-09-27) is asserted by inspection
+  in `scripts/check-declassify-value-bound.sh`. The full
   **HTTP-`POST /v1/declassify`-against-a-running-pod e2e** — a real governor request
   flipping a real tool-proxy egress verdict — is **boot-gated** (`boot-a-real-pod`,
   requires `/dev/kvm`) and is the conformance leg, the same shape as C1's runtime
@@ -298,7 +648,7 @@ What each status means, and what it deliberately does not:
   match arm (#2241). (b) *The effect boundary is enforced, not advisory:* the
   `mediated` dylint pass runs enforcing-at-zero over the sealed effect home
   `portcullis-effects` — counted by report count, not exit status, with a
-  reds-on-revert self-test (`scripts/check-mediation-dylint.sh`, #2244). (c)
+  reds-on-revert self-test (`cargo xtask dylint-gate mediation`, #2244). (c)
   *The transport/egress surface now has a unified, gated inventory:*
   `docs/architecture/mediated-set.md` enumerates every outbound channel against
   the closed `EgressChannel` enum, and `documented_inventory_equals_the_enum`
@@ -398,6 +748,14 @@ What each status means, and what it deliberately does not:
   `admit_posture_one_byte_of_drift_reds_the_gate`) — same TCB boundary, now also
   exposed to an *outside* verifier. Note: OID PEN 57212 is an unregistered
   placeholder; register it before any external-interop claim.
+  **Sequence to PROVED: ADR 0016** (`docs/adr/0016-verify-from-the-outside.md`, 2026-10-08):
+  S1 eval-cell admission verifies (node evidence Attested at create; the SVID chains and
+  carries the node's own measurement at boot), S2 one chain-checked public verifier (the
+  CLI path today never checks who signed the leaf), S3 a per-launch TPM quote binding the
+  SVID key and measurement, S4 the handshake verifier on every authority-granting mTLS
+  path, S5 coverage stated, S6 the UDS round trip, S7 launch provenance, S8 a stranger
+  verifies, S9 the extracted decision core proved. `sandbox_proof.rs` is not dead (the
+  tool-proxy calls it at start-up); it is kept as a caller of the one verifier.
 
 The cross-pod leg is the open one, and it is deliberately sequenced audit-first:
 a lookup keyed on something a guest can forge is a far likelier defect than a
@@ -467,7 +825,7 @@ Proofs are first-class artifacts, not academic exercises:
   Heyting algebra, IFC semilattice, taint monotonicity, exposure monoid,
   delegation); the Aeneas pipeline mechanically translates the core capability
   types from Rust to Lean so proofs run over generated code. CI-gated via
-  `lean-build.yml` / `aeneas-ifc-scoped.yml`.
+  `portcullis-core-proven-lean.yml` / `aeneas-ifc-scoped.yml`.
 - **Differential testing** (planned) — Cedar pattern: millions of random inputs
   compared between Rust engine and Lean model.
 - **Public Verified Claims page** — each claim maps to a proof artifact and
@@ -578,7 +936,7 @@ with Session(profile="safe_pr_fixer") as s:
   `StateBlocked`
 - **Trace export**: `session.trace.export_jsonl()`
 
-**Current state (March 2026):** Draft Python SDK at `sdk/python/` with
+**Current state (March 2026):** Draft Python SDK at `sdks/python/` with
 intent-first API, mTLS/SPIFFE auth, and tool wrappers for fs/git/net.
 Functional for direct tool-proxy connections.
 

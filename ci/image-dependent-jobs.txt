@@ -1,0 +1,30 @@
+# I10 — jobs that route to a self-hosted runner AND install a tool only when hosted.
+#
+# Each line is a CONTRACT WITH THE RUNNER IMAGE: the job's `if: runner.environment ==
+# 'github-hosted'` step is skipped on the self-hosted fleet, so the image must already provide
+# what that step would have installed. Nothing in this repository can look inside the image, so
+# this file does not prove the contract holds — it makes the assumption visible, and makes adding
+# a new one a decision somebody takes rather than a thing that happens.
+#
+# Adding a line means: you checked ci/fly-runner/Dockerfile (the Fly pool) and
+# docker/Dockerfile.runner (the k3s set) and they provide the tool.
+#
+# Founding defects, 2026-09-09 — the same class three times in six hours, each repaired alone:
+#   lake: command not found          the worker image had no elan
+#   ENOSPC / ld signal 7             build machines had no volume, an 8 GB rootfs filled
+#   Scoped Aeneas, charon drift      the image had no aeneas/charon
+# gatehouse states this as A-10 and now enforces it at admission; nucleus is not a tenant yet.
+#
+# 2026-09-11 — seven entries removed, all `*-lean`: ci-spec-lean, ck-policy-lean, econ-lean,
+# ifc-lean, portcullis-core-proven-lean, research-lean-build, rubric-lean. `CI-I10-STALE` had
+# been reporting all seven, and they are genuinely stale: each of those workflows mentions
+# `runner.environment == 'github-hosted'` exactly once, as a `with:` INPUT selecting a cache
+# (`use-github-cache:`), never as an `if:` guard on an install step. A cache is deliberately not
+# a contract with the image — a miss costs time, not a verdict — so these jobs assume nothing of
+# it. Checked per job: 0 `if:` guards, 1 `with:` input, each.
+#
+# Worth recording because the check nearly went the other way. A grep for the STRING
+# `github-hosted` inside each job body returns 1 for all seven and reads as "still
+# image-dependent, the advisory is a false positive". It is the `if:`/`with:` distinction that
+# decides, and only the invariant's own predicate makes it.
+# Ordinary Linux jobs now run on standard GitHub-hosted Ubuntu.

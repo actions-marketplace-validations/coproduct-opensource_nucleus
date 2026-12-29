@@ -22,26 +22,39 @@ on:
   pull_request:
   merge_group:
 
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   manifest-guards:
     name: Manifest Guards
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      CARGO_TERM_COLOR: never
+    runs-on: ubuntu-24.04
+    # 15 since this job began building xtask for `pin-parity`, matching every other
+    # job that runs `cargo run -p xtask` (ci-assurance, ck-admit, line-ratchet).
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          cache: true
+          cache-shared-key: ci-spec
+          cache-save-if: 'false'
+          cache-on-failure: false
 
       - name: Cargo metadata smoke (whole workspace parses, empty stderr)
         run: |
           set -euo pipefail
+          # Keep the guards' output plain without splitting the Rust dependency cache.
+          export CARGO_TERM_COLOR=never
+          echo "CARGO_TERM_COLOR=$CARGO_TERM_COLOR" >> "$GITHUB_ENV"
           if ! cargo metadata --format-version 1 --no-deps >/dev/null 2>meta.err; then
             echo "::error::cargo metadata failed — manifest corruption, duplicate table, or bad path dep"
             cat meta.err >&2
@@ -54,5 +67,283 @@ jobs:
           fi
           echo "cargo metadata OK (empty stderr)"
 
+      # The action-key census, bound. `census.rs` calls itself "the audit the
+      # design rests on" and until 2026-09-21 nothing ran it — no workflow, no
+      # script, no ledger entry named the crate. A step here rather than its own
+      # job on purpose: a new required context would change the pinned count in
+      # ci/required-checks.txt, and this measurement does not need to gate the
+      # merge queue to be worth having.
+      - name: Which required contexts can have a receipt key
+        run: cargo run -q -p nucleus-action-key -- --check
+
       - name: Vendor neutrality (no claude/anthropic/openai in source)
         run: bash ci/no-vendor-strings.sh
+
+      # Move B deleted nucleus-node's HMAC auth tier in favor of mandatory
+      # mTLS. A categorical denylist, matching the house pattern
+      # `snapshot::PER_POD_SECRET_KEYS` uses for retired per-pod secrets: the
+      # retired symbols must not silently reappear.
+      - name: No retired HMAC auth symbols (Move B)
+        run: scripts/check-no-hmac-auth.sh
+
+      # release.yml built 3 of the 7 guest binaries the rootfs needs, so the
+      # rootfs job failed on the first missing one. It only surfaces when a
+      # release is cut, which is why it survived from July to v2.2.0.
+      - name: Release builds every rootfs input
+        run: bash ci/release-builds-rootfs-inputs.sh
+      # The Dockerfiles pinned rust:1.88 while the workspace needs 1.95, so
+      # `cargo chef cook` refused to build. docker.yml runs on `v*` tags only,
+      # so the images are built when a release is cut and never between.
+      - name: Docker Rust base >= workspace MSRV
+        run: bash ci/docker-rust-matches-msrv.sh
+
+      # scan.yml runs THIS repo's own composite action by SHA. Pinning is right, but a
+      # pin to yourself can drift from the tree it lives in, and when it does the
+      # integration test exercises a copy of the action nobody ships -- and passes.
+      # The pin is currently 404 commits old and matches; nothing was keeping it that way.
+      - name: A SHA of this repo pinned by this repo still matches the tree
+        run: cargo run -q -p xtask -- self-pin
+      # A Cargo.lock is derived from the manifests in its path closure, and this repository keeps
+      # twenty-one of them. nucleus #3574 (35 dependency bumps) moved a shared requirement and
+      # only the root lock: all ten gatehouse gates then failed at input preparation, exit 65,
+      # `lockfile_needs_update:sdks/verifier-js/Cargo.lock`. Main itself carried two stale locks
+      # for weeks because CI built those crates without `--locked`. Resolves, never builds.
+      - name: Every Cargo.lock is the resolution of its manifests
+        run: cargo run -q -p xtask -- lockfiles
+      # The same shape as the two guards above, applied to the pins that had no guard.
+      # The elan release and its SHA-256 are copied into 13 workflow steps; AENEAS_RELEASE
+      # and CHARON_NIGHTLY into 6 each; the first-party lean-toolchain into 9 files. All
+      # agree today, which is when a gate is cheapest to add and hardest to justify --
+      # so: a partial bump of the elan pair leaves a checksum next to the wrong version,
+      # a partial bump of aeneas/charon makes half the fleet generate different Lean from
+      # the same Rust, and two Lean versions cannot share a .lake cache. `.lake/packages`
+      # is excluded on purpose: those are upstream packages' own pins and differ legitimately.
+      - name: One fact, one value (elan, aeneas/charon, lean-toolchain)
+        run: cargo run -q -p xtask -- pin-parity
+      # Four Dependabot pull requests (#3504, #3509, #3530, #3539) each deleted the plugin's
+      # MCP SDK override from its lockfile and moved the SDK back to 1.30.0, under the
+      # GHSA-6qxp-vccf-f47h floor. Nothing in CI read that lockfile.
+      - name: The plugin lockfile keeps its overrides and the MCP SDK floor
+        run: cargo run -q -p xtask -- pnpm-lock-floors
+      # The manager validates POOLS at startup and nothing validated the COMMITTED
+      # default, so it had drifted into a config the manager refuses: requires_volume
+      # with zero volumes for eight machines. That is the value a fresh deployment
+      # falls back to before `fly secrets set POOLS=...`, so it was a default that
+      # could not start. Runs the manager's own validator, not a copy of the rule.
+      - name: The committed runner-pool default is one the manager accepts
+        run: cargo run -q -p xtask -- fly-pools
+
+      # `actions/checkout` leaves a credential wired with `includeIf.gitdir`, which matches on
+      # the PATH the git directory is reached by. entrypoint.sh symlinks /home/runner/_work onto
+      # the mounted volume, so the workspace has two names and a push can resolve the one the
+      # credential was not written for. The clippy ratchet failed that way 34 runs in a row --
+      # green on every PR the whole time, because the pushing job only runs on `push` to main.
+      - name: Every `git push` in CI carries its own credential
+        run: cargo run -q -p xtask -- push-auth
+      # A coverage floor lives inside a `run:` block, where it is a digit in the middle of a
+      # shell command. The workspace floor has moved 85 -> 83 -> 82.5; every move was
+      # deliberate and the last said so in its own title, which is the practice working -- but
+      # it was a convention, and nothing required the NEXT lowering to be recorded at all.
+      # Pinning it makes the reason a line of prose in review instead of a digit in a command.
+      - name: A coverage floor may not move without saying so
+        run: cargo run -q -p xtask -- coverage-floor
+      - name: Enforce native job timeout budgets
+        run: cargo run -q -p xtask -- gate-budget
+
+      # This repository's first rule about reading CI, applied to CI reading itself. GitHub runs
+      # a `run:` block as `bash -e {0}` -- NO pipefail -- unless the step says `shell: bash`,
+      # which reads like a no-op restating the default and is the difference between a pipeline
+      # whose failure is seen and one whose failure is not. Measured 2026-09-12: none of the 73
+      # workflows sets `defaults.run.shell`, 100 `run:` blocks contain a pipeline, and 44 of
+      # those are unguarded. A shrink-only ratchet over candidates, not a debt to drive to zero:
+      # some of the 44 cannot fail in a way anyone reads, and saying which is a judgement made
+      # once per site.
+      - name: A pipeline must not hide its exit status
+        run: cargo run -q -p xtask -- pipefail
+      # CI is Linux (GNU coreutils); the people writing these scripts are on macOS (BSD).
+      # A handful of everyday flags differ between the two without erroring in a way anyone
+      # reads, so a script works where it was written and does something else where it runs.
+      # `mktemp -t NAME` is the one that paid for this gate: it returns an absolute path on
+      # BSD and nothing at all on GNU, and `check-gates-can-fail.sh` therefore wrote a
+      # probe's input to `./.json` in the repository root on every CI run for weeks.
+      # Scoped to shell a PERSON runs -- a workflow's `run:` block only ever executes on the
+      # runner, so a GNU-only construct there is correct by construction.
+      - name: Shell a person runs means the same on both platforms
+        run: cargo run -q -p xtask -- portability
+      # A `with:` key an action does not declare is DROPPED, with only
+      # `##[warning]Unexpected input(s) …` in the log -- and actionlint does not catch it
+      # (measured 2026-09-12: clean on a file with three). `ci.yml` passed `targets:` to
+      # setup-rust-toolchain at three sites; the action declares `target`, singular, so no
+      # target was installed by it at any of them. None of the three jobs was broken, which
+      # is the point rather than a mitigation: the musl job runs `rustup target add` on its
+      # own line and the wasm jobs use `wasm-pack --target`, so the keys were dead config
+      # that read as live, and the same typo without a second route fails in the build, far
+      # from the `with:` block that caused it.
+      #
+      # Run TWICE, deliberately. Bare is hermetic and decides every caller of an action whose
+      # action.yml is in this repository; `--network` fetches a third-party action.yml at the
+      # pinned ref and decides the rest. The bare form is also what the gate-of-gates probes,
+      # so the harness needs no network to falsify this.
+      - name: A `with:` key must be one its action declares (in-repo actions)
+        run: cargo run -q -p xtask -- action-inputs
+
+      - name: ...and third-party ones, at the ref they are pinned to
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: cargo run -q -p xtask -- action-inputs --network
+      # `Cargo.toml` lists members explicitly rather than by glob, so a new crate joins the
+      # workspace only when someone remembers. Forget, and the crate still compiles locally,
+      # still has tests, and is reached by none of `cargo clippy --workspace`, `cargo test
+      # --workspace`, the totality census or the dead-code ratchet -- NOTHING FAILS, which is
+      # the whole difficulty: the evidence of the mistake is the absence of evidence.
+      # Measured 2026-09-12: 87 crate directories, 82 members, 5 excluded by decision, and
+      # `crates/nucleus-policy` in neither list.
+      - name: No crate sits outside the workspace
+        run: cargo run -q -p xtask -- workspace-members
+
+      # Every operator command declares the authority band it demands, and the declaration
+      # is total both ways -- no command without an entry, no entry without a command. The
+      # thing it stops is a command joining the surface with its authority written nowhere,
+      # which is the state ALL 52 leaves were in until docs/design/command-grammar.md:
+      # measured 2026-09-15, `grep -rn "Act::\|preflight_action" crates/nucleus-cli/src/`
+      # returned zero. It checks TOTALITY, not correctness -- a leaf declared `observe`
+      # that boots a VM passes -- and the design doc says so rather than letting the green
+      # light imply more.
+      - name: Economics never widens authority
+        # #2514. The authority crates reach no economic crate; the decision functions in
+        # run_gate.rs and all of pod_authority.rs name none; the one permitted meet is
+        # still where six epics say it is. docs/econ-layer-boundary.md is the prose.
+        run: cargo run -q -p xtask -- econ-boundary
+      - name: Every command declares its authority band
+        run: cargo run -q -p xtask -- command-grammar
+
+      # Seven scan-vs-allowlist gates lived in four shell scripts, each with its own copy
+      # of the same `#[cfg(test)]`-stripping awk program -- five copies, four of them
+      # differing byte-for-byte, one carrying a false negative its own comment names. This
+      # decides all seven in one place, and adds the two properties no copy could state:
+      # a pattern that matches NOTHING has stopped watching (and prints PASSED either way),
+      # and an allowlist may only shrink.
+      # ADR 0006's own measurement, made standing. Two of its four arrows have a
+      # population that can be enumerated from a source — "#[must_use] and not
+      # Clone" for linearity, a closed set of spellings for act coverage — so
+      # those two are ratcheted and the other two are excluded by name rather
+      # than averaged in from a hand-written list.
+      - name: The distance to ADR 0006's four objects only shrinks
+        run: cargo run -q -p xtask -- convergence
+      # The 2026-09-11 issue census: 72 of the 120 audit/bug issues (60%, 64 of
+      # them security) are one defect -- a mechanism that exists and that nothing
+      # binds to the live path. This counts the one class of it whose denominator
+      # can be enumerated exactly, and pins BOTH the ratio and the size of the
+      # surface, because a floor alone rewards deleting enforcement points.
+      - name: Declared enforcement stays bound to the live path
+        run: cargo run -q -p xtask -- bound
+      # One card over the four families the 2026-09-11 issue census found, with a
+      # badge naming the WEAKEST rather than an average -- an average lets a family
+      # at zero hide behind one at a hundred, which is ADR 0007 I-1 exactly.
+      - name: Every defect family's obligations, on one card
+        run: cargo run -q -p xtask -- scorecard
+      - name: The scan-vs-allowlist family, decided once
+        run: cargo run -q -p xtask -- allowlist-gates
+      # The port is only worth having if it decides the same thing the scripts do. Agreement
+      # on a green tree is weak evidence -- both could be blind -- so the four scripts are
+      # also driven RED together with the harness in scripts/check-gates-can-fail.sh.
+      - name: ...and agrees with the shell gates it replaces
+        run: cargo run -q -p xtask -- allowlist-gates --parity
+      # A 2026-09-09 audit found that most of nucleus's algebraic unifications
+      # are already built, several machine-proved, and not wired to the
+      # enforcement path: ProductLattice had zero uses, Lean-proved MeetCap had
+      # zero production call sites, and PathLattice::with_work_dir — the
+      # filesystem sandbox root — is built by eleven callers, every one a test,
+      # three of them the adversarial suites that prove path-traversal
+      # containment of a configuration production never builds.
+      # C8 (check-extracted-callsites.sh) gates that class for the Aeneas
+      # predicates only. This is the general case: a mechanism declared dead
+      # must still be dead, and the list may only shrink.
+      - name: A mechanism declared dead is still dead
+        run: scripts/check-law-mechanisms.sh
+
+      # The dual of the gate above. That one finds a mechanism with no call
+      # site; this finds one that IS called, IS handed its authorising witness,
+      # and drops it -- `fn run(&self, cmd: &str, _authority: Authority)` that
+      # goes on to spawn the command. Because no witness in this tree carries
+      # the target of the act it authorises, an Authority obtained for one
+      # command discharges the gate for any other. Closing that is ADR 0006's
+      # C2; this keeps the count from growing until it lands.
+      - name: A witness accepted is a witness read
+        run: scripts/check-inert-authority.sh
+
+      # `.gitignore` said `/target/` — anchored to the root, so every nested
+      # target/ escaped it, and tools/nucleus-mediation-lint/target was
+      # committed: 2664 files, 1269 MB, 98% of the HEAD tree. The same mistake
+      # was then repeated in another tools/ crate within the hour. A rule that
+      # lives only in .gitignore is a rule that gets re-broken.
+      - name: No tracked build artifacts
+        run: bash ci/no-tracked-build-artifacts.sh
+      # NOTHING in this repo checked workflow SYNTAX. zizmor audits workflow
+      # SECURITY and is a different question. A duplicated `if:` key parses
+      # under a permissive YAML reader (last key wins) and is rejected outright
+      # by GitHub Actions, which reports it as a run named after the file with
+      # no jobs — after the runners have already been consumed. That is how a
+      # broken gate reached CI and burned ~27 queued runs before failing.
+      - name: Workflow syntax (actionlint)
+        run: |
+          set -euo pipefail
+          ver=1.7.12
+          # Match the runner's architecture: the self-hosted scale set is arm64.
+          case "$(uname -m)" in aarch64|arm64) arch=arm64 ;; *) arch=amd64 ;; esac
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_${arch}.tar.gz" \
+            | tar xz actionlint
+          # Syntax and expression errors only. Shellcheck style inside `run:`
+          # blocks is a separate, noisier question and is not gated here.
+          ./actionlint -shellcheck= -pyflakes= .github/workflows/*.yml
+
+      # The merge_group scope gates re-implement each workflow's `paths:` as a
+      # regex, because GitHub ignores `paths:` for merge_group events. Two
+      # copies of one fact drift, so this fails if they disagree.
+      - name: merge_group scope gates match their declared paths
+        run: bash ci/merge-group-scope-parity.sh
+      # Exactly one place decides what SPIFFE ID a certificate carries. Six
+      # independent copies of that parse existed, each returning the FIRST
+      # `spiffe://` SAN, which the X.509-SVID standard requires be rejected.
+      - name: One X.509-SVID validator
+        run: bash ci/one-svid-validator.sh
+      # The independent implementation behind the open-commerce claim was never
+      # run by anything (#2736) — the only references to it in the repo were
+      # prose. It is the check that found the truncating-payout defect in #2359.
+      # Tree-only: python3 over a checked-in corpus, no cargo. The other half of
+      # #2736, that the corpus matches what the generator emits, is a Rust test
+      # next to the generator.
+      - name: Independent conformance implementation agrees
+        run: bash ci/independent-conformance.sh
+      # `wait_for_proxy_health` moved modules and its boot.stage attribute stayed
+      # behind, silently reattaching to `serve_grpc` — so the largest span in a
+      # pod launch had no instrumentation and 92% of the boot trace was
+      # `unaccounted` (#2374). Rust binds attributes to the next item regardless
+      # of the blank line between them, so nothing failed.
+      - name: boot.stage spans annotate the item they measure
+        run: bash ci/boot-stage-spans-are-attached.sh
+      # `ip netns exec <ns> <argv>` runs argv IN the namespace and inserts no
+      # program name. Ten call sites passed bare ip SUBCOMMANDS, so the exec hit
+      # coreutils `link(1)` and every pod with a `network` block failed to launch
+      # (#2380). CI never saw it: a spec with no `network` block skips that path
+      # entirely, and none of the specs CI boots has one.
+      - name: run_netns argv names a program
+        run: bash ci/netns-argv-names-a-program.sh
+      # br_netfilter was present by accident on hosts running Docker/containerd.
+      # These templates disable containerd deliberately, which removed the thing
+      # that had been loading it, and every pod with a `network` block began
+      # failing mid-launch on a bare `sysctl: cannot stat` (#2382).
+      - name: br_netfilter is a declared dependency
+        run: bash ci/br-netfilter-is-declared.sh
+      # The `-noop` twins carry the SAME workflow name so a required status
+      # context is reported on every PR. That makes `${{ github.workflow }}`
+      # identical for both files, and every one of the ten pairs built its
+      # concurrency group from it — so the twins cancelled each other, and a
+      # cancelled check-run turns the PR's rollup FAILURE with nothing broken.
+      - name: twin workflows have distinct concurrency groups
+        run: bash ci/twin-workflows-have-distinct-concurrency.sh
+
+      # zizmor audits workflow STRUCTURE at --min-severity high; it does not read
+      # shell content inside a `run:` block, which is where `curl … | sh` lives.
+      - name: no workflow pipes a downloaded script into an interpreter
+        run: bash ci/no-piped-installers.sh

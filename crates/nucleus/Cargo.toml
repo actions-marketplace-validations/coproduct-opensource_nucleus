@@ -34,9 +34,13 @@ portcullis-effects = { path = "../portcullis-effects" }
 # hence already a transitive dependency; it is dependency-free so no cycle). This
 # adds no new TCB, only names the existing proof type.
 nucleus-ifc-kernel = { path = "../nucleus-ifc-kernel", version = "1.0.0" }
+# The guest layout a confined child's Landlock ruleset is compiled from
+# (`guest_layout::RESERVED`, #2696 P3c): one table for "what the runtime owns"
+# and "what its children may touch".
+nucleus-spec = { path = "../nucleus-spec" }
 
 # Atomic budget tracking
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Approval token signing and nonces
 hmac = { workspace = true }
@@ -45,14 +49,24 @@ hex = { workspace = true }
 uuid = { workspace = true }
 
 # Monotonic time (not wall clock)
-quanta = "0.12"
+quanta = "0.13"
 
 # Secure path handling
 cap-std = "4"          # Capability-based filesystem
+# Pattern matching for `Sandbox::glob`. The walk is cap-std's; only the matcher
+# comes from here, so the pattern language agents already send to both glob
+# transports (`[abc]`, `?`, `**/`) keeps its meaning. Already in the lockfile
+# through nucleus-tool-proxy.
+glob = "0.3"
 cap-tempfile = "4"     # Secure temp files
 
 # Error handling
 thiserror = { workspace = true }
+
+# The spawn hardening and its rlimits are serialized into the tool-proxy's
+# launch receipt (#2572). Serialize only: no `Deserialize`, so the sealed
+# evidence types cannot be fabricated from data (ADR 0007 C-1).
+serde = { workspace = true }
 
 # Structured audit logging (isolation downgrade warnings, most-paranoid #2)
 tracing = { workspace = true }
@@ -63,12 +77,25 @@ tokio = { workspace = true, features = ["process", "fs", "io-util", "time"], opt
 # Shell parsing for command validation
 shell-words = { workspace = true }
 
-# Linux-only guest hardening: no-new-privs + rlimits via pre_exec (most-paranoid #2).
-# (seccomp-bpf / Landlock are a tracked follow-up requiring Linux CI validation.)
-[target.'cfg(target_os = "linux")'.dependencies]
+# Unix nonblocking artifact reads; Linux also uses this for guest hardening.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The workload Landlock ruleset (#2696 P3c): the upstream binding, maintained
+# by Landlock's author, so the three syscalls need no `unsafe` here. Linux only.
+# 0.4.7 is the latest release; its rust-version is 1.71.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.7"
+# The exec pin (#2907) raises the runtime's own RLIMIT_NOFILE and places a
+# descriptor at a floor (`F_DUPFD_CLOEXEC`) without `unsafe`. Already in the
+# lockfile (1.1.4, through tempfile). `fs` opens a guest workload's own
+# `/proc` for its Landlock rule (#3344), in the forked child. `net` and
+# `thread` are a private user namespace's map exchange and capability shed
+# (#3528), in the forked child, so that step adds no `unsafe` block.
+rustix = { version = "1.1.4", features = ["fs", "net", "pipe", "process", "thread"] }
+
 [dev-dependencies]
+proptest = { workspace = true }
 # test-helpers: `discharge::test_helpers` can obtain a DischargedBundle without
 # discharging it, so it is feature-gated and enabled here only, never in the
 # production dependency above.

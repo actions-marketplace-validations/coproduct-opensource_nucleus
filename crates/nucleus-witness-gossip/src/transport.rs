@@ -27,16 +27,15 @@
 //! trust path. The sole cryptographic trust boundary remains the slice-1
 //! k-of-n cosignature check, unchanged.
 //!
-//! # API mirrors iroh-gossip 0.100.0 verbatim
+//! # Gossip transport API
 //!
-//! - publish: [`iroh_gossip::api::GossipSender::broadcast`] (takes `Bytes`)
-//! - receive: [`iroh_gossip::api::GossipReceiver`] as a `Stream` of
-//!   `Result<`[`iroh_gossip::api::Event`]`, _>`, where
-//!   [`Event::Received`] carries a [`iroh_gossip::api::Message`] whose
+//! - publish: [`iroh_gossip::GossipSender::broadcast`] (takes `Bytes`)
+//! - receive: [`iroh_gossip::GossipReceiver`] as a `Stream` of
+//!   `Result<`[`iroh_gossip::Event`]`, _>`, where
+//!   [`Event::Received`] carries a [`iroh_gossip::Message`] whose
 //!   `content: Bytes` is the raw datagram.
 
-use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
-use iroh_gossip::TopicId;
+use iroh_gossip::{Event, GossipReceiver, GossipSender, TopicId};
 use n0_future::StreamExt;
 
 use crate::SignedWitnessHead;
@@ -105,7 +104,7 @@ pub fn decode_head(bytes: &[u8]) -> Option<SignedWitnessHead> {
 /// Publish a signed witness head to the gossip topic for its `origin`.
 ///
 /// Serializes the head with `postcard` and broadcasts the bytes via
-/// [`iroh_gossip::api::GossipSender::broadcast`]. The `sender` is obtained
+/// [`iroh_gossip::GossipSender::broadcast`]. The `sender` is obtained
 /// from `gossip.subscribe(`[`topic_for`]`(origin), ..).await?.split()`,
 /// so the caller is responsible for subscribing to the matching topic.
 ///
@@ -163,7 +162,7 @@ pub async fn next_head(receiver: &mut GossipReceiver) -> Option<SignedWitnessHea
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
     use nucleus_witness::WitnessKey;
 
     const NOTE: &[u8] = b"nucleus.example/log\n5\ncm9vdA==\n";
@@ -250,9 +249,9 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "live QUIC between two iroh endpoints; compiled in CI, run manually"]
-    async fn two_node_gossip_carries_head_consumer_then_verifies(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use iroh::{endpoint::presets, protocol::Router, Endpoint};
+    async fn two_node_gossip_carries_head_consumer_then_verifies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use iroh::{Endpoint, endpoint::presets, protocol::Router};
         use iroh_gossip::Gossip;
 
         // A real cosigned head and the key the CONSUMER trusts (slice 1).

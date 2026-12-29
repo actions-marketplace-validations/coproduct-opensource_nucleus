@@ -63,6 +63,16 @@ pub struct ProfileSpec {
     #[serde(default)]
     pub obligations: Vec<ObligationSpec>,
 
+    /// Operations declared to run without approval.
+    ///
+    /// Consent is explicit: every operation whose level is above `never`
+    /// (including one left at its default level) must be listed here or in
+    /// `obligations`, and not in both. [`ProfileSpec::build`] refuses the
+    /// profile otherwise, naming each operation. The key may be omitted only
+    /// when no operation needs it.
+    #[serde(default)]
+    pub autonomous: Vec<ObligationSpec>,
+
     /// Path access restrictions.
     #[serde(default)]
     pub paths: Option<PathsSpec>,
@@ -123,6 +133,29 @@ pub struct CapabilitiesSpec {
     pub spawn_agent: CapabilityLevel,
 }
 
+impl CapabilitiesSpec {
+    /// These levels as a [`CapabilityLattice`](crate::capability::CapabilityLattice).
+    pub fn to_lattice(&self) -> crate::capability::CapabilityLattice {
+        crate::capability::CapabilityLattice {
+            read_files: self.read_files,
+            write_files: self.write_files,
+            edit_files: self.edit_files,
+            run_bash: self.run_bash,
+            glob_search: self.glob_search,
+            grep_search: self.grep_search,
+            web_search: self.web_search,
+            web_fetch: self.web_fetch,
+            git_commit: self.git_commit,
+            git_push: self.git_push,
+            create_pr: self.create_pr,
+            manage_pods: self.manage_pods,
+            spawn_agent: self.spawn_agent,
+            #[cfg(not(kani))]
+            extensions: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 fn default_always() -> CapabilityLevel {
     CapabilityLevel::Always
 }
@@ -151,7 +184,8 @@ impl Default for CapabilitiesSpec {
     }
 }
 
-/// An operation requiring explicit human approval.
+/// An operation named in a profile's `obligations` (requires approval) or
+/// `autonomous` (runs without one) list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObligationSpec {
@@ -181,6 +215,27 @@ pub enum ObligationSpec {
     ManagePods,
     /// Spawn agent requires approval.
     SpawnAgent,
+}
+
+impl ObligationSpec {
+    /// The spelling of `op` in a profile's `obligations` / `autonomous` list.
+    pub fn from_operation(op: Operation) -> Self {
+        match op {
+            Operation::ReadFiles => ObligationSpec::ReadFiles,
+            Operation::WriteFiles => ObligationSpec::WriteFiles,
+            Operation::EditFiles => ObligationSpec::EditFiles,
+            Operation::RunBash => ObligationSpec::RunBash,
+            Operation::GlobSearch => ObligationSpec::GlobSearch,
+            Operation::GrepSearch => ObligationSpec::GrepSearch,
+            Operation::WebSearch => ObligationSpec::WebSearch,
+            Operation::WebFetch => ObligationSpec::WebFetch,
+            Operation::GitCommit => ObligationSpec::GitCommit,
+            Operation::GitPush => ObligationSpec::GitPush,
+            Operation::CreatePr => ObligationSpec::CreatePr,
+            Operation::ManagePods => ObligationSpec::ManagePods,
+            Operation::SpawnAgent => ObligationSpec::SpawnAgent,
+        }
+    }
 }
 
 impl From<&ObligationSpec> for Operation {
@@ -320,12 +375,34 @@ impl std::error::Error for ProfileError {}
 impl ProfileSpec {
     /// Parse a profile specification from YAML.
     pub fn from_yaml(yaml: &str) -> Result<Self, ProfileError> {
-        serde_yaml::from_str(yaml).map_err(|e| ProfileError::Yaml(e.to_string()))
+        nucleus_yaml::from_str(yaml).map_err(|e| ProfileError::Yaml(e.to_string()))
     }
 
     /// Parse a profile specification from TOML.
     pub fn from_toml(toml_str: &str) -> Result<Self, ProfileError> {
         toml::from_str(toml_str).map_err(|e| ProfileError::Toml(e.to_string()))
+    }
+
+    /// The capability levels this profile states, defaults applied.
+    fn capability_lattice(&self) -> crate::capability::CapabilityLattice {
+        self.capabilities.to_lattice()
+    }
+
+    /// The consent declaration, checked against the levels: refused, naming
+    /// each operation, when one above `never` is in neither `obligations` nor
+    /// `autonomous`, or is in both.
+    fn check_consent(&self) -> Result<(), ProfileError> {
+        let mut probe = PermissionLattice::supervised();
+        probe.capabilities = self.capability_lattice();
+        probe.obligations = Obligations {
+            approvals: self.obligations.iter().map(Operation::from).collect(),
+        };
+        probe.autonomous = Obligations {
+            approvals: self.autonomous.iter().map(Operation::from).collect(),
+        };
+        probe
+            .check_consent()
+            .map_err(|e| ProfileError::Validation(format!("profile '{}': {e}", self.name)))
     }
 
     /// Validate the profile specification.
@@ -353,7 +430,7 @@ impl ProfileSpec {
             }
         }
 
-        Ok(())
+        self.check_consent()
     }
 
     /// Build a [`PermissionLattice`] from this profile specification.
@@ -362,30 +439,24 @@ impl ProfileSpec {
     pub fn build(&self) -> Result<PermissionLattice, ProfileError> {
         self.validate()?;
 
-        let capabilities = crate::capability::CapabilityLattice {
-            read_files: self.capabilities.read_files,
-            write_files: self.capabilities.write_files,
-            edit_files: self.capabilities.edit_files,
-            run_bash: self.capabilities.run_bash,
-            glob_search: self.capabilities.glob_search,
-            grep_search: self.capabilities.grep_search,
-            web_search: self.capabilities.web_search,
-            web_fetch: self.capabilities.web_fetch,
-            git_commit: self.capabilities.git_commit,
-            git_push: self.capabilities.git_push,
-            create_pr: self.capabilities.create_pr,
-            manage_pods: self.capabilities.manage_pods,
-            spawn_agent: self.capabilities.spawn_agent,
-            #[cfg(not(kani))]
-            extensions: std::collections::BTreeMap::new(),
-        };
+        let capabilities = self.capability_lattice();
 
         let mut obligations = Obligations::default();
         for ob in &self.obligations {
             obligations.insert(Operation::from(ob));
         }
+        let autonomous: Vec<Operation> = self.autonomous.iter().map(Operation::from).collect();
 
-        let paths = match &self.paths {
+        // The agent-harness floor is unioned in for EVERY profile, including a
+        // profile with no `paths:` section at all (which otherwise yields an
+        // empty blocked set). A profile cannot opt out of it, which is the
+        // point: the files that decide what an agent may do must not be
+        // writable by that agent, and eleven per-profile copies of that rule
+        // had already drifted once. See `AGENT_HARNESS_CONFIG`.
+        //
+        // Union only ever tightens -- `PathLattice::meet` is itself a union of
+        // blocked -- so this can add a refusal and never remove one.
+        let mut paths = match &self.paths {
             Some(spec) => PathLattice {
                 allowed: spec.allowed.iter().cloned().collect::<HashSet<_>>(),
                 blocked: spec.blocked.iter().cloned().collect::<HashSet<_>>(),
@@ -393,6 +464,9 @@ impl ProfileSpec {
             },
             None => PathLattice::default(),
         };
+        paths
+            .blocked
+            .extend(crate::AGENT_HARNESS_CONFIG.iter().map(|p| (*p).to_string()));
 
         let budget = match &self.budget {
             Some(spec) => {
@@ -403,6 +477,8 @@ impl ProfileSpec {
                     consumed_usd: rust_decimal::Decimal::ZERO,
                     max_input_tokens: spec.max_input_tokens,
                     max_output_tokens: spec.max_output_tokens,
+                    consumed_input_tokens: 0,
+                    consumed_output_tokens: 0,
                 }
             }
             None => BudgetLattice::default(),
@@ -426,43 +502,33 @@ impl ProfileSpec {
             .clone()
             .unwrap_or_else(|| format!("{} profile", self.name));
 
-        let lattice = PermissionLattice {
-            id: uuid::Uuid::new_v4(),
-            description,
-            derived_from: None,
-            capabilities,
-            obligations,
-            paths,
-            budget,
-            commands: CommandLattice::permissive(),
-            time,
-            uninhabitable_constraint: true,
-            minimum_isolation: None,
-            created_at: chrono::Utc::now(),
-            created_by: "profile".to_string(),
+        // Every policy field is set below; `supervised()` only supplies a fresh
+        // id, timestamp and the enforced uninhabitable constraint.
+        let mut lattice = PermissionLattice::supervised().with_description(description);
+        lattice.capabilities = capabilities;
+        lattice.obligations = obligations;
+        lattice.autonomous = Obligations {
+            approvals: autonomous.into_iter().collect(),
         };
+        lattice.paths = paths;
+        lattice.budget = budget;
+        lattice.commands = CommandLattice::permissive();
+        lattice.time = time;
+        lattice.created_by = "profile".to_string();
 
+        // Consent was checked by `validate` above, against these same levels.
         Ok(lattice.normalize())
     }
 
     /// Serialize to YAML.
     pub fn to_yaml(&self) -> Result<String, ProfileError> {
-        serde_yaml::to_string(self).map_err(|e| ProfileError::Yaml(e.to_string()))
+        nucleus_yaml::to_string(self).map_err(|e| ProfileError::Yaml(e.to_string()))
     }
 }
 
 // ── Canonical profiles (embedded at compile time) ─────────────────────
 
-const SAFE_PR_FIXER_YAML: &str = include_str!("../profiles/safe-pr-fixer.yaml");
-const DOC_EDITOR_YAML: &str = include_str!("../profiles/doc-editor.yaml");
-const TEST_RUNNER_YAML: &str = include_str!("../profiles/test-runner.yaml");
-const TRIAGE_BOT_YAML: &str = include_str!("../profiles/triage-bot.yaml");
-const CODE_REVIEW_YAML: &str = include_str!("../profiles/code-review.yaml");
-const CODEGEN_YAML: &str = include_str!("../profiles/codegen.yaml");
-const RELEASE_YAML: &str = include_str!("../profiles/release.yaml");
-const RESEARCH_WEB_YAML: &str = include_str!("../profiles/research-web.yaml");
-const READ_ONLY_YAML: &str = include_str!("../profiles/read-only.yaml");
-const LOCAL_DEV_YAML: &str = include_str!("../profiles/local-dev.yaml");
+include!(concat!(env!("OUT_DIR"), "/profile_names.rs"));
 
 /// A profile entry with its specification and provenance.
 #[derive(Debug, Clone)]
@@ -504,20 +570,12 @@ impl ProfileRegistry {
     /// profiles are available immediately.
     pub fn canonical() -> Result<Self, ProfileError> {
         let mut registry = Self::empty();
-        let builtins = vec![
-            ProfileSpec::from_yaml(SAFE_PR_FIXER_YAML)?,
-            ProfileSpec::from_yaml(DOC_EDITOR_YAML)?,
-            ProfileSpec::from_yaml(TEST_RUNNER_YAML)?,
-            ProfileSpec::from_yaml(TRIAGE_BOT_YAML)?,
-            ProfileSpec::from_yaml(CODE_REVIEW_YAML)?,
-            ProfileSpec::from_yaml(CODEGEN_YAML)?,
-            ProfileSpec::from_yaml(RELEASE_YAML)?,
-            ProfileSpec::from_yaml(RESEARCH_WEB_YAML)?,
-            ProfileSpec::from_yaml(READ_ONLY_YAML)?,
-            ProfileSpec::from_yaml(LOCAL_DEV_YAML)?,
-        ];
-        for spec in builtins {
-            registry.register_with_source(spec, ProfileSource::Builtin);
+        // Driven by the build-time provider rather than a hand-written list: a
+        // profile added to `profiles/` appears here without anyone remembering
+        // to add it, and one that does not parse failed `cargo build` already.
+        for name in ProfileName::ALL {
+            registry
+                .register_with_source(ProfileSpec::from_yaml(name.yaml())?, ProfileSource::Builtin);
         }
         Ok(registry)
     }
@@ -669,7 +727,16 @@ mod tests {
     #[test]
     fn test_canonical_profiles_parse() {
         let registry = ProfileRegistry::canonical().unwrap();
-        assert_eq!(registry.len(), 10);
+        // Derived, not hard-coded. This was `assert_eq!(registry.len(), 10)`,
+        // the third copy of a number that lives in `profiles/` — and adding a
+        // profile had to be discovered by breaking it. Comparing against the
+        // provider is not vacuous: `canonical()` registers BY NAME, so two
+        // profiles claiming one name would collapse and make this shorter.
+        assert_eq!(
+            registry.len(),
+            ProfileName::ALL.len(),
+            "every generated profile must register under its own name"
+        );
         let names = registry.names();
         assert!(names.contains(&"safe-pr-fixer"));
         assert!(names.contains(&"doc-editor"));
@@ -681,6 +748,7 @@ mod tests {
         assert!(names.contains(&"research-web"));
         assert!(names.contains(&"read-only"));
         assert!(names.contains(&"local-dev"));
+        assert!(names.contains(&"untrusted-model"));
     }
 
     #[test]
@@ -916,6 +984,7 @@ mod tests {
         let yaml = r#"
 name: custom-agent
 description: "A custom agent profile"
+autonomous: [read_files, edit_files, glob_search, grep_search, web_search, web_fetch, git_commit, create_pr]
 capabilities:
   read_files: always
   write_files: never
@@ -948,6 +1017,7 @@ time:
         let spec = ProfileSpec::from_yaml(
             r#"
 name: my-profile
+autonomous: [read_files, edit_files, glob_search, grep_search, web_search, web_fetch, git_commit, create_pr]
 capabilities:
   read_files: always
   write_files: never
@@ -967,6 +1037,7 @@ capabilities:
             description: None,
             capabilities: CapabilitiesSpec::default(),
             obligations: vec![],
+            autonomous: vec![],
             paths: None,
             budget: None,
             time: None,
@@ -992,6 +1063,7 @@ budget:
         let yaml = r#"
 name: roundtrip-test
 description: "Test roundtrip"
+autonomous: [read_files, write_files, edit_files, glob_search, grep_search, web_search, web_fetch, git_commit, create_pr]
 capabilities:
   read_files: always
   write_files: low_risk
@@ -1017,6 +1089,7 @@ capabilities:
             r#"
 name: my-agent
 description: "loaded at runtime"
+autonomous: [read_files, edit_files, glob_search, grep_search, web_search, web_fetch, git_commit, create_pr]
 capabilities:
   read_files: always
   write_files: never
@@ -1046,6 +1119,7 @@ budget:
             r#"
 name = "toml-agent"
 description = "loaded from TOML"
+autonomous = ["read_files", "edit_files", "glob_search", "grep_search", "web_search", "web_fetch", "git_commit", "create_pr"]
 
 [capabilities]
 read_files = "always"
@@ -1100,6 +1174,7 @@ max_cost_usd = "3.00"
             dir.path().join("empty-name.yaml"),
             r#"
 name: ""
+autonomous: [read_files, write_files, edit_files, glob_search, grep_search, web_search, web_fetch, git_commit, create_pr]
 capabilities:
   read_files: always
 "#,
@@ -1108,6 +1183,63 @@ capabilities:
 
         let result = ProfileRegistry::load_from_dir(dir.path());
         assert!(result.is_err());
+    }
+
+    /// #2738: the `untrusted-model` posture, for a model that is the adversary
+    /// rather than a confused deputy.
+    ///
+    /// Asserted at the level that actually holds it. Against a hostile principal
+    /// the session is never tainted — the operator's own prompt is Trusted — so a
+    /// flow-time denial never fires and the only real defence is that the
+    /// capability is absent. This test therefore checks CAPABILITIES, not
+    /// verdicts: `run_bash` and `spawn_agent` must be `Never`, which is what
+    /// keeps `/v1/run` denied at the run gate and keeps the exec surface (and
+    /// with it the command-text heuristic) out of the path entirely.
+    #[test]
+    fn untrusted_model_removes_the_exec_and_egress_surfaces() {
+        let registry = ProfileRegistry::canonical().unwrap();
+        let lattice = registry.resolve("untrusted-model").unwrap();
+        let caps = &lattice.capabilities;
+
+        // The two the issue names.
+        assert_eq!(caps.run_bash, CapabilityLevel::Never, "no exec surface");
+        assert_eq!(caps.spawn_agent, CapabilityLevel::Never, "no sub-agents");
+
+        // Every egress sink, so the posture cannot be half-applied: a model that
+        // cannot spawn a shell but can open a PR is not contained.
+        assert_eq!(caps.git_push, CapabilityLevel::Never);
+        assert_eq!(caps.create_pr, CapabilityLevel::Never);
+        assert_eq!(caps.git_commit, CapabilityLevel::Never);
+        assert_eq!(caps.web_fetch, CapabilityLevel::Never, "a URL is a channel");
+        assert_eq!(caps.web_search, CapabilityLevel::Never);
+        assert_eq!(caps.manage_pods, CapabilityLevel::Never);
+
+        // Non-vacuity: it is not simply `Never` everywhere, which would pass all
+        // of the above while being an unusable profile nobody adopts.
+        assert_ne!(caps.read_files, CapabilityLevel::Never);
+        assert_ne!(caps.write_files, CapabilityLevel::Never);
+        assert_ne!(caps.grep_search, CapabilityLevel::Never);
+    }
+
+    /// The contrast that makes the profile above worth having: `codegen`, the
+    /// profile most people reach for, DOES permit exec. If this ever became
+    /// `Never` the new profile would be redundant, and if `untrusted-model` ever
+    /// became `LowRisk` the two would be indistinguishable.
+    #[test]
+    fn codegen_permits_the_exec_untrusted_model_removes() {
+        let registry = ProfileRegistry::canonical().unwrap();
+        assert_eq!(
+            registry.resolve("codegen").unwrap().capabilities.run_bash,
+            CapabilityLevel::LowRisk
+        );
+        assert_eq!(
+            registry
+                .resolve("untrusted-model")
+                .unwrap()
+                .capabilities
+                .run_bash,
+            CapabilityLevel::Never
+        );
     }
 
     #[test]
@@ -1128,6 +1260,7 @@ capabilities:
             r#"
 name: codegen
 description: "Stricter codegen — read-only"
+autonomous: [read_files, edit_files, glob_search, grep_search, web_search, web_fetch, git_commit, create_pr]
 capabilities:
   read_files: always
   write_files: never
@@ -1164,6 +1297,7 @@ capabilities:
             dir.path().join("brand-new.yaml"),
             r#"
 name: brand-new
+autonomous: [read_files, write_files, edit_files, glob_search, grep_search, web_search, web_fetch, git_commit, create_pr]
 capabilities:
   read_files: always
   git_push: never
@@ -1193,12 +1327,12 @@ capabilities:
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("alpha.yaml"),
-            "name: alpha\ncapabilities:\n  read_files: always\n  git_push: never\n",
+            "name: alpha\nautonomous: [read_files, write_files, edit_files, glob_search, grep_search, web_search, web_fetch, git_commit, create_pr]\ncapabilities:\n  read_files: always\n  git_push: never\n",
         )
         .unwrap();
         std::fs::write(
             dir.path().join("beta.toml"),
-            "name = \"beta\"\n\n[capabilities]\nread_files = \"always\"\ngit_push = \"never\"\n",
+            "name = \"beta\"\nautonomous = [\"read_files\", \"write_files\", \"edit_files\", \"glob_search\", \"grep_search\", \"web_search\", \"web_fetch\", \"git_commit\", \"create_pr\"]\n\n[capabilities]\nread_files = \"always\"\ngit_push = \"never\"\n",
         )
         .unwrap();
 
@@ -1206,5 +1340,114 @@ capabilities:
         assert_eq!(registry.len(), 2);
         assert!(registry.resolve("alpha").is_ok());
         assert!(registry.resolve("beta").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod builtin_profile_provider {
+    //! The built-in profiles decide what an agent may do, and they used to be
+    //! YAML parsed at process start behind
+    //! `Self::canonical().expect("canonical profiles must parse")` — so a
+    //! malformed one was a runtime panic in a booting pod.
+    //!
+    //! `build.rs` now reads `profiles/` at BUILD time, refuses a file that is not
+    //! YAML, is not a mapping, carries an unknown top-level key, or whose
+    //! declared `name` disagrees with its filename, and generates
+    //! [`ProfileName`] from what survives. A bad indent fails `cargo build`.
+    //!
+    //! `build.rs` cannot use this crate's types, so its validation is
+    //! structural. The type-level half is here.
+
+    use super::*;
+
+    /// The half `build.rs` cannot do: every built-in profile parses into the
+    /// real `ProfileSpec`, with the real capability levels.
+    ///
+    /// Together with the build-time structural check this closes the loop — a
+    /// bad indent fails the build, a bad *value* fails here, and neither reaches
+    /// a pod.
+    #[test]
+    fn every_builtin_profile_parses_with_the_real_types() {
+        for name in ProfileName::ALL {
+            let spec = ProfileSpec::from_yaml(name.yaml()).unwrap_or_else(|e| {
+                panic!("built-in profile `{}` does not parse: {e}", name.as_str())
+            });
+            assert_eq!(
+                spec.name,
+                name.as_str(),
+                "the generated variant and the YAML disagree on the name"
+            );
+        }
+    }
+
+    /// Non-vacuity: the loop above must actually iterate. An empty `ALL` would
+    /// make it pass while checking nothing — the failure mode that has bitten
+    /// this repo repeatedly.
+    #[test]
+    fn the_provider_found_the_profiles() {
+        assert!(
+            ProfileName::ALL.len() >= 11,
+            "expected the built-in profiles, generator produced {}",
+            ProfileName::ALL.len()
+        );
+    }
+
+    /// The registry is driven by the provider, so every generated name resolves.
+    #[test]
+    fn canonical_registry_contains_exactly_the_generated_profiles() {
+        let registry = ProfileRegistry::canonical().expect("canonical must build");
+        for name in ProfileName::ALL {
+            assert!(
+                registry.resolve(name.as_str()).is_ok(),
+                "`{}` is generated but not registered",
+                name.as_str()
+            );
+        }
+        assert_eq!(
+            registry.names().len(),
+            ProfileName::ALL.len(),
+            "the registry and the provider disagree on how many built-ins exist"
+        );
+    }
+
+    /// Hyphen and underscore are interchangeable — the behaviour the old
+    /// hand-written `"pr_review" | "pr-review"` table provided, now generated so
+    /// it cannot drift from the directory.
+    #[test]
+    fn underscores_and_hyphens_are_interchangeable() {
+        assert_eq!(
+            ProfileName::parse("safe-pr-fixer"),
+            Ok(ProfileName::SafePrFixer)
+        );
+        assert_eq!(
+            ProfileName::parse("safe_pr_fixer"),
+            Ok(ProfileName::SafePrFixer)
+        );
+        assert_eq!(
+            ProfileName::parse("  Safe_PR_Fixer  "),
+            Ok(ProfileName::SafePrFixer)
+        );
+    }
+
+    /// A typo must not resolve, and must say what WAS valid. "unknown profile"
+    /// with no candidate list is how a typo becomes a support ticket.
+    #[test]
+    fn a_typo_is_refused_and_the_candidates_are_offered() {
+        let err = ProfileName::parse("codgen").expect_err("a typo must not resolve");
+        assert!(
+            err.contains(&"codegen"),
+            "the error must offer the real names, got {err:?}"
+        );
+    }
+
+    /// The point of the whole exercise: a name is checked by the compiler, not
+    /// at pod boot. `ProfileName::Codgen` does not compile — there is no such
+    /// variant — which is not something a runtime test can demonstrate, so this
+    /// asserts the reachable half: the variant exists and denotes the profile.
+    #[test]
+    fn a_profile_name_is_a_type_not_a_string() {
+        let p: ProfileName = ProfileName::Codegen;
+        assert_eq!(p.as_str(), "codegen");
+        assert!(ProfileSpec::from_yaml(p.yaml()).is_ok());
     }
 }

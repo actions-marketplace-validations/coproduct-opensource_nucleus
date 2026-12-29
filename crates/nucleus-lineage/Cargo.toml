@@ -2,7 +2,8 @@
 name = "nucleus-lineage"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Kani 0.67 bundles rustc 1.93; this crate is in the welfare-proof dependency closure.
+rust-version = "1.93"
 license.workspace = true
 description = "Per-call SPIFFE-derived data lineage for nucleus tool calls"
 repository = "https://github.com/coproduct-opensource/nucleus"
@@ -17,7 +18,7 @@ default = ["sink-io"]
 # disable via `default-features = false` for wasm targets. The `InMemorySink`
 # + `LineageSink` trait + `SinkError` (minus the `Io` variant) remain
 # available unconditionally.
-sink-io = []
+sink-io = ["dep:nucleus-jsonl"]
 # Demo-only in-process Ed25519 JWT-SVID issuer + edge signer. NOT FOR
 # PRODUCTION USE. Production callers should write a SPIFFE-Workload-API-
 # backed `IdentityFetcher` impl and never enable this feature in release
@@ -36,6 +37,7 @@ dev = ["insecure-local-issuer"]
 http = ["dep:reqwest"]
 
 [dependencies]
+nucleus-jsonl = { path = "../nucleus-jsonl", version = "1.0.0", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -70,6 +72,8 @@ reqwest = { workspace = true, features = ["blocking", "json", "rustls"], optiona
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# A9 of the command walk: chain lengths and tamper positions (tests/lineage_is_append_only.rs).
+proptest = { workspace = true }
 ureq = { workspace = true, features = ["json"] }
 # HTTP mocking for HttpWitnessClient integration tests. `wiremock`'s
 # async runtime requires tokio; we already use it elsewhere.

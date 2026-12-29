@@ -38,7 +38,8 @@ pub const MAX_COMMAND_LEN: usize = 256;
 /// every byte string that does not map to one of these is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkloadApiCommand {
-    /// `FETCH_SVID` — request this pod's X.509 SVID (cert chain + private key).
+    /// `FETCH_SVID` — request this pod's X.509 SVID: the cert chain, and the
+    /// private key on the FIRST request only (see `OneShot::SvidKey`).
     FetchSvid,
     /// `FETCH_BUNDLE` — request the trust bundle (root CA certificates).
     FetchBundle,
@@ -68,6 +69,15 @@ pub enum WorkloadApiCommand {
     /// The token is **not a secret** (a scoped capability plus a public issuer
     /// key, with anti-replay resting on a host-pinned nonce), so this is not
     /// about confidentiality. It is about uniqueness surviving a restore.
+    ///
+    /// # Served ONCE (#2724)
+    ///
+    /// Not a secret is not the same as the workload's to hold: the tool-proxy's
+    /// environment model refuses `NUCLEUS_TASK_TOKEN` to the workload, and the
+    /// cmdline copy went partly so the workload could not read it. Served on
+    /// demand, this command handed it back to any process that asked. It is a
+    /// `OneShot` now, like everything else guest-init fetches before the
+    /// workload exists.
     FetchTaskToken,
     /// `FETCH_DLC_ADMISSION` — request this pod's DLC-D verified-admission
     /// provisioning (trusted issuer keys, issuer, per-operation credentials).
@@ -76,9 +86,22 @@ pub enum WorkloadApiCommand {
     /// material over the per-pod socket, fetched after boot so it is neither
     /// baked into a snapshot base nor subject to the kernel cmdline's capacity
     /// (which a credential set exceeds — observed live). The values are a
-    /// public keyset plus the pod's OWN capability grants; possession is
-    /// exactly the authority intended.
+    /// public keyset plus the pod's OWN capability grants — intended for the
+    /// tool-proxy that presents them, not the workload (`NUCLEUS_DLC_*` is
+    /// withheld from it), so it is served ONCE, to guest-init (#2724).
     FetchDlcAdmission,
+    /// `FETCH_POD_CERTIFICATE` — request this pod's `LatticeCertificate`
+    /// (base64 `AttenuationToken`) and the node's root public key.
+    ///
+    /// Same reasoning as `FetchTaskToken`: per-pod material, served down the
+    /// per-pod socket the host created, fetched after boot so it is neither
+    /// baked into a snapshot base nor on the kernel cmdline. The certificate
+    /// is PUBLIC (its holder key never leaves the node — `pod_authority`);
+    /// the root key delivered alongside is the pinned trust anchor the
+    /// tool-proxy verifies against, deliberately NOT the key embedded in the
+    /// token itself. Served ONCE, to guest-init, like every other per-pod
+    /// value the workload is not given (#2724).
+    FetchPodCertificate,
     /// `FETCH_POD_CALLER_TOKEN` — request this pod's caller-identity token for
     /// the node's management API.
     ///
@@ -90,16 +113,21 @@ pub enum WorkloadApiCommand {
     /// a caller-identity token needs. Any other delivery (a spec field, a
     /// kernel cmdline value, an environment variable set before the pod is
     /// known) would be something the guest could restate.
+    ///
+    /// Served ONCE (#2724): holding it is exercising this pod's authority at
+    /// the node, which is the tool-proxy's to do, not the workload's.
     FetchPodCallerToken,
     /// `FETCH_BROKER_SECRET` — request this pod's credential-broker capability.
     ///
     /// # Served exactly ONCE per pod, and that is the security property
     ///
-    /// Its neighbours may be fetched repeatedly: a task token and an admission
-    /// keyset are per-pod material whose possession is the authority intended,
-    /// so serving them twice changes nothing. This one is different. It exists
-    /// to distinguish the mediating tool-proxy from every OTHER process in the
-    /// guest, and a secret served twice cannot do that.
+    /// This used to say its neighbours could be fetched repeatedly because
+    /// possession was "the authority intended". It was intended for the
+    /// tool-proxy, and a socket that cannot see who asks gave it to the
+    /// workload too (#2724). Every per-pod value guest-init fetches is now a
+    /// `OneShot`. This one exists to distinguish the mediating tool-proxy from
+    /// every OTHER process in the guest, and a secret served twice cannot do
+    /// that.
     ///
     /// # What it defends against, concretely
     ///
@@ -142,12 +170,8 @@ pub enum WorkloadApiCommand {
     /// so this gets the broker secret's delivery discipline, not the task
     /// token's.
     FetchAuditCredentials,
-    /// `FETCH_MEDIATION_KEY` — the per-pod signing key the tool-proxy signs
-    /// forensic `MediationReceipt`s with. Served with the broker secret's
-    /// delivery discipline: exactly once, before any workload exists, value never
-    /// logged. Possession lets the holder sign receipts as this mediator, so a
-    /// workload that grabbed it could forge them — the one-shot before-workload
-    /// delivery is what keeps it out of the workload's reach.
+    /// Legacy `FETCH_MEDIATION_KEY`: recognized but always refused. Host
+    /// authorization signing keys are never material delivered to a guest.
     FetchMediationKey,
     /// `POD_LIST` — request the pod summaries THIS pod is entitled to manage:
     /// itself and its direct children, never a sibling.
@@ -174,6 +198,29 @@ pub enum WorkloadApiCommand {
     /// cannot reach from inside a default-deny netns.
     PodList,
 
+    /// `FETCH_POD_SPEC` — the spec naming what THIS pod runs.
+    ///
+    /// # Why this is not a convenience
+    ///
+    /// The command a pod runs is baked into its ROOTFS
+    /// (`scripts/firecracker/build-rootfs.sh` copies the spec to
+    /// `/etc/nucleus/pod.yaml`, and `nucleus-guest-init` reads it from there).
+    /// That is the same defect [`Self::FetchTaskToken`] documents — per-pod
+    /// material baked into a boot artifact, so **every clone restored from a
+    /// snapshot inherits one pod's command** — and it is the largest instance
+    /// of it, because the command is the whole point of the pod.
+    ///
+    /// It is what makes a snapshot base per-JOB rather than per-toolchain. A
+    /// base that boots to the barrier having asked for nothing can be restored
+    /// for any job; a base with a command in its rootfs can be restored for
+    /// exactly one.
+    ///
+    /// # Why it is `personalizes_the_vm`
+    ///
+    /// Emphatically. A guest that has fetched its spec is a guest committed to
+    /// one job, and snapshotting after that point publishes a base nobody else
+    /// can use. The barrier exists to take the base BEFORE this.
+    FetchPodSpec,
     /// `SHIP_RECEIPT` — stream one signed `MediationReceipt` to the host for
     /// durable, completeness-bounded collection (see [`crate::mediation_receipt_collector`]).
     ///
@@ -187,6 +234,78 @@ pub enum WorkloadApiCommand {
     /// The Firecracker guest has no HTTP path to the node, so this vsock channel
     /// is how a real pod's receipts reach the host as they are produced.
     ShipReceipt,
+    /// `SHIP_SPEND` — stream one signed `SpendReceipt` to the host (#2541). Same
+    /// two-frame shape as `SHIP_RECEIPT`, but the body is VERIFIED on arrival
+    /// against the mediator key the node minted for this pod, and refused by
+    /// name if it does not: the node decides a pod's consumed budget from these,
+    /// so an unverified line must not reach the log (see
+    /// [`crate::spend_receipt_collector`]).
+    ShipSpend,
+    /// `SHIP_CLEARING` — stream one `ClearingReceipt` to the host. Same
+    /// two-frame shape as its siblings, and verified on arrival by
+    /// RECOMPUTATION rather than a signature: the receipt carries its declared
+    /// inputs, so the host re-derives the outcome with the proven kernel
+    /// (`crate::clearing_receipt_collector`). It exists because a spend
+    /// receipt's `basis` named a clearing receipt that died with the guest's
+    /// tmpfs, leaving the node holding a reference to evidence nobody kept.
+    ShipClearing,
+    /// The guest is up and has asked for nothing that would make it one particular pod.
+    ///
+    /// This is the point a snapshot base has to be taken at, and the guest is the only party
+    /// that can name it: the host can see WHAT it has served (`PodMaterial::personalized`) but
+    /// not whether the guest has finished booting and is about to start asking. Timing it from
+    /// the host — "snapshot once the socket accepts" — is a guess, and a guess that is wrong in
+    /// the unsafe direction produces a base carrying somebody's credentials.
+    ///
+    /// OPTIONAL, deliberately. A guest built before this command exists simply never sends it,
+    /// stays exactly as it was, and is refused as a snapshot base — which is the right answer
+    /// for an image that cannot say where its barrier is. That is why adding it needs no
+    /// `GuestCapability` entry: nothing that works today stops working.
+    SnapshotReady,
+}
+
+impl WorkloadApiCommand {
+    /// Does answering this make the VM one particular pod?
+    ///
+    /// This is the question a snapshot has to ask, and the reason it cannot be asked of the
+    /// kernel command line alone. `snapshot_safety` scans boot args — but a pod is personalised
+    /// long after boot, over vsock: it fetches an SVID, a task token, a caller token, a pod
+    /// certificate, a broker capability, a mediation signing key. Snapshot a VM after any of
+    /// that and every clone inherits one pod's identity, while a boot-args scan says
+    /// `SafeToClone` and means it.
+    ///
+    /// The match is EXHAUSTIVE on purpose: a new command must be classified here or the build
+    /// stops. The failure it prevents is silent — an unclassified command defaulting to "does
+    /// not personalise" would hand a shared secret to every clone and report nothing.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn personalizes_the_vm(&self) -> bool {
+        match self {
+            // Per-pod material. Each of these names or empowers THIS pod specifically.
+            Self::FetchSvid
+            | Self::FetchTaskToken
+            | Self::FetchDlcAdmission
+            | Self::FetchPodCertificate
+            | Self::FetchPodCallerToken
+            | Self::FetchBrokerSecret
+            | Self::FetchAuditCredentials
+            | Self::FetchMediationKey
+            // The command this pod runs. See the variant's own note: this is
+            // what makes a base per-job instead of per-toolchain.
+            | Self::FetchPodSpec => true,
+            // Not per-pod: the trust bundle is the same for everyone, a ping says nothing, a
+            // pod listing is a read-only view of the node, and shipping a receipt moves data
+            // guest -> host rather than the reverse.
+            Self::FetchBundle
+            | Self::Ping
+            | Self::PodList
+            | Self::ShipReceipt
+            | Self::ShipSpend
+            | Self::ShipClearing
+            // Announcing the barrier is the opposite of being personalised: it is the guest
+            // saying it has asked for nothing yet.
+            | Self::SnapshotReady => false,
+        }
+    }
 }
 
 impl WorkloadApiCommand {
@@ -206,10 +325,15 @@ impl WorkloadApiCommand {
             WorkloadApiCommand::FetchDlcAdmission => "FETCH_DLC_ADMISSION",
             WorkloadApiCommand::FetchBrokerSecret => "FETCH_BROKER_SECRET",
             WorkloadApiCommand::FetchPodCallerToken => "FETCH_POD_CALLER_TOKEN",
+            WorkloadApiCommand::FetchPodCertificate => "FETCH_POD_CERTIFICATE",
             WorkloadApiCommand::FetchAuditCredentials => "FETCH_AUDIT_CREDENTIALS",
             WorkloadApiCommand::FetchMediationKey => "FETCH_MEDIATION_KEY",
             WorkloadApiCommand::PodList => "POD_LIST",
+            WorkloadApiCommand::SnapshotReady => "SNAPSHOT_READY",
+            WorkloadApiCommand::FetchPodSpec => "FETCH_POD_SPEC",
             WorkloadApiCommand::ShipReceipt => "SHIP_RECEIPT",
+            WorkloadApiCommand::ShipSpend => "SHIP_SPEND",
+            WorkloadApiCommand::ShipClearing => "SHIP_CLEARING",
         }
     }
 }
@@ -276,10 +400,15 @@ pub fn parse_command(frame: &[u8]) -> Result<WorkloadApiCommand, CommandParseErr
         "FETCH_DLC_ADMISSION" => Ok(WorkloadApiCommand::FetchDlcAdmission),
         "FETCH_BROKER_SECRET" => Ok(WorkloadApiCommand::FetchBrokerSecret),
         "FETCH_POD_CALLER_TOKEN" => Ok(WorkloadApiCommand::FetchPodCallerToken),
+        "FETCH_POD_CERTIFICATE" => Ok(WorkloadApiCommand::FetchPodCertificate),
         "FETCH_AUDIT_CREDENTIALS" => Ok(WorkloadApiCommand::FetchAuditCredentials),
         "FETCH_MEDIATION_KEY" => Ok(WorkloadApiCommand::FetchMediationKey),
         "POD_LIST" => Ok(WorkloadApiCommand::PodList),
+        "FETCH_POD_SPEC" => Ok(WorkloadApiCommand::FetchPodSpec),
         "SHIP_RECEIPT" => Ok(WorkloadApiCommand::ShipReceipt),
+        "SHIP_SPEND" => Ok(WorkloadApiCommand::ShipSpend),
+        "SHIP_CLEARING" => Ok(WorkloadApiCommand::ShipClearing),
+        "SNAPSHOT_READY" => Ok(WorkloadApiCommand::SnapshotReady),
         other => Err(CommandParseError::Unknown(other.to_string())),
     }
 }
@@ -294,6 +423,7 @@ mod tests {
         for cmd in [
             WorkloadApiCommand::FetchTaskToken,
             WorkloadApiCommand::FetchPodCallerToken,
+            WorkloadApiCommand::FetchPodCertificate,
             WorkloadApiCommand::FetchSvid,
             WorkloadApiCommand::FetchBundle,
             WorkloadApiCommand::Ping,
@@ -456,10 +586,15 @@ mod tests {
                 WorkloadApiCommand::FetchDlcAdmission => "FETCH_DLC_ADMISSION",
                 WorkloadApiCommand::FetchBrokerSecret => "FETCH_BROKER_SECRET",
                 WorkloadApiCommand::FetchPodCallerToken => "FETCH_POD_CALLER_TOKEN",
+                WorkloadApiCommand::FetchPodCertificate => "FETCH_POD_CERTIFICATE",
                 WorkloadApiCommand::FetchAuditCredentials => "FETCH_AUDIT_CREDENTIALS",
                 WorkloadApiCommand::FetchMediationKey => "FETCH_MEDIATION_KEY",
                 WorkloadApiCommand::PodList => "POD_LIST",
+                WorkloadApiCommand::FetchPodSpec => "FETCH_POD_SPEC",
                 WorkloadApiCommand::ShipReceipt => "SHIP_RECEIPT",
+                WorkloadApiCommand::ShipSpend => "SHIP_SPEND",
+                WorkloadApiCommand::ShipClearing => "SHIP_CLEARING",
+                WorkloadApiCommand::SnapshotReady => "SNAPSHOT_READY",
             }
         }
         for cmd in [
@@ -470,6 +605,7 @@ mod tests {
             WorkloadApiCommand::FetchAuditCredentials,
             WorkloadApiCommand::PodList,
             WorkloadApiCommand::Ping,
+            WorkloadApiCommand::SnapshotReady,
         ] {
             assert_eq!(assert_known(cmd), cmd.as_wire());
         }
@@ -477,10 +613,19 @@ mod tests {
 
     #[test]
     fn the_guest_request_surface_is_exactly_the_declared_set() {
-        // Every variant the host accepts. Kept in lockstep with the exhaustive
-        // match above — a new variant fails THAT test's compile, which is what
-        // stops this list from silently going stale (as its 3-command ancestor
-        // did while five commands were added past it).
+        // Every variant the host accepts.
+        //
+        // This list is HAND-MAINTAINED and the comment here used to claim the
+        // exhaustive match above kept it honest — "a new variant fails THAT
+        // test's compile". It does not. The match is in a different function,
+        // so adding an arm there satisfies the compiler while leaving these two
+        // lists stale, and the test then compares one stale list to the other
+        // and passes. `FETCH_POD_SPEC` was added that way and this test stayed
+        // green; the `expected` count below is what actually catches it now.
+        //
+        // The compiler does force a wire SPELLING to exist for every variant.
+        // It cannot force anyone to declare that the spelling is one a guest may
+        // send, which is what this list is for.
         let surface = [
             WorkloadApiCommand::FetchSvid,
             WorkloadApiCommand::FetchBundle,
@@ -489,10 +634,15 @@ mod tests {
             WorkloadApiCommand::FetchDlcAdmission,
             WorkloadApiCommand::FetchBrokerSecret,
             WorkloadApiCommand::FetchPodCallerToken,
+            WorkloadApiCommand::FetchPodCertificate,
             WorkloadApiCommand::FetchAuditCredentials,
             WorkloadApiCommand::FetchMediationKey,
+            WorkloadApiCommand::FetchPodSpec,
             WorkloadApiCommand::PodList,
             WorkloadApiCommand::ShipReceipt,
+            WorkloadApiCommand::ShipSpend,
+            WorkloadApiCommand::ShipClearing,
+            WorkloadApiCommand::SnapshotReady,
         ];
         let accepted: std::collections::BTreeSet<String> =
             surface.iter().map(|c| c.as_wire().to_string()).collect();
@@ -504,10 +654,15 @@ mod tests {
             "FETCH_DLC_ADMISSION",
             "FETCH_BROKER_SECRET",
             "FETCH_POD_CALLER_TOKEN",
+            "FETCH_POD_CERTIFICATE",
             "FETCH_AUDIT_CREDENTIALS",
             "FETCH_MEDIATION_KEY",
+            "FETCH_POD_SPEC",
             "POD_LIST",
             "SHIP_RECEIPT",
+            "SHIP_SPEND",
+            "SHIP_CLEARING",
+            "SNAPSHOT_READY",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -523,10 +678,63 @@ mod tests {
             surface.len(),
             "two commands share a wire spelling"
         );
+        // The population pin, which is the only thing here a mechanical edit
+        // cannot satisfy by accident. Patching every `match` arm in the file —
+        // the natural way to add a command — leaves this number alone, so it
+        // reds and the two lists above get read. Raise it in the same change
+        // that adds a command, never separately.
+        const DECLARED_COMMANDS: usize = 16;
+        assert_eq!(
+            surface.len(),
+            DECLARED_COMMANDS,
+            "the guest request surface changed size: add the command to BOTH lists above and \
+             raise DECLARED_COMMANDS in this same change, or remove it from both and lower it"
+        );
         // The set is the REAL accepted surface: each declared spelling parses
         // back to its command, so this pins what the host acts on, not just text.
         for cmd in surface {
             assert_eq!(parse_command(cmd.as_wire().as_bytes()), Ok(cmd));
+        }
+    }
+
+    /// Every command that hands over per-pod material is classified as personalising, and the
+    /// ones that do not, are not.
+    ///
+    /// Listed explicitly rather than derived, because a derivation would just restate the code
+    /// it is checking. The exhaustive `match` in `personalizes_the_vm` makes a NEW command a
+    /// compile error; this makes a MISCLASSIFIED one a test failure.
+    #[test]
+    fn per_pod_material_personalizes_the_vm_and_shared_material_does_not() {
+        use WorkloadApiCommand::*;
+
+        for cmd in [
+            FetchSvid,
+            FetchTaskToken,
+            FetchDlcAdmission,
+            FetchPodCertificate,
+            FetchPodCallerToken,
+            FetchBrokerSecret,
+            FetchAuditCredentials,
+            FetchMediationKey,
+        ] {
+            assert!(
+                cmd.personalizes_the_vm(),
+                "{cmd:?} hands the guest something that names or empowers THIS pod"
+            );
+        }
+
+        for cmd in [
+            FetchBundle,
+            Ping,
+            PodList,
+            ShipReceipt,
+            ShipSpend,
+            ShipClearing,
+        ] {
+            assert!(
+                !cmd.personalizes_the_vm(),
+                "{cmd:?} is not per-pod, and treating it as such would refuse bases needlessly"
+            );
         }
     }
 }

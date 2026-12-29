@@ -1,0 +1,167 @@
+{
+  "scope": {
+    "include": [
+      "crates/nucleus/src/**",
+      "crates/nucleus-tool-proxy/src/**",
+      "crates/nucleus-mcp/src/**",
+      "crates/nucleus-mcp-guard/src/**",
+      "crates/portcullis-effects/src/**",
+      "crates/nucleus-task-compiler/**",
+      "scripts/check-mediation.sh",
+      "scripts/mediation-allowlist.txt",
+      "scripts/mediation-net-allowlist.txt",
+      "scripts/mediation-vsock-allowlist.txt",
+      "scripts/check-task-compiler-offline.sh",
+      "scripts/check-ingest-hashed.sh",
+      "scripts/ingest-hashed-allowlist.txt",
+      "scripts/check-sealed-home.sh",
+      "scripts/sealed-home-allowlist.txt"
+    ],
+    "exclude": [],
+    "external": [],
+    "git_history": false
+  },
+  "env": {
+    "image": "gatehouse/nucleus-gate-tools@sha256:7b426459fd8e584eb372143baab851b1859117806129a3d4666f056978033be4",
+    "platform": "linux/arm64",
+    "toolchains": {
+      "rust": "1.96.1"
+    },
+    "env_vars": {},
+    "pins": [
+      {
+        "platform": "linux/arm64",
+        "image": "gatehouse/nucleus-gate-tools@sha256:7b426459fd8e584eb372143baab851b1859117806129a3d4666f056978033be4"
+      },
+      {
+        "platform": "linux/amd64",
+        "image": "gatehouse/nucleus-gate-tools@sha256:16adf89bcb4aedc98b4e8a9a46569fa6d9b5b2626cd5cd1ab7f602ec551402a8"
+      }
+    ]
+  },
+  "cap": {
+    "net": "none",
+    "fs_read": [
+      "crates/nucleus/src/**",
+      "crates/nucleus-tool-proxy/src/**",
+      "crates/nucleus-mcp/src/**",
+      "crates/nucleus-mcp-guard/src/**",
+      "crates/portcullis-effects/src/**",
+      "crates/nucleus-task-compiler/**",
+      "scripts/check-mediation.sh",
+      "scripts/mediation-allowlist.txt",
+      "scripts/mediation-net-allowlist.txt",
+      "scripts/mediation-vsock-allowlist.txt",
+      "scripts/check-task-compiler-offline.sh",
+      "scripts/check-ingest-hashed.sh",
+      "scripts/ingest-hashed-allowlist.txt",
+      "scripts/check-sealed-home.sh",
+      "scripts/sealed-home-allowlist.txt"
+    ],
+    "fs_write": [],
+    "exec": "scoped",
+    "wall_ms": 1320000,
+    "cpu_ms": 1320000,
+    "mem_mb": 2048,
+    "secrets": []
+  },
+  "cmd": [],
+  "steps": [
+    {
+      "program": "scripts/check-mediation.sh",
+      "reads": [
+        "crates/nucleus/src/**",
+        "crates/nucleus-tool-proxy/src/**",
+        "crates/nucleus-mcp/src/**",
+        "crates/nucleus-mcp-guard/src/**",
+        "crates/portcullis-effects/src/**",
+        "crates/nucleus-task-compiler/**",
+        "scripts/check-mediation.sh",
+        "scripts/mediation-allowlist.txt",
+        "scripts/mediation-net-allowlist.txt",
+        "scripts/mediation-vsock-allowlist.txt",
+        "scripts/check-task-compiler-offline.sh",
+        "scripts/check-ingest-hashed.sh",
+        "scripts/ingest-hashed-allowlist.txt",
+        "scripts/check-sealed-home.sh",
+        "scripts/sealed-home-allowlist.txt"
+      ]
+    },
+    {
+      "program": "scripts/check-task-compiler-offline.sh",
+      "reads": [
+        "crates/nucleus/src/**",
+        "crates/nucleus-tool-proxy/src/**",
+        "crates/nucleus-mcp/src/**",
+        "crates/nucleus-mcp-guard/src/**",
+        "crates/portcullis-effects/src/**",
+        "crates/nucleus-task-compiler/**",
+        "scripts/check-mediation.sh",
+        "scripts/mediation-allowlist.txt",
+        "scripts/mediation-net-allowlist.txt",
+        "scripts/mediation-vsock-allowlist.txt",
+        "scripts/check-task-compiler-offline.sh",
+        "scripts/check-ingest-hashed.sh",
+        "scripts/ingest-hashed-allowlist.txt",
+        "scripts/check-sealed-home.sh",
+        "scripts/sealed-home-allowlist.txt"
+      ]
+    },
+    {
+      "program": "scripts/check-ingest-hashed.sh",
+      "reads": [
+        "crates/nucleus/src/**",
+        "crates/nucleus-tool-proxy/src/**",
+        "crates/nucleus-mcp/src/**",
+        "crates/nucleus-mcp-guard/src/**",
+        "crates/portcullis-effects/src/**",
+        "crates/nucleus-task-compiler/**",
+        "scripts/check-mediation.sh",
+        "scripts/mediation-allowlist.txt",
+        "scripts/mediation-net-allowlist.txt",
+        "scripts/mediation-vsock-allowlist.txt",
+        "scripts/check-task-compiler-offline.sh",
+        "scripts/check-ingest-hashed.sh",
+        "scripts/ingest-hashed-allowlist.txt",
+        "scripts/check-sealed-home.sh",
+        "scripts/sealed-home-allowlist.txt"
+      ]
+    },
+    {
+      "program": "scripts/check-sealed-home.sh",
+      "reads": [
+        "crates/nucleus/src/**",
+        "crates/nucleus-tool-proxy/src/**",
+        "crates/nucleus-mcp/src/**",
+        "crates/nucleus-mcp-guard/src/**",
+        "crates/portcullis-effects/src/**",
+        "crates/nucleus-task-compiler/**",
+        "scripts/check-mediation.sh",
+        "scripts/mediation-allowlist.txt",
+        "scripts/mediation-net-allowlist.txt",
+        "scripts/mediation-vsock-allowlist.txt",
+        "scripts/check-task-compiler-offline.sh",
+        "scripts/check-ingest-hashed.sh",
+        "scripts/ingest-hashed-allowlist.txt",
+        "scripts/check-sealed-home.sh",
+        "scripts/sealed-home-allowlist.txt"
+      ]
+    }
+  ],
+  "tools": [
+    "sh@0.5.12",
+    "git@2.39.5",
+    "rg@13.0.0",
+    "awk@mawk-1.3.4",
+    "python3@3.11.2"
+  ],
+  "cwd": "",
+  "timeout_s": 1320,
+  "outputs": [],
+  "resources": {
+    "cpus": 2,
+    "mem_mb": 2048,
+    "disk_mb": 4096
+  },
+  "falsifier": null
+}

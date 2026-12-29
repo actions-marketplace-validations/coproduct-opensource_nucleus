@@ -13,9 +13,60 @@ readme = "README.md"
 workspace = true
 
 [dependencies]
+semver = "1"
 anyhow = { workspace = true }
 clap = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+# `preserve_order`: workflow YAML is read into `serde_json::Value`, and job and matrix
+# declaration order is meaning here (check-run names, line recovery). Explicit, so it does
+# not depend on which other crate happens to share the build.
+serde_json = { workspace = true, features = ["preserve_order"] }
+nucleus-yaml = { path = "../nucleus-yaml" }
 # Constitutional gate: run ck-kernel admission on PolicyManifest amendments.
 ck-kernel = { path = "../ck-kernel" }
 ck-types = { path = "../ck-types" }
+# CI configuration invariants (`cargo xtask ci-spec`).
+ci-spec = { path = "../ci-spec" }
+# `fly-pools` validates the committed POOLS default with the MANAGER's own validator,
+# rather than a second copy of the rule that could drift from it.
+ci-fly-runner = { path = "../ci-fly-runner" }
+
+# Parse the actual Rust attributes and workflow arguments for Kani coverage.
+syn = { version = "3", features = ["full", "visit"] }
+# `proof-obligations` hashes a function's signature and body as tokens (`source_hash`), so a
+# comment or doc edit does not move the pin and any code edit does.
+quote = "1"
+proc-macro2 = "1"
+toml = { workspace = true }
+# `schedule-liveness` compares a run timestamp against now.
+chrono = { workspace = true }
+# `gatehouse-pin`: the import digest is a plain SHA-256 of prelude/ci.writ.
+sha2 = { workspace = true }
+hex = { workspace = true }
+regex = { workspace = true }
+# Throwaway test trees for workspace gates.
+tempfile = { workspace = true }
+# `guest-layer`: the guest's binary table, and the tar writer an imported image
+# is emitted with, so the layer and the image are normalized by one piece of code.
+nucleus-spec = { path = "../nucleus-spec" }
+nucleus-oci-rootfs = { path = "../nucleus-oci-rootfs" }
+# The guest layer's CA bundle. Pinned EXACTLY: the rendered bundle's digest is
+# pinned in guest_layer.rs (CA_BUNDLE_SHA256), so a bump is a reviewed diff there.
+webpki-root-certs = "=1.0.12"
+base64 = { workspace = true }
+# `gates-can-fail` restores a perturbed file on SIGINT/SIGTERM before it exits: a
+# half-perturbed tree left behind by an interrupted run is worse than no check.
+signal-hook = "0.4"
+# `microvm-host-release-context` stages the workspace sources as one tarball,
+# because Apple Container drops nested files from a directory `COPY` (#3206).
+tar = { version = "0.4", default-features = false }
+# `release-reference-manifest` hashes the node binary inside the release's
+# `.tar.gz` and Firecracker/jailer inside the upstream `.tgz`.
+flate2 = "1.1"
+# `node-reference-manifest` writes the verifier's own manifest type, so the
+# generator and the appraiser cannot disagree about the schema (ADR 0007 G-1).
+nucleus-node-evidence = { path = "../nucleus-node-evidence" }
+# `test-shards` derives each shard's compile-time reads (include_str!/include_bytes!) with the
+# action key's token walk, so the scope generator and the escapes ratchet cannot disagree about
+# what a crate reads (docs/findings/compile-time-reads-in-scope.md).
+nucleus-action-key = { path = "../nucleus-action-key" }

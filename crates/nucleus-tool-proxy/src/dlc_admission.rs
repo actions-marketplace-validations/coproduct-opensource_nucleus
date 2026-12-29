@@ -20,82 +20,22 @@
 //! unsatisfiable admission state (empty keyring), and malformed or missing
 //! credentials simply deny their operations. Misconfiguration can only narrow.
 
-use portcullis::says_admission::{
-    DlcAdmission, DlcKeyRecord, DlcKeyRing, DlcPrincipal, DlcPrincipalId, DlcSignature,
-};
-
-/// Decode a 64-char hex string into 32 bytes.
-fn hex32(s: &str) -> Option<[u8; 32]> {
-    let bytes = hex::decode(s.trim()).ok()?;
-    bytes.try_into().ok()
-}
+// The variable names are `nucleus_spec::dlc_admission`'s: the same declaration
+// the node maps PodSpec labels through and guest-init exports with.
+use nucleus_spec::dlc_admission::DlcField;
+use portcullis::says_admission::DlcAdmission;
 
 /// Build the pod's [`DlcAdmission`] from the environment. `None` ⇔ the feature
-/// is unprovisioned (inert). See the module docs for the variables and the
-/// fail-closed semantics.
+/// is unprovisioned (inert). The fields are read here and decided by
+/// [`DlcAdmission::provision`], the one reading the host's decision service
+/// applies to the same pod's labels (ADR 0007 G-1).
 pub(crate) fn provision_from_env() -> Option<DlcAdmission> {
-    let raw_keys = std::env::var("NUCLEUS_DLC_TRUSTED_KEYS").ok()?;
-    if raw_keys.trim().is_empty() {
-        return None;
-    }
-
-    let entries: Vec<DlcKeyRecord> = raw_keys
-        .split(',')
-        .filter_map(|k| {
-            let pk = hex32(k).or_else(|| {
-                tracing::warn!("NUCLEUS_DLC_TRUSTED_KEYS: skipping malformed key entry");
-                None
-            })?;
-            Some(DlcKeyRecord {
-                principal: DlcPrincipalId(pk),
-                alg: 0,
-                public_key: pk.to_vec(),
-            })
-        })
-        .collect();
-
-    let issuer = match std::env::var("NUCLEUS_DLC_ISSUER")
-        .ok()
-        .and_then(|s| hex32(&s))
-    {
-        Some(pk) => DlcPrincipal::Atom(DlcPrincipalId(pk)),
-        None => {
-            // Trusted keys were set but the issuer is absent/malformed: provision an
-            // unsatisfiable state (zero principal + EMPTY keyring) so every operation
-            // is denied — misconfiguration narrows, never widens.
-            tracing::error!(
-                "NUCLEUS_DLC_TRUSTED_KEYS is set but NUCLEUS_DLC_ISSUER is missing or \
-                 malformed — provisioning DENY-ALL admission (fail-closed)"
-            );
-            return Some(DlcAdmission::new(
-                DlcKeyRing { entries: vec![] },
-                DlcPrincipal::Atom(DlcPrincipalId([0u8; 32])),
-            ));
-        }
-    };
-
-    let mut admission = DlcAdmission::new(DlcKeyRing { entries }, issuer);
-    if let Ok(raw_creds) = std::env::var("NUCLEUS_DLC_CREDENTIALS") {
-        for pair in raw_creds.split(',').filter(|p| !p.trim().is_empty()) {
-            match pair.split_once('=') {
-                Some((op, sig_hex)) => match hex::decode(sig_hex.trim()) {
-                    Ok(bytes) => {
-                        admission =
-                            admission.with_credential(op.trim(), DlcSignature { alg: 0, bytes });
-                    }
-                    Err(_) => tracing::warn!(
-                        operation = op.trim(),
-                        "NUCLEUS_DLC_CREDENTIALS: malformed signature hex — operation \
-                         will be denied"
-                    ),
-                },
-                None => {
-                    tracing::warn!("NUCLEUS_DLC_CREDENTIALS: entry without '=' — skipped (denied)")
-                }
-            }
-        }
-    }
-    Some(admission)
+    let field = |f: DlcField| std::env::var(f.env()).unwrap_or_default();
+    DlcAdmission::provision(
+        &field(DlcField::TrustedKeys),
+        &field(DlcField::Issuer),
+        &field(DlcField::Credentials),
+    )
 }
 
 #[cfg(test)]
@@ -108,14 +48,35 @@ mod tests {
     fn with_env(vars: &[(&str, Option<&str>)], f: impl FnOnce()) {
         let _guard = ENV_LOCK.lock().unwrap();
         for (k, v) in vars {
+            // SAFETY: env mutation is unsafe as of edition 2024 because it races
+            // any concurrent reader. These tests hold ENV_LOCK for the whole
+            // with_env call, so no other test in this binary touches the
+            // environment concurrently.
             match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "ADR 0007 H-1: test-only process-global mutation"
+                )]
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "ADR 0007 H-1: test-only process-global mutation"
+                )]
+                None => unsafe { std::env::remove_var(k) },
             }
         }
         f();
         for (k, _) in vars {
-            std::env::remove_var(k);
+            // SAFETY: edition 2024 makes env mutation unsafe -- it races any concurrent
+            // reader. Sound here because this runs before any thread that reads the
+            // environment is spawned.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "ADR 0007 H-1: test-only process-global mutation"
+            )]
+            unsafe {
+                std::env::remove_var(k)
+            };
         }
     }
 
@@ -203,5 +164,25 @@ mod tests {
                 assert!(!adm.decide_operation("read_files").is_admit());
             },
         );
+    }
+
+    /// The proxy holds these and the workload must not. The workload-env
+    /// classifier keys on a prefix it spells for itself (it is an extracted,
+    /// dependency-free crate), so this is where the two are held together: a
+    /// provisioning variable named outside the prefix would be handed to the
+    /// workload as ordinary data (ADR 0007 G-2).
+    #[test]
+    fn every_provisioning_variable_is_withheld_from_the_workload() {
+        use nucleus_ifc_kernel::extracted::identity::MaterialKind;
+        for f in DlcField::ALL {
+            assert!(
+                matches!(
+                    crate::workload::env_key_material(f.env()),
+                    MaterialKind::DlcCredentials
+                ),
+                "{} would reach the workload",
+                f.env()
+            );
+        }
     }
 }

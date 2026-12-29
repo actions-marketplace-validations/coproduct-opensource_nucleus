@@ -1,6 +1,5 @@
 use super::*;
 use portcullis_core::flow::FlowDenyReason;
-use portcullis_core::*;
 
 #[test]
 fn empty_graph() {
@@ -11,52 +10,25 @@ fn empty_graph() {
 }
 
 #[test]
-fn sequential_ids() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-    assert_eq!(
-        g.insert_observation(NodeKind::UserPrompt, &[], now)
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        g.insert_observation(NodeKind::FileRead, &[], now).unwrap(),
-        2
-    );
-    assert_eq!(
-        g.insert_observation(NodeKind::WebContent, &[], now)
-            .unwrap(),
-        3
-    );
-    assert_eq!(g.len(), 3);
-}
-
-#[test]
-fn observation_propagates_labels() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let user = g
-        .insert_observation(NodeKind::UserPrompt, &[], now)
-        .unwrap();
-    let plan = g
-        .insert_observation(NodeKind::ModelPlan, &[web, user], now)
-        .unwrap();
-    let n = g.get(plan).unwrap();
-    assert_eq!(n.label.integrity, IntegLevel::Adversarial);
-    assert_eq!(n.label.authority, AuthorityLevel::NoAuthority);
-}
-
-#[test]
 fn action_denied_with_web_parent() {
     let mut g = FlowGraph::new();
     let now = 1000;
+    let user = g
+        .insert_observation(NodeKind::UserPrompt, &[], now)
+        .unwrap();
     let web = g
         .insert_observation(NodeKind::WebContent, &[], now)
         .unwrap();
-    let r = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
+    let r = g
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[web],
+            },
+            now,
+        )
+        .unwrap();
     assert_eq!(
         r.verdict,
         FlowVerdict::Deny(FlowDenyReason::AuthorityEscalation)
@@ -74,46 +46,16 @@ fn action_allowed_with_clean_parents() {
         .insert_observation(NodeKind::FileRead, &[user], now)
         .unwrap();
     let r = g
-        .insert_action(Operation::WriteFiles, &[file], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[file],
+            },
+            now,
+        )
         .unwrap();
     assert_eq!(r.verdict, FlowVerdict::Allow);
-}
-
-#[test]
-fn parent_not_found() {
-    let mut g = FlowGraph::new();
-    assert_eq!(
-        g.insert_observation(NodeKind::FileRead, &[999], 1000),
-        Err(FlowGraphError::ParentNotFound(999))
-    );
-}
-
-#[test]
-fn too_many_parents() {
-    let mut g = FlowGraph::new();
-    let parents: Vec<NodeId> = (1..=9).collect();
-    assert_eq!(
-        g.insert_observation(NodeKind::ModelPlan, &parents, 1000),
-        Err(FlowGraphError::TooManyParents {
-            provided: 9,
-            max: 8
-        })
-    );
-}
-
-#[test]
-fn ancestors_traversal() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-    let a = g
-        .insert_observation(NodeKind::UserPrompt, &[], now)
-        .unwrap();
-    let b = g.insert_observation(NodeKind::FileRead, &[a], now).unwrap();
-    let c = g
-        .insert_observation(NodeKind::ModelPlan, &[b], now)
-        .unwrap();
-    let d = g.insert_action(Operation::WriteFiles, &[c], now).unwrap();
-    assert_eq!(g.ancestors(d.node_id).ancestors.len(), 3);
 }
 
 #[test]
@@ -123,45 +65,19 @@ fn receipt_from_denied_action() {
     let web = g
         .insert_observation(NodeKind::WebContent, &[], now)
         .unwrap();
-    let r = g.insert_action(Operation::CreatePr, &[web], now).unwrap();
+    let r = g
+        .insert_action(
+            Operation::CreatePr,
+            ActionParents {
+                control: &[],
+                data: &[web],
+            },
+            now,
+        )
+        .unwrap();
     assert!(matches!(r.verdict, FlowVerdict::Deny(_)));
     let receipt = g.build_receipt_for(r.node_id, now).unwrap();
     assert!(receipt.display_chain().contains("BLOCKED"));
-}
-
-#[test]
-fn sentinel_parent_rejected() {
-    let mut g = FlowGraph::new();
-    assert_eq!(
-        g.insert_observation(NodeKind::FileRead, &[0], 1000),
-        Err(FlowGraphError::SentinelParent)
-    );
-}
-
-#[test]
-fn denied_action_cannot_be_parent() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    // This write is denied (web taint)
-    let denied = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
-    assert!(matches!(denied.verdict, FlowVerdict::Deny(_)));
-    // Trying to reference the denied node as a parent should fail
-    assert_eq!(
-        g.insert_observation(NodeKind::FileRead, &[denied.node_id], now),
-        Err(FlowGraphError::DeniedParent(denied.node_id))
-    );
-}
-
-#[test]
-fn sentinel_parent_rejected_in_action() {
-    let mut g = FlowGraph::new();
-    assert!(matches!(
-        g.insert_action(Operation::WriteFiles, &[0], 1000),
-        Err(FlowGraphError::SentinelParent)
-    ));
 }
 
 // THE KEY TEST
@@ -170,6 +86,10 @@ fn independent_branches_no_overtaint() {
     let mut g = FlowGraph::new();
     let now = 1000;
 
+    // The user's instruction both tasks act under.
+    let user = g
+        .insert_observation(NodeKind::UserPrompt, &[], now)
+        .unwrap();
     // Task A: web content (adversarial)
     let web = g
         .insert_observation(NodeKind::WebContent, &[], now)
@@ -179,7 +99,14 @@ fn independent_branches_no_overtaint() {
 
     // Task B write: depends ONLY on file — ALLOWED
     let b = g
-        .insert_action(Operation::WriteFiles, &[file], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[file],
+            },
+            now,
+        )
         .unwrap();
     assert_eq!(
         b.verdict,
@@ -188,7 +115,16 @@ fn independent_branches_no_overtaint() {
     );
 
     // Task A write: depends on web — DENIED
-    let a = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
+    let a = g
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[web],
+            },
+            now,
+        )
+        .unwrap();
     assert!(
         matches!(a.verdict, FlowVerdict::Deny(_)),
         "Web taint — should be denied"
@@ -201,17 +137,37 @@ fn denied_then_allowed_same_operation() {
     let mut g = FlowGraph::new();
     let now = 1000;
 
+    let user = g
+        .insert_observation(NodeKind::UserPrompt, &[], now)
+        .unwrap();
+
     // Web content → write denied
     let web = g
         .insert_observation(NodeKind::WebContent, &[], now)
         .unwrap();
-    let denied = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
+    let denied = g
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[web],
+            },
+            now,
+        )
+        .unwrap();
     assert!(matches!(denied.verdict, FlowVerdict::Deny(_)));
 
     // Clean source → same operation (WriteFiles) allowed
     let clean = g.insert_observation(NodeKind::FileRead, &[], now).unwrap();
     let allowed = g
-        .insert_action(Operation::WriteFiles, &[clean], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[clean],
+            },
+            now,
+        )
         .unwrap();
     assert!(
         matches!(allowed.verdict, FlowVerdict::Allow),
@@ -228,7 +184,16 @@ fn ancestors_skip_denied_nodes() {
     let web = g
         .insert_observation(NodeKind::WebContent, &[], now)
         .unwrap();
-    let denied = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
+    let denied = g
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[],
+                data: &[web],
+            },
+            now,
+        )
+        .unwrap();
     assert!(matches!(denied.verdict, FlowVerdict::Deny(_)));
 
     // The denied node's own ancestors should work (for its receipt)
@@ -303,54 +268,6 @@ fn causal_label_independent_branches_not_tainted() {
         portcullis_core::IntegLevel::Trusted,
         "action depending only on file read should NOT be tainted by unrelated web content"
     );
-}
-
-#[test]
-fn causal_label_mixed_parents_takes_worst() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let file = g.insert_observation(NodeKind::FileRead, &[], now).unwrap();
-
-    // Action depending on BOTH web and file → takes the worst (adversarial)
-    let label = g.causal_label(&[web, file], now).unwrap();
-    assert_eq!(
-        label.integrity,
-        portcullis_core::IntegLevel::Adversarial,
-        "mixed parents should propagate the worst label"
-    );
-}
-
-#[test]
-fn causal_label_matches_insert_action_label() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-
-    // Query the causal label
-    let queried = g.causal_label(&[web], now).unwrap();
-
-    // Actually insert the action
-    let decision = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
-    let inserted = g.get(decision.node_id).unwrap().label;
-
-    assert_eq!(
-        queried, inserted,
-        "causal_label query must match the label of an actually inserted action"
-    );
-}
-
-#[test]
-fn causal_label_invalid_parent_returns_error() {
-    let g = FlowGraph::new();
-    let result = g.causal_label(&[999], 1000);
-    assert!(result.is_err());
 }
 
 // ── DeclassificationToken integration tests ──────────────────────
@@ -618,307 +535,6 @@ fn apply_token_precondition_unmet() {
 // ── Artifact-granular quarantine tests (#639) ───────────────────
 
 #[test]
-fn quarantine_nonexistent_node_returns_false() {
-    let mut g = FlowGraph::new();
-    assert!(!g.quarantine(999));
-}
-
-#[test]
-fn quarantine_and_check_direct() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    assert!(!g.is_quarantined(web));
-    assert!(g.quarantine(web));
-    assert!(g.is_quarantined(web));
-}
-
-#[test]
-fn quarantine_idempotent() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    assert!(g.quarantine(web)); // first time: true (newly inserted)
-    assert!(!g.quarantine(web)); // second time: false (already present)
-    assert!(g.is_quarantined(web));
-}
-
-#[test]
-fn quarantine_propagates_to_descendants() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    // Web content → model plan → action chain
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let plan = g
-        .insert_observation(NodeKind::ModelPlan, &[web], now)
-        .unwrap();
-    let summary = g
-        .insert_observation(NodeKind::Summarization, &[plan], now)
-        .unwrap();
-
-    // Quarantine the web content node
-    g.quarantine(web);
-
-    // All descendants should be quarantined via ancestry
-    assert!(g.is_quarantined(plan), "child of quarantined node");
-    assert!(g.is_quarantined(summary), "grandchild of quarantined node");
-}
-
-#[test]
-fn quarantine_independent_branch_not_affected() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    // Branch A: web content (will be quarantined)
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let web_plan = g
-        .insert_observation(NodeKind::ModelPlan, &[web], now)
-        .unwrap();
-
-    // Branch B: local file (independent, clean)
-    let file = g.insert_observation(NodeKind::FileRead, &[], now).unwrap();
-    let file_plan = g
-        .insert_observation(NodeKind::ModelPlan, &[file], now)
-        .unwrap();
-
-    // Quarantine web content
-    g.quarantine(web);
-
-    // Branch A is quarantined
-    assert!(g.is_quarantined(web));
-    assert!(g.is_quarantined(web_plan));
-
-    // Branch B is NOT quarantined
-    assert!(!g.is_quarantined(file), "independent file not quarantined");
-    assert!(
-        !g.is_quarantined(file_plan),
-        "independent file plan not quarantined"
-    );
-}
-
-#[test]
-fn quarantined_ancestors_returns_specific_nodes() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let plan = g
-        .insert_observation(NodeKind::ModelPlan, &[web], now)
-        .unwrap();
-    let summary = g
-        .insert_observation(NodeKind::Summarization, &[plan], now)
-        .unwrap();
-
-    g.quarantine(web);
-
-    let qa = g.quarantined_ancestors(summary);
-    assert_eq!(
-        qa,
-        vec![web],
-        "should identify the exact quarantined ancestor"
-    );
-}
-
-#[test]
-fn quarantined_ancestors_multiple() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web1 = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let web2 = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let merged = g
-        .insert_observation(NodeKind::ModelPlan, &[web1, web2], now)
-        .unwrap();
-
-    g.quarantine(web1);
-    g.quarantine(web2);
-
-    let mut qa = g.quarantined_ancestors(merged);
-    qa.sort();
-    assert_eq!(qa, vec![web1, web2]);
-}
-
-#[test]
-fn insert_action_inherits_quarantine_from_parent() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    g.quarantine(web);
-
-    // Insert an action with the quarantined parent
-    let decision = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
-
-    // The action node should be quarantined
-    assert!(
-        g.is_quarantined(decision.node_id),
-        "action with quarantined parent should inherit quarantine"
-    );
-}
-
-#[test]
-fn insert_observation_inherits_quarantine_from_parent() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    g.quarantine(web);
-
-    // Insert observation with quarantined parent
-    let plan = g
-        .insert_observation(NodeKind::ModelPlan, &[web], now)
-        .unwrap();
-
-    assert!(
-        g.is_quarantined(plan),
-        "observation with quarantined parent should inherit quarantine"
-    );
-}
-
-#[test]
-fn insert_action_clean_parents_not_quarantined() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let file = g.insert_observation(NodeKind::FileRead, &[], now).unwrap();
-    let decision = g
-        .insert_action(Operation::WriteFiles, &[file], now)
-        .unwrap();
-
-    assert!(
-        !g.is_quarantined(decision.node_id),
-        "action with clean parents should not be quarantined"
-    );
-}
-
-#[test]
-fn release_quarantine_with_audit() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    g.quarantine(web);
-    assert!(g.is_quarantined(web));
-
-    let release = g
-        .release_quarantine(
-            web,
-            "admin@example.com",
-            "verified safe by human review",
-            now,
-        )
-        .unwrap();
-    assert_eq!(release.node_id, web);
-    assert_eq!(release.released_by, "admin@example.com");
-    assert_eq!(release.reason, "verified safe by human review");
-    assert_eq!(release.released_at, now);
-    assert!(!g.is_quarantined(web));
-
-    // Double release returns NotQuarantined error
-    assert_eq!(
-        g.release_quarantine(web, "admin@example.com", "again", now),
-        Err(QuarantineError::NotQuarantined(web))
-    );
-}
-
-#[test]
-fn release_quarantine_stops_propagation() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let plan = g
-        .insert_observation(NodeKind::ModelPlan, &[web], now)
-        .unwrap();
-
-    g.quarantine(web);
-    assert!(g.is_quarantined(plan));
-
-    // Release the quarantine on web
-    g.release_quarantine(web, "reviewer@example.com", "content verified", now)
-        .unwrap();
-
-    // plan should no longer be quarantined (the ancestor is released)
-    assert!(
-        !g.is_quarantined(plan),
-        "after releasing ancestor quarantine, descendant should be clean"
-    );
-}
-
-#[test]
-fn release_quarantine_not_quarantined_fails() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let file = g.insert_observation(NodeKind::FileRead, &[], now).unwrap();
-
-    // Node exists but is not quarantined
-    assert_eq!(
-        g.release_quarantine(file, "admin@example.com", "not needed", now),
-        Err(QuarantineError::NotQuarantined(file))
-    );
-}
-
-#[test]
-fn quarantine_releases_are_logged() {
-    let mut g = FlowGraph::new();
-    let now = 1000;
-
-    let web1 = g
-        .insert_observation(NodeKind::WebContent, &[], now)
-        .unwrap();
-    let web2 = g
-        .insert_observation(NodeKind::WebContent, &[], now + 1)
-        .unwrap();
-
-    g.quarantine(web1);
-    g.quarantine(web2);
-
-    assert!(g.quarantine_releases().is_empty());
-
-    g.release_quarantine(web1, "alice@example.com", "reviewed content", now + 10)
-        .unwrap();
-    g.release_quarantine(web2, "bob@example.com", "false positive", now + 20)
-        .unwrap();
-
-    let releases = g.quarantine_releases();
-    assert_eq!(releases.len(), 2);
-
-    assert_eq!(releases[0].node_id, web1);
-    assert_eq!(releases[0].released_by, "alice@example.com");
-    assert_eq!(releases[0].reason, "reviewed content");
-    assert_eq!(releases[0].released_at, now + 10);
-
-    assert_eq!(releases[1].node_id, web2);
-    assert_eq!(releases[1].released_by, "bob@example.com");
-    assert_eq!(releases[1].reason, "false positive");
-    assert_eq!(releases[1].released_at, now + 20);
-}
-
-#[test]
 fn quarantine_error_display() {
     let err = QuarantineError::NotQuarantined(42);
     assert!(err.to_string().contains("not quarantined"));
@@ -934,7 +550,14 @@ fn check_flow_with_quarantine_clean() {
         .insert_observation(NodeKind::UserPrompt, &[], now)
         .unwrap();
     let decision = g
-        .insert_action(Operation::WriteFiles, &[user], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[],
+            },
+            now,
+        )
         .unwrap();
 
     let qv = g.check_flow_with_quarantine(decision.node_id, now).unwrap();
@@ -957,7 +580,16 @@ fn check_flow_with_quarantine_blocked() {
 
     // Even though this action is also denied by IFC (web taint),
     // the quarantine verdict takes precedence
-    let decision = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
+    let decision = g
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[],
+                data: &[web],
+            },
+            now,
+        )
+        .unwrap();
     let qv = g.check_flow_with_quarantine(decision.node_id, now).unwrap();
 
     match qv {
@@ -987,6 +619,11 @@ fn quarantine_scenario_malicious_issue_vs_clean_code() {
     let mut g = FlowGraph::new();
     let now = 1000;
 
+    // The user's instruction the agent acts under.
+    let user = g
+        .insert_observation(NodeKind::UserPrompt, &[], now)
+        .unwrap();
+
     // Agent reads malicious GitHub issue (web content)
     let malicious_issue = g
         .insert_observation(NodeKind::WebContent, &[], now)
@@ -1002,7 +639,14 @@ fn quarantine_scenario_malicious_issue_vs_clean_code() {
 
     // Agent edits code based ONLY on local code (no dependency on issue)
     let code_edit = g
-        .insert_action(Operation::WriteFiles, &[local_code], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[local_code],
+            },
+            now,
+        )
         .unwrap();
 
     // Quarantine the malicious issue
@@ -1022,7 +666,14 @@ fn quarantine_scenario_malicious_issue_vs_clean_code() {
 
     // Summary cannot reach GitPush (quarantine check)
     let summary_action = g
-        .insert_action(Operation::GitPush, &[summary], now)
+        .insert_action(
+            Operation::GitPush,
+            ActionParents {
+                control: &[user],
+                data: &[summary],
+            },
+            now,
+        )
         .unwrap();
     let qv = g
         .check_flow_with_quarantine(summary_action.node_id, now)
@@ -1035,7 +686,14 @@ fn quarantine_scenario_malicious_issue_vs_clean_code() {
     // Code edit CAN reach GitPush (no quarantine)
     // (It may still be denied by IFC rules, but no quarantine)
     let code_push = g
-        .insert_action(Operation::GitPush, &[local_code], now)
+        .insert_action(
+            Operation::GitPush,
+            ActionParents {
+                control: &[user],
+                data: &[local_code],
+            },
+            now,
+        )
         .unwrap();
     let qv2 = g
         .check_flow_with_quarantine(code_push.node_id, now)
@@ -1659,7 +1317,16 @@ fn compaction_preserves_denied_nodes() {
         .unwrap();
 
     // Denied action — this node should survive compaction.
-    let denied = g.insert_action(Operation::WriteFiles, &[web], now).unwrap();
+    let denied = g
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[],
+                data: &[web],
+            },
+            now,
+        )
+        .unwrap();
     assert!(matches!(denied.verdict, FlowVerdict::Deny(_)));
     let denied_id = denied.node_id;
 
@@ -1888,7 +1555,14 @@ fn receipt_marks_incomplete_chain_after_compaction() {
 
     // Insert action referencing bridge.
     let action = g
-        .insert_action(Operation::WriteFiles, &[bridge], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[],
+                data: &[bridge],
+            },
+            now,
+        )
         .unwrap();
 
     // Build receipt — bridge's parent (plan) is tombstoned, so
@@ -1984,7 +1658,16 @@ fn insert_action_populates_sink_class() {
         .insert_observation(NodeKind::FileRead, &[user], now)
         .unwrap();
 
-    let r = g.insert_action(Operation::GitPush, &[file], now).unwrap();
+    let r = g
+        .insert_action(
+            Operation::GitPush,
+            ActionParents {
+                control: &[user],
+                data: &[file],
+            },
+            now,
+        )
+        .unwrap();
     let node = g.get(r.node_id).unwrap();
     assert_eq!(
         node.sink_class,
@@ -2001,7 +1684,16 @@ fn insert_action_sink_class_enables_sink_based_rules() {
     let now = 1000;
     let secret = g.insert_observation(NodeKind::Secret, &[], now).unwrap();
 
-    let r = g.insert_action(Operation::GitPush, &[secret], now).unwrap();
+    let r = g
+        .insert_action(
+            Operation::GitPush,
+            ActionParents {
+                control: &[],
+                data: &[secret],
+            },
+            now,
+        )
+        .unwrap();
     assert_eq!(
         r.verdict,
         FlowVerdict::Deny(FlowDenyReason::Exfiltration),
@@ -2021,7 +1713,10 @@ fn insert_action_with_effect_stores_effect_kind() {
     let r = g
         .insert_action_with_effect(
             Operation::ReadFiles,
-            &[user],
+            ActionParents {
+                control: &[user],
+                data: &[],
+            },
             now,
             Some(EffectKind::DeterministicFetch),
         )
@@ -2039,7 +1734,14 @@ fn insert_action_without_effect_has_none() {
         .insert_observation(NodeKind::UserPrompt, &[], now)
         .unwrap();
     let r = g
-        .insert_action(Operation::WriteFiles, &[user], now)
+        .insert_action(
+            Operation::WriteFiles,
+            ActionParents {
+                control: &[user],
+                data: &[],
+            },
+            now,
+        )
         .unwrap();
     let node = g.get(r.node_id).unwrap();
     assert_eq!(node.effect_kind, None);

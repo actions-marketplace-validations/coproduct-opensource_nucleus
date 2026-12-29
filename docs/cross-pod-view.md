@@ -1,6 +1,6 @@
 # The pod view relation (cross-pod NI, Phase X-1)
 
-**Status: design, not yet mechanised.** This document produces the relation and
+**Status: partly mechanised (pod registry view, served identity).** This document produces the relation and
 its justification *before* any theorem uses it, which is the whole point of the
 phase. Nelson & Bornholt's survey of verified systems is explicit that the
 view-partitioning relation is the hard, auditable part, and that verified systems
@@ -80,6 +80,14 @@ asserting it. Worth copying that standard.
 
 ## Method
 
+> **The counts in this section are historical (2026-08, 38 fields).**
+> `NodeState` has 56 fields on main at `ed3130c80`, and the census is now a
+> compile error: `crates/nucleus-node/src/node_state_census.rs` destructures every
+> field with no `..` and classifies each one, so a new field cannot merge
+> unclassified. It leaves 2 `Unclassified` (`request_proofs`, `authority`) and
+> classes `memory` as tenant-shared (see the C2 note in `north-star.md`). Read
+> that test, not the lists below, for the current classification.
+
 `HostState` is `NodeState`, whose 38 fields were **derived from the source**
 rather than listed by hand — a hand-maintained enumeration standing in for a
 computable one is how a field goes missing:
@@ -124,7 +132,7 @@ state is inert, which is why a cross-pod theorem is tractable at all.
 | `proxy_auth_secret` | **Shared with every proxy.** So it is observable to all pods equally — which is precisely why it cannot distinguish them, and precisely why ownership enforcement had to move node-side (#2199). Not a cross-pod channel; it is a *reason* the node cannot trust the proxy. |
 | `proxy_approval_secret` | As above. |
 
-### Shared-mutable — 8 of 38, and the entire subject
+### Shared-mutable — 8 of 38 in 2026-08 (now 56 fields; see the census), and the entire subject
 
 | Field | Written by | Cross-pod flow? |
 | --- | --- | --- |
@@ -173,6 +181,20 @@ stream instead of broadcasting and filtering in the guest. It could not do that
 before per-caller identity. Client-side filtering of a broadcast is the same
 mistake as returning the full pod list and refusing individually — the
 information has already crossed by the time the check runs.
+
+**Fixed, in two steps.**
+- **#2203:** `pod:` scopes are filtered by lineage on the node.
+- **2026-10-08 (`fix/label-lockdown-scoped`):** the node evaluates `label:`
+  selectors against each watcher's own labels, using the same predicate its
+  audit uses. A pod the selector does not match is sent nothing: not the reason
+  and not the selector.
+
+`lockdown::reaches` is the one decider for both. Nothing is delivered without
+a filter. The two cases that used to fail open are closed at their source:
+`WatchLockdown` refuses a peer that is not a pod, and `Lockdown` refuses a
+scope the node cannot parse. A label lockdown is held like a pod's, so a pod
+it matches is told when it connects later, and creating one is refused until
+the selector is lifted.
 
 ### 2. The bounded pod pool makes the promoted claim FALSE as written
 
@@ -232,8 +254,8 @@ Deliberately **excluded** from `Observation`, each with its reason:
 | pool occupancy / permit availability | Finding 2. Excluded by the widened claim, not by pretending it is unobservable. |
 | wall-clock and completion latency | Pre-existing exclusion; unchanged. |
 | co-tenancy cardinality (own allocation index / IP) | The index is the pod's own IP and allocation is a dense counter, so it is plainly observable. It reveals a COUNT of prior pods and nothing about their contents. See the KILL assessment — this is the exclusion my own operational test misfired on. |
-| the identity registry | Currently defective (#2197, #2198). Modelling it as sound would prove a property the system does not have. It re-enters once retired or fixed. |
-| lockdown delivery | Finding 1. Re-enters as non-observable once filtering moves server-side; until then, including it would make the theorem false. |
+| ~~the identity registry~~ | **Re-entered (2026-10-08).** It was excluded while defective (#2197, #2198, #2204). Those are now fixed. What a pod is served is now mechanized in `crates/portcullis-core/lean/PodCrossViewIdentity.lean`: local respect over the certificate cache, keyed by the injective `pod_identity`, and over `vm_registry`, which no serving path reads. |
+| lockdown delivery | Finding 1. Filtering is now server-side for both `pod:` (#2203) and `label:` (2026-10-08) scopes, so this field is unblocked. It re-enters when it is mechanized, which is step 3 of the M6 plan in `north-star.md`. |
 
 The last two are the important entries. Excluding a field **because the code is
 currently wrong** is legitimate only if the exclusion is recorded with the defect

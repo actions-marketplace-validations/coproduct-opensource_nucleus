@@ -6,13 +6,18 @@ on:
     branches: [main]
     paths:
       - "docs/**"
-      - "slides/**"
-      - "blog/**"
-      - "book.toml"
       - "sdks/verifier-js/**"
       - "crates/nucleus-envelope/**"
       - "crates/ctf-engine/**"
       - ".github/workflows/docs.yml"
+
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -23,35 +28,39 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
-          toolchain: stable
-          cache: true
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+          cache: ${{ runner.environment == 'github-hosted' }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
       - name: Install mdBook
-        run: cargo install mdbook --locked
+        uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
+        with:
+          tool: mdbook@0.5.4
       - name: Build docs
-        run: mdbook build
+        run: mdbook build docs
       - name: Build slides
         run: |
           mkdir -p book/slides
           npx --yes @marp-team/marp-cli@latest \
-            -I slides \
+            -I docs/slides \
             --html \
             -o book/slides
       - name: Copy blog posts
         run: |
           mkdir -p book/blog
-          cp blog/*.md book/blog/
+          cp docs/blog/*.md book/blog/
       # --- In-browser verifier demo, published at /verify/ ---
       # Real fixtures (generated + self-verified by the example) + the Rust
       # verifier compiled to WASM. No fake data; reproducible from source.
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
+        with:
+          tool: wasm-pack@0.13.1
       - name: Build verifier WASM + real fixtures
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo install wasm-pack --locked --version 0.13.1
           cargo run -p nucleus-envelope --example emit_demo_bundle -- sdks/verifier-js/demo-fixtures
           wasm-pack build sdks/verifier-js --target web --release
       - name: Assemble /verify into the docs site

@@ -42,6 +42,7 @@
 #![deny(clippy::float_arithmetic)]
 
 mod assurance;
+mod be_len;
 mod claim;
 mod cube;
 mod dim;
@@ -49,19 +50,21 @@ mod oracle;
 mod profile;
 mod rebate;
 
-pub use assurance::{assess_rung, AssuranceRung};
+pub use assurance::{AssuranceRung, assess_rung, rung_from_declared_outcomes};
 pub use claim::{
-    canonical_claim_bytes, sign_claim, verify_claim, ClaimError, SignedExternalityClaim,
+    ClaimError, SignedExternalityClaim, canonical_claim_bytes, sign_claim, verify_claim,
 };
 pub use cube::{AggregateBucket, ExternalityCube, PullbackError, WindowId};
-pub use dim::{ResourceDim, RESOURCE_DIM_DOMAIN};
+pub use dim::{RESOURCE_DIM_DOMAIN, ResourceDim};
 pub use oracle::{
-    verify_vca_claim, verify_vca_claim_rung, OracleError, OracleRegistry, TeeAttestation,
-    TeeVendor, UpperEnvelopeProof, VcaExternalityClaim,
+    Disputed, EnvelopeBounded, EnvelopeSelfDeclared, EnvelopeVerifier, OracleError, OracleRegistry,
+    QuoteWellFormed, SignatureVerified, TeeAttestation, TeeAttested, TeeQuoteVerifier, TeeVendor,
+    UpperEnvelopeProof, VcaExternalityClaim, verify_claim_witnessed, verify_vca_claim,
+    verify_vca_claim_rung,
 };
 pub use profile::{
-    canonical_externality_bytes, externality_digest, ExternalityProfile, PROFILE_DOMAIN,
+    ExternalityProfile, PROFILE_DOMAIN, canonical_externality_bytes, externality_digest,
 };
 pub use rebate::{
-    emit_rebates, RebateError, WitnessFederation, WitnessShare, TOTAL_SHARE_BASIS_POINTS,
+    RebateError, TOTAL_SHARE_BASIS_POINTS, WitnessFederation, WitnessShare, emit_rebates,
 };

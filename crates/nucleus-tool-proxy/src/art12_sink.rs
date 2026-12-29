@@ -31,12 +31,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::SigningKey;
+use portcullis::Operation;
 use portcullis::art12_record::{Actor, Art12Record, DenyInfo};
 use portcullis::mediation_receipt::MediationReceipt;
 use portcullis::verdict_sink::{
     ActorIdentity, SinkError, VerdictContext, VerdictOutcome, VerdictSink,
 };
-use portcullis::Operation;
 
 use crate::art12::Art12Log;
 
@@ -63,6 +63,10 @@ impl ReceiptLog {
     ///
     /// # Errors
     /// If the file cannot be opened for appending.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#1216: writes the proxy's own Article 12 sink, not agent-directed I/O. ADR 0007 G-1: a record log with ONE writer serialised by a mutex; a candidate for RecordLog"
+    )]
     fn open(path: &Path) -> std::io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -78,13 +82,13 @@ impl ReceiptLog {
     fn append(&self, receipt: &MediationReceipt) {
         match serde_json::to_string(receipt) {
             Ok(line) => {
-                if let Ok(mut f) = self.file.lock() {
-                    if writeln!(f, "{line}").and_then(|()| f.flush()).is_err() {
-                        tracing::error!(
-                            "a MediationReceipt could not be written to the forensic log \
+                if let Ok(mut f) = self.file.lock()
+                    && writeln!(f, "{line}").and_then(|()| f.flush()).is_err()
+                {
+                    tracing::error!(
+                        "a MediationReceipt could not be written to the forensic log \
                              (the Article 12 record still holds; only the portable copy is lost)"
-                        );
-                    }
+                    );
                 }
             }
             Err(e) => tracing::error!(error = %e, "could not serialize a MediationReceipt"),
@@ -112,6 +116,24 @@ pub(crate) struct ReceiptSigner {
     receipt_log: Option<ReceiptLog>,
 }
 
+/// The pod's mediation signing seed, from `NUCLEUS_MEDIATION_SIGNING_KEY` (64 hex
+/// chars). `None` when unset or malformed; a malformed key is a warn, never the
+/// value. The one parser for this variable: mediation receipts and the signed exit
+/// report (`exit_report`) both sign with it.
+pub(crate) fn mediation_seed_from_env() -> Option<[u8; 32]> {
+    let key_hex = std::env::var("NUCLEUS_MEDIATION_SIGNING_KEY").ok()?;
+    match hex::decode(key_hex.trim()) {
+        Ok(b) => <[u8; 32]>::try_from(b.as_slice()).ok().or_else(|| {
+            tracing::warn!("NUCLEUS_MEDIATION_SIGNING_KEY is not 32 hex-encoded bytes — ignored");
+            None
+        }),
+        Err(_) => {
+            tracing::warn!("NUCLEUS_MEDIATION_SIGNING_KEY is not 32 hex-encoded bytes — ignored");
+            None
+        }
+    }
+}
+
 impl ReceiptSigner {
     /// Build from the environment, opt-in and fail-closed:
     /// `NUCLEUS_MEDIATION_SIGNING_KEY` (64 hex chars = a 32-byte ed25519 seed) and
@@ -124,22 +146,8 @@ impl ReceiptSigner {
     /// warn and degrades to no durable log, never a refusal — the receipt is a
     /// layer atop the fail-closed Article 12 record, not the record itself.
     pub(crate) fn from_env(receipt_log_path: Option<&Path>) -> Option<Self> {
-        let key_hex = std::env::var("NUCLEUS_MEDIATION_SIGNING_KEY").ok()?;
+        let seed = mediation_seed_from_env()?;
         let mediator_spiffe_id = std::env::var("NUCLEUS_MEDIATION_SPIFFE_ID").ok()?;
-        let seed = match hex::decode(key_hex.trim()) {
-            Ok(b) if b.len() == 32 => {
-                let mut s = [0u8; 32];
-                s.copy_from_slice(&b);
-                s
-            }
-            _ => {
-                tracing::warn!(
-                    "NUCLEUS_MEDIATION_SIGNING_KEY is not 32 hex-encoded bytes — \
-                     mediation receipts disabled"
-                );
-                return None;
-            }
-        };
         // Opened only now that a key is confirmed present, so a keyless pod
         // never creates an empty receipts file. A failure to open degrades to
         // no durable log rather than dropping the whole signer.
@@ -263,30 +271,27 @@ pub(crate) fn reject_workspace_path(path: &Path, work_dir: &Path) -> Result<(), 
 /// Open the Article 12 log for a session, refusing a workspace-local path.
 ///
 /// Lives here rather than in `main.rs` so the startup sequence is one call: the
-/// path check, the secret choice and the genesis anchor are a single decision
-/// about evidence, and splitting them across a long `main` is how one of them
-/// gets edited without the others.
+/// path check, the signer and the genesis anchor are a single decision about
+/// evidence, and splitting them across a long `main` is how one of them gets
+/// edited without the others.
 ///
-/// The secret defaults to a session-derived value when no audit secret is
-/// configured. That is weaker than an operator-held secret — a pod that derives
-/// its own signing key can re-sign a rewritten chain — and is reported as a
-/// limitation by the verifier rather than passed off as tamper-evidence.
+/// Records are signed by `signer`, the audit log's own key (#3309): generated
+/// from the OS RNG at startup, held only in this process's memory, and printed
+/// once as `NUCLEUS-AUDIT-SIGNER`. No configured secret keys this log any more,
+/// so there is no MAC key to leave empty, derive from the session id, or share
+/// with the workload.
 pub(crate) fn open_log(
     path: &Path,
-    audit_secret: Option<&str>,
+    signer: Arc<crate::audit_log::AuditSigner>,
     work_dir: &Path,
     session_id: &str,
 ) -> Result<Arc<Art12Log>, String> {
     reject_workspace_path(path, work_dir).map_err(|e| e.to_string())?;
-    let secret = audit_secret.map_or_else(
-        || format!("art12:{session_id}").into_bytes(),
-        |s| s.as_bytes().to_vec(),
-    );
     // A dedicated genesis string rather than a borrowed hash: the audit log is
     // constructed later in startup, and reaching for a value that does not exist
     // yet is how an anchor silently becomes the empty string.
     let genesis = format!("art12-genesis:{session_id}");
-    let log = Art12Log::open(path, secret, genesis, false)
+    let log = Art12Log::open(path, signer, genesis, false)
         .map_err(|e| format!("failed to open Article 12 log: {e:?}"))?;
     Ok(Arc::new(log))
 }
@@ -338,10 +343,50 @@ pub(crate) fn health_json(log: Option<&Arc<Art12Log>>) -> serde_json::Value {
 }
 
 /// Appends an Article 12 record for every verdict, then delegates.
+/// The authority a pod's records are bound to (#2437): what the proxy kept of
+/// its own certificate after the one-time boot verification. Stamped into every
+/// record as the `authority.*` extensions, so the decision names the chain —
+/// and, through the node's copy of that chain, the root public key — that
+/// authorized the kernel which made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthorityBinding {
+    fingerprint_hex: String,
+    chain_depth: usize,
+    root_identity: String,
+}
+
+impl From<&crate::pod_cert::PodCertificate> for AuthorityBinding {
+    fn from(cert: &crate::pod_cert::PodCertificate) -> Self {
+        Self {
+            fingerprint_hex: hex::encode(cert.fingerprint),
+            chain_depth: cert.chain_depth,
+            root_identity: cert.root_identity.clone(),
+        }
+    }
+}
+
+impl AuthorityBinding {
+    fn stamp(&self, ext: &mut std::collections::BTreeMap<String, String>) {
+        use portcullis::art12_record::{
+            EXT_AUTHORITY_CHAIN_DEPTH, EXT_AUTHORITY_FINGERPRINT, EXT_AUTHORITY_ROOT,
+        };
+        ext.insert(
+            EXT_AUTHORITY_FINGERPRINT.to_string(),
+            self.fingerprint_hex.clone(),
+        );
+        ext.insert(
+            EXT_AUTHORITY_CHAIN_DEPTH.to_string(),
+            self.chain_depth.to_string(),
+        );
+        ext.insert(EXT_AUTHORITY_ROOT.to_string(), self.root_identity.clone());
+    }
+}
+
 pub(crate) struct Art12Sink {
     inner: Arc<dyn VerdictSink>,
     log: Arc<Art12Log>,
-    /// Streams each record to the host as it is produced, when configured.
+    /// Streams each sealed record to the host, when configured. Handed to
+    /// `Art12Log::append`, which ships each record once it is sealed (#3392).
     ///
     /// The local log stays regardless: it is the fast path and the thing the
     /// chain head is computed over. The shipper is the copy the pod cannot
@@ -353,9 +398,15 @@ pub(crate) struct Art12Sink {
     dlc_provisioned: bool,
     /// Opt-in: issue a signed `MediationReceipt` per verdict (default `None`).
     receipt_signer: Option<ReceiptSigner>,
+    /// The pod's certificate, when it holds one: stamped into every record.
+    authority: Option<AuthorityBinding>,
 }
 
 impl Art12Sink {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one constructor assembles the complete audit chain"
+    )]
     pub(crate) fn new(
         inner: Arc<dyn VerdictSink>,
         log: Arc<Art12Log>,
@@ -364,6 +415,7 @@ impl Art12Sink {
         dlc_provisioned: bool,
         shipper: Option<Arc<crate::art12_shipper::Art12Shipper>>,
         receipt_signer: Option<ReceiptSigner>,
+        authority: Option<AuthorityBinding>,
     ) -> Self {
         Self {
             inner,
@@ -373,6 +425,7 @@ impl Art12Sink {
             policy_checksum,
             dlc_provisioned,
             receipt_signer,
+            authority,
         }
     }
 
@@ -414,7 +467,7 @@ impl Art12Sink {
         // Everything the recorder attached that is not already a named field
         // travels as extensions — including `flow_cross_check` (#2144), so the
         // DAG's second opinion is in the regulatory record and not only in a log.
-        let extensions = ctx
+        let mut extensions: std::collections::BTreeMap<String, String> = ctx
             .extensions
             .iter()
             .filter(|(k, _)| {
@@ -425,6 +478,11 @@ impl Art12Sink {
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // The authority this decision was made under (#2437). Stamped LAST so
+        // a recorder cannot claim a different certificate through the context.
+        if let Some(authority) = &self.authority {
+            authority.stamp(&mut extensions);
+        }
 
         Art12Record {
             // Assigned by `Art12Log::append`.
@@ -433,6 +491,8 @@ impl Art12Sink {
             prev_hash: String::new(),
             hash: String::new(),
             signature: String::new(),
+            sig_alg: None,
+            signer: None,
 
             timestamp_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -505,20 +565,11 @@ impl VerdictSink for Art12Sink {
         // which is where an upstream checkpoint's authority record flows.
         let receipt_draft = self.receipt_signer.as_ref().map(|_| draft.clone());
 
-        // Ship BEFORE the local append. The record the host witnesses is the
-        // one built from this decision, and ordering it first means a pod that
-        // crashes between the two has told the host more than it kept, never
-        // less.
-        if let Some(shipper) = &self.shipper {
-            match serde_json::to_string(&draft) {
-                Ok(line) => shipper.submit(line),
-                Err(e) => {
-                    tracing::error!(error = %e, "could not serialize an Article 12 record for the host")
-                }
-            }
-        }
-
-        match self.log.append(draft) {
+        // The record ships from INSIDE `append`, after it is sealed and written
+        // (#3392). The shipper takes only a `SealedArt12Line`, which `append`
+        // alone constructs, so there is no draft to ship from here: a failed
+        // seal or write ships nothing and latches the log degraded.
+        match self.log.append(draft, self.shipper.as_deref()) {
             Ok((hash, seq)) => {
                 // Opt-in signed MediationReceipt binding this record's hash.
                 if let (Some(signer), Some(mut rec)) = (self.receipt_signer.as_ref(), receipt_draft)
@@ -589,15 +640,15 @@ impl VerdictSink for Art12Sink {
         // The evidence channel failing is as disqualifying as the local log
         // failing: in both cases the next operation would execute without its
         // record reaching somewhere the pod cannot retract it.
-        if let Some(shipper) = &self.shipper {
-            if shipper.is_degraded() {
-                tracing::error!(
-                    ?operation,
-                    unshipped = shipper.unshipped(),
-                    "refusing: Article 12 records are not reaching the host"
-                );
-                return Err(SinkError::Locked);
-            }
+        if let Some(shipper) = &self.shipper
+            && shipper.is_degraded()
+        {
+            tracing::error!(
+                ?operation,
+                unshipped = shipper.unshipped(),
+                "refusing: Article 12 records are not reaching the host"
+            );
+            return Err(SinkError::Locked);
         }
         if self.log.is_degraded() {
             tracing::error!(
@@ -636,14 +687,36 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
+    }
+
+    /// A secret-free guest opens the log with no key configured at all: the
+    /// signer is the audit log's, and records name it.
+    #[test]
+    fn startup_signs_with_the_audit_signer_and_needs_no_secret() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let path = dir.path().join("guest.jsonl");
+        let signer = Arc::new(crate::audit_log::AuditSigner::for_test(3));
+        let public = signer.public_hex().to_string();
+        let log = super::open_log(&path, signer, &workspace, "session-123").unwrap();
+        assert_eq!(log.head().unwrap(), ("art12-genesis:session-123".into(), 0));
+        assert!(path.is_file());
+        let sink = sink_with(log);
+        sink.record(ctx(VerdictOutcome::Allow, &[])).unwrap();
+        let line = std::fs::read_to_string(&path).unwrap();
+        let rec: Art12Record = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(rec.signer.as_deref(), Some(public.as_str()));
+        assert_eq!(rec.chain_hash().unwrap(), rec.hash);
     }
 
     fn open_log(dir: &TempDir) -> Arc<Art12Log> {
         Arc::new(
             Art12Log::open(
                 &dir.path().join("a12.jsonl"),
-                b"k".to_vec(),
+                Arc::new(crate::audit_log::AuditSigner::for_test(4)),
                 "g".into(),
                 false,
             )
@@ -677,6 +750,7 @@ mod tests {
                 emitted: Arc::clone(&emitted),
                 receipt_log: None,
             }),
+            None,
         );
 
         sink.record(ctx(VerdictOutcome::Allow, &[])).unwrap();
@@ -726,6 +800,7 @@ mod tests {
                 emitted: Arc::new(Mutex::new(Vec::new())),
                 receipt_log: Some(ReceiptLog::open(&receipt_path).unwrap()),
             }),
+            None,
         );
 
         sink.record(ctx(VerdictOutcome::Allow, &[])).unwrap();
@@ -906,5 +981,180 @@ mod tests {
         let work = TempDir::new().unwrap();
         let elsewhere = TempDir::new().unwrap();
         assert!(reject_workspace_path(&elsewhere.path().join("a.jsonl"), work.path()).is_ok());
+    }
+
+    /// #2437: a pod that holds a certificate stamps every record with the
+    /// authority the deciding kernel was built from, inside the signed
+    /// preimage; a recorder cannot override it through the context; a pod with
+    /// no certificate stamps nothing (a pre-authority node).
+    #[test]
+    fn every_record_names_the_authority_it_was_decided_under() {
+        use portcullis::art12_record::{
+            EXT_AUTHORITY_CHAIN_DEPTH, EXT_AUTHORITY_FINGERPRINT, EXT_AUTHORITY_ROOT,
+        };
+        let dir = TempDir::new().unwrap();
+        let authority = AuthorityBinding {
+            fingerprint_hex: hex::encode([0xabu8; 32]),
+            chain_depth: 2,
+            root_identity: "spiffe://td/ns/system/sa/cli".to_string(),
+        };
+        let bound = Art12Sink::new(
+            Arc::new(NullSink),
+            open_log(&dir),
+            "sess".to_string(),
+            "checksum".to_string(),
+            false,
+            None,
+            None,
+            Some(authority.clone()),
+        );
+
+        // A recorder claiming a different certificate through the context loses.
+        let rec = bound.project(&ctx(
+            VerdictOutcome::Allow,
+            &[(EXT_AUTHORITY_FINGERPRINT, "deadbeef")],
+        ));
+        assert_eq!(
+            rec.authority_fingerprint(),
+            Some(authority.fingerprint_hex.as_str())
+        );
+        assert_eq!(
+            rec.extensions
+                .get(EXT_AUTHORITY_CHAIN_DEPTH)
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            rec.extensions.get(EXT_AUTHORITY_ROOT).map(String::as_str),
+            Some("spiffe://td/ns/system/sa/cli")
+        );
+        let signed = rec
+            .clone()
+            .to_be_signed_by("ab".repeat(32))
+            .signed_bytes()
+            .unwrap();
+        let fingerprint = authority.fingerprint_hex.as_bytes();
+        assert!(
+            signed.windows(fingerprint.len()).any(|w| w == fingerprint),
+            "the binding is inside the signed preimage"
+        );
+
+        let unbound = sink_with(open_log(&dir));
+        let rec = unbound.project(&ctx(VerdictOutcome::Allow, &[]));
+        assert_eq!(rec.authority_fingerprint(), None);
+    }
+
+    /// A sink that ships to a capturing shipper, plus the log and the signer's
+    /// public key, so a test can compare what the host would hold with what the
+    /// log holds.
+    fn shipping_sink(
+        dir: &TempDir,
+    ) -> (
+        Art12Sink,
+        Arc<Art12Log>,
+        tokio::sync::mpsc::Receiver<String>,
+        String,
+    ) {
+        let signer = Arc::new(crate::audit_log::AuditSigner::for_test(9));
+        let public = signer.public_hex().to_string();
+        let log = Arc::new(
+            Art12Log::open(&dir.path().join("a12.jsonl"), signer, "g".into(), false).unwrap(),
+        );
+        let (shipper, rx) = crate::art12_shipper::Art12Shipper::capturing();
+        let sink = Art12Sink::new(
+            Arc::new(NullSink),
+            Arc::clone(&log),
+            "sess".to_string(),
+            "checksum".to_string(),
+            false,
+            Some(Arc::new(shipper)),
+            None,
+            None,
+        );
+        (sink, log, rx, public)
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::Receiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// #3392, A-19. The host must receive the SEALED record: the same bytes as
+    /// the local log, with a chain hash that recomputes, a signature that
+    /// verifies under the audit signer, and links that chain. Before the fix
+    /// the sink shipped the draft, whose `hash` and `signature` are empty, so
+    /// the host's last line had an empty hash and `attest_art12` returned `None`
+    /// for every shipping pod.
+    #[test]
+    fn the_host_receives_the_sealed_record_the_log_holds() {
+        use ed25519_dalek::{Signature, VerifyingKey};
+
+        let dir = TempDir::new().unwrap();
+        let (sink, log, mut rx, public) = shipping_sink(&dir);
+        sink.record(ctx(VerdictOutcome::Allow, &[])).unwrap();
+        sink.record(ctx(
+            VerdictOutcome::Deny {
+                reason: "blocked".to_string(),
+            },
+            &[("deny_code", "command_blocked")],
+        ))
+        .unwrap();
+
+        let shipped = drain(&mut rx);
+        let kept: Vec<String> = std::fs::read_to_string(dir.path().join("a12.jsonl"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(kept.len(), 2, "both verdicts must be in the local log");
+        assert_eq!(
+            shipped, kept,
+            "the host must hold byte-for-byte what the sealed log holds, in order"
+        );
+
+        let key: [u8; 32] = hex::decode(&public).unwrap().try_into().unwrap();
+        let key = VerifyingKey::from_bytes(&key).unwrap();
+        let mut prev = "g".to_string();
+        for line in &shipped {
+            let rec: Art12Record = serde_json::from_str(line).unwrap();
+            assert!(!rec.hash.is_empty(), "a shipped record has no chain hash");
+            assert_eq!(rec.chain_hash().unwrap(), rec.hash);
+            assert_eq!(rec.prev_hash, prev, "shipped records must chain in order");
+            assert_eq!(rec.signer.as_deref(), Some(public.as_str()));
+            let sig: [u8; 64] = hex::decode(&rec.signature).unwrap().try_into().unwrap();
+            key.verify_strict(&rec.signed_bytes().unwrap(), &Signature::from_bytes(&sig))
+                .expect("a shipped record verifies under the audit signer");
+            prev = rec.hash;
+        }
+        // The host's chain head is its last line's hash: it must be the log's.
+        assert_eq!(log.head().unwrap(), (prev, 2));
+    }
+
+    /// #3392, fail closed. A record that cannot be sealed must not reach the
+    /// host at all, and the failure must be visible: the log is degraded and the
+    /// next operation is refused. Before the fix the draft shipped before
+    /// `append` ran, so the host received a record the log never sealed.
+    #[test]
+    fn a_record_that_fails_to_seal_ships_nothing() {
+        let dir = TempDir::new().unwrap();
+        let (sink, log, mut rx, _) = shipping_sink(&dir);
+        log.poison_for_test();
+
+        assert!(
+            sink.record(ctx(VerdictOutcome::Allow, &[])).is_ok(),
+            "recording must not fail a call whose effect already happened"
+        );
+        assert_eq!(
+            drain(&mut rx),
+            Vec::<String>::new(),
+            "an unsealed record reached the host"
+        );
+        assert!(
+            log.is_degraded() && log.dropped() == 1,
+            "the loss is counted"
+        );
+        assert!(
+            sink.preflight(Operation::RunBash).is_err(),
+            "the next operation must be refused"
+        );
     }
 }

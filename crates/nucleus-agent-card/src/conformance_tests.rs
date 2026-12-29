@@ -6,19 +6,19 @@
 //! Gated on `feature = "sign"` like the round-trip suite — the negative
 //! cases hand-craft signatures.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 
 use std::collections::BTreeMap;
 
 use crate::card::{
-    AgentCapabilities, AgentCard, AgentCardSignature, AgentInterface, ApiKeySecurityScheme,
-    AuthorizationCodeOAuthFlow, ClientCredentialsOAuthFlow, DeviceCodeOAuthFlow,
-    HttpAuthSecurityScheme, ImplicitOAuthFlow, MutualTlsSecurityScheme, NucleusClaims,
-    OAuth2SecurityScheme, OAuthFlows, OpenIdConnectSecurityScheme, PasswordOAuthFlow,
-    SecurityScheme, A2A_PROTOCOL_VERSION,
+    A2A_PROTOCOL_VERSION, AgentCapabilities, AgentCard, AgentCardSignature, AgentInterface,
+    ApiKeySecurityScheme, AuthorizationCodeOAuthFlow, ClientCredentialsOAuthFlow,
+    DeviceCodeOAuthFlow, HttpAuthSecurityScheme, ImplicitOAuthFlow, MutualTlsSecurityScheme,
+    NucleusClaims, OAuth2SecurityScheme, OAuthFlows, OpenIdConnectSecurityScheme,
+    PasswordOAuthFlow, SecurityScheme,
 };
 use crate::jcs::{canonicalize, canonicalize_received};
 use crate::jwk::JsonWebKey;
@@ -529,7 +529,7 @@ fn unmodeled_member_signed_by_a_newer_producer_verifies_via_the_json_path() {
     let verified =
         verify_card_json(&raw, &jwk).expect("unmodeled member must not break verification");
     assert_eq!(
-        verified.claims.did,
+        verified.claims().did,
         "did:web:golden.conformance.example.com"
     );
 

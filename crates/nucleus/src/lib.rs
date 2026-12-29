@@ -64,18 +64,31 @@
 mod approval;
 mod budget;
 mod command;
+pub mod consume_guard;
+/// One enforced check that the decision is about the operation being performed.
+/// Was thirty `debug_assert_eq!` copies, which compile out in release.
+mod decision_scope;
 mod error;
 mod hardening;
 mod pod;
 mod sandbox;
 mod time;
 
-pub use approval::{ApprovalRequest, ApprovalToken, Approver, CallbackApprover};
+pub use approval::{ApprovalRequest, ApprovalToken, Approver, CallbackApprover, approval_key};
 pub use budget::AtomicBudget;
 pub use command::{BudgetModel, ContainmentMode, Executor};
 pub use error::{NucleusError, Result};
+pub use hardening::{
+    AppliedRlimits, BindRefused, ChildConfinement, ChildUid, DEFAULT_CHILD_UID, EnvironmentReach,
+    FilesystemConfinement, Hardened, InstalledFilter, LandlockSupport, LandlockWaiver,
+    LocalRealization, MIN_LANDLOCK_ABI, NamespaceSetup, PidNamespace, RlimitPolicy, RlimitVector,
+    RuntimeSeal, SeparationUnmet, SpawnHardening, SubordinateIds, SubordinateRange, SyscallFilter,
+    Unhardened, UnsandboxedOptIn, UserNamespaces, WorkspaceBind, WorkspaceHold, WorkspaceWrites,
+    grant_workspace, map_is_exactly, runtime_uid, seal_runtime,
+};
+pub use hardening::{FIRST_POD_OFFSET, PROBE_OFFSET};
 pub use pod::{PodRuntime, PodSpec};
-pub use sandbox::Sandbox;
+pub use sandbox::{Completeness, GlobListing, Sandbox};
 pub use time::MonotonicGuard;
 
 // Re-export portcullis for convenience

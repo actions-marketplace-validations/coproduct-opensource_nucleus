@@ -5,13 +5,22 @@ on:
     branches: [main]
   pull_request:
   merge_group:
+  workflow_dispatch:
   schedule:
-    - cron: "30 4 * * 1"
+    # Refresh findings against the latest queries even when main is quiet.
+    - cron: "30 4 * * *"
+
+concurrency:
+  # Each landed revision gets its own scan. Supersede older revisions of one PR.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  # Workflow files: the supply-chain surface. The context name `Analyze` is required on main
+  # (ci/required-checks.txt); keep it stable. 48s, so it is free to keep on the queue path.
   analyze:
     name: Analyze
     runs-on: ubuntu-latest
@@ -20,7 +29,29 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: github/codeql-action/init@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: actions
-      - uses: github/codeql-action/analyze@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+
+  # The runtime itself. Build-free extraction (no cargo build), so it costs extraction time
+  # only; it is what makes CodeQL a SAST tool for this repo rather than a linter for its CI
+  # (Scorecard SAST). Not a required context.
+  #
+  # Scan landed revisions and refresh nightly. Maintainers can also dispatch a
+  # branch scan to confirm a repair before merging. Keep Rust analysis off the
+  # merge queue critical path.
+  analyze-rust:
+    name: Analyze (rust)
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: rust
+          build-mode: none
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5

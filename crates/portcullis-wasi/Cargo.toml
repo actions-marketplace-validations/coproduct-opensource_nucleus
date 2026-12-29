@@ -23,12 +23,15 @@ serde = ["dep:serde", "portcullis-core/serde"]
 # `host` makes the functor *executable*: a wasmtime host whose import set and
 # grant enforcement are derived from `world_of(cap)`. Heavy (pulls in wasmtime +
 # cranelift), so it is opt-in; the pure functor + Lean-mirrored proofs stay
-# dependency-light by default. Pinned to wasmtime 45 to match portcullis-core's
+# dependency-light by default. Pinned to wasmtime 48 to match portcullis-core's
 # `wasm-sandbox` feature (workspace dep convergence).
 host = ["dep:wasmtime", "dep:anyhow"]
 
 [dependencies]
 portcullis-core = { path = "../portcullis-core" }
 serde = { workspace = true, optional = true }
-wasmtime = { version = "45", optional = true }
+# Every wasmtime default feature except `cache`: nucleus never configures the
+# on-disk compilation cache, and `cache` alone pulls zstd 0.13 / zstd-safe 7
+# (RUSTSEC-2026-0391, -0398, -0403), which no wasmtime 48.x release lifts.
+wasmtime = { version = "48", optional = true, default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 anyhow = { workspace = true, optional = true }

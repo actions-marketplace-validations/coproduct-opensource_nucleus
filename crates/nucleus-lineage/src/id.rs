@@ -4,10 +4,11 @@
 //! segment. The leaf segment optionally carries a `/sha256:<hex>` suffix that
 //! makes the ID content-addressed.
 //!
-//! `CallSpiffeId` does NOT validate the trust-domain prefix beyond requiring
-//! `spiffe://<authority>/<path>`; it is structurally a wrapper around the
-//! standard SPIFFE URI grammar with stricter constraints on the `/call/...`
-//! suffix structure that this crate owns.
+//! `CallSpiffeId` enforces the SPIFFE ID grammar (`docs/spiffe-taxonomy.md`):
+//! a lowercase trust domain of at most 255 bytes, non-empty path segments of
+//! `[A-Za-z0-9._-]` that are never `.` or `..`, at most 2048 bytes in all —
+//! plus the `/call/...` suffix structure this crate owns. It does not decide
+//! WHICH trust domain an ID may name; that is the relying party's anchor.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,27 +38,41 @@ pub enum IdError {
     TooLong { len: usize },
     #[error("input contains forbidden character {0:?} at byte offset {1}")]
     ForbiddenChar(char, usize),
-    #[error("authority {0:?} contains characters outside `[a-z0-9._-]`")]
+    #[error("authority {0:?} contains characters outside `[a-z0-9.-]`")]
     InvalidAuthority(String),
-    #[error("path component {0:?} contains characters outside `[A-Za-z0-9._-]` (or the reserved `sha256:<hex>` form)")]
+    #[error(
+        "path component {0:?} contains characters outside `[A-Za-z0-9._-]` (or the reserved `sha256:<hex>` form)"
+    )]
     InvalidPathChar(String),
     #[error("path contains an empty segment (consecutive `/` or trailing `/`) in {0:?}")]
     EmptyPathSegment(String),
     #[error("`/call/` segment must be exactly lowercase, found {0:?}")]
     NonCanonicalCallSegment(String),
+    #[error("call uuid {0:?} is not in its canonical lowercase hyphenated form")]
+    NonCanonicalCallUuid(String),
+    #[error("path segment {0:?} is a dot segment; SPIFFE IDs never contain `.` or `..`")]
+    DotSegment(String),
+    #[error("trust domain is {len} bytes; SPIFFE allows at most {max}", max = MAX_TRUST_DOMAIN_LEN)]
+    TrustDomainTooLong { len: usize },
 }
 
-/// Maximum URI length we'll accept. SPIFFE IDs in practice are short; a
-/// hard cap prevents pathological-input DoS in the parser.
-pub const MAX_URI_LEN: usize = 4096;
+/// Maximum URI length: the SPIFFE ID specification's 2048 bytes. Also the
+/// parser's DoS bound.
+pub const MAX_URI_LEN: usize = 2048;
+
+/// Maximum trust-domain length: the SPIFFE ID specification's 255 bytes.
+pub const MAX_TRUST_DOMAIN_LEN: usize = 255;
 
 /// A SPIFFE-format identity for a call, artifact, or derived value.
 ///
 /// Stored as the canonical string form (`spiffe://...`) plus a parsed
 /// breakdown of the call-specific suffix when present. Equality and hashing
 /// are based on the canonical string.
+///
+/// Deserialization goes through [`CallSpiffeId::parse`]: a value of this type
+/// is always a well-formed ID, whether it was built, parsed or read back.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct CallSpiffeId(String);
 
 impl CallSpiffeId {
@@ -69,14 +84,17 @@ impl CallSpiffeId {
     /// Otherwise:
     ///
     /// - Scheme must be `spiffe://`.
-    /// - URI length must be ≤ [`MAX_URI_LEN`] bytes.
     /// - Every byte must be ASCII printable (rejects NUL, control chars,
     ///   RTL/LRO Unicode overrides, and any non-ASCII).
     /// - URI components `?` (query), `#` (fragment), and `@` (userinfo) are
     ///   absent — SPIFFE forbids them.
-    /// - Authority charset: lowercase ASCII letters, digits, `-`, `.`, `_`.
+    /// - Authority charset: lowercase ASCII letters, digits, `-`, `.` (SPIFFE's
+    ///   `_` is refused: a nucleus trust domain is a DNS name), ≤ 255 bytes.
     ///   No `:` (no port), no `@` (no userinfo).
-    /// - Path segments are non-empty (rejects `//`, leading `//`, trailing `/`).
+    /// - Path segments are non-empty (rejects `//`, leading `//`, trailing `/`)
+    ///   and never `.` or `..`.
+    /// - At most [`MAX_URI_LEN`] (2048) bytes, the trust domain at most
+    ///   [`MAX_TRUST_DOMAIN_LEN`] (255).
     /// - Path segment charset: `[A-Za-z0-9._-]` per SPIFFE, or the reserved
     ///   form `sha256:<64 lowercase hex>`.
     /// - Any `/call/...` suffix must use lowercase `call` and a well-formed
@@ -123,15 +141,22 @@ impl CallSpiffeId {
         if authority.is_empty() {
             return Err(IdError::MissingAuthority(uri.clone()));
         }
+        if authority.len() > MAX_TRUST_DOMAIN_LEN {
+            return Err(IdError::TrustDomainTooLong {
+                len: authority.len(),
+            });
+        }
         if path.is_empty() {
             return Err(IdError::MissingPath(uri.clone()));
         }
 
-        // 6. Authority charset. SPIFFE: lowercase letters, digits, `-`, `.`,
-        //    `_`. No port (`:`), no userinfo (already rejected above).
+        // 6. Authority charset: lowercase letters, digits, `-`, `.`. SPIFFE
+        //    also allows `_`; this taxonomy does not, because every trust
+        //    domain nucleus issues for is a DNS name (`docs/spiffe-taxonomy.md`).
+        //    No port (`:`), no userinfo (already rejected above).
         if !authority
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.'))
         {
             return Err(IdError::InvalidAuthority(authority.to_string()));
         }
@@ -140,6 +165,11 @@ impl CallSpiffeId {
         for segment in path.split('/') {
             if segment.is_empty() {
                 return Err(IdError::EmptyPathSegment(uri.clone()));
+            }
+            // SPIFFE: "Paths MUST NOT include `.` or `..` segments." A relying
+            // party that resolves dot segments would read another ID.
+            if segment == "." || segment == ".." {
+                return Err(IdError::DotSegment(segment.to_string()));
             }
             // Special case: a `sha256:`-prefixed segment is a content-hash;
             // route its specific failure to InvalidContentHash for actionable
@@ -173,8 +203,14 @@ impl CallSpiffeId {
                 let uuid_part = path_parts.next().ok_or_else(|| {
                     IdError::InvalidCallUuid("(missing)".to_string(), uuid_error())
                 })?;
-                Uuid::parse_str(uuid_part)
+                let parsed = Uuid::parse_str(uuid_part)
                     .map_err(|e| IdError::InvalidCallUuid(uuid_part.to_string(), e))?;
+                // One spelling per call: the lowercase hyphenated form every
+                // `derive_*` writes. `Uuid::parse_str` also reads the simple
+                // and uppercase forms, which would be a second ID for one call.
+                if parsed.hyphenated().to_string() != uuid_part {
+                    return Err(IdError::NonCanonicalCallUuid(uuid_part.to_string()));
+                }
             }
         }
 
@@ -267,6 +303,28 @@ impl CallSpiffeId {
         Self::parse(parent_path.to_string()).ok()
     }
 
+    /// The model provider an id minted by [`Self::derive_llm`] names, read
+    /// back from the layout `derive_llm` writes:
+    /// `…/call/<uuid>/llm/<provider>/<direction>/sha256:<hex>`.
+    ///
+    /// The id is in an edge's signed bytes and `EdgeKind::LlmCall::provider`
+    /// is not, so this is the provider a verified edge actually commits to.
+    /// `None` when the id's last call segment is not an LLM call — the id
+    /// names no provider, which is different from naming an empty one.
+    pub fn llm_provider(&self) -> Option<&str> {
+        let (_, last_call) = self.0.rsplit_once("/call/")?;
+        let mut parts = last_call.split('/');
+        let (_uuid, kind, provider, _direction, digest) = (
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+        );
+        (kind == "llm" && digest.starts_with("sha256:") && parts.next().is_none())
+            .then_some(provider)
+    }
+
     /// Extract the content-hash hex suffix if this ID is content-addressed.
     pub fn content_hash_hex(&self) -> Option<&str> {
         self.0
@@ -333,6 +391,19 @@ impl fmt::Display for CallSpiffeId {
 impl fmt::Debug for CallSpiffeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "CallSpiffeId({})", self.0)
+    }
+}
+
+impl TryFrom<String> for CallSpiffeId {
+    type Error = IdError;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::parse(s)
+    }
+}
+
+impl From<CallSpiffeId> for String {
+    fn from(id: CallSpiffeId) -> Self {
+        id.0
     }
 }
 
@@ -449,9 +520,10 @@ mod tests {
     fn derive_tool_with_content_is_content_addressed() {
         let p = pod();
         let a1 = p.derive_tool("Bash", Some(b"hello")).unwrap();
-        assert!(a1
-            .as_str()
-            .ends_with(&format!("/sha256:{}", hex_lower(&sha256(b"hello")))));
+        assert!(
+            a1.as_str()
+                .ends_with(&format!("/sha256:{}", hex_lower(&sha256(b"hello"))))
+        );
         let hash = a1.content_hash_hex().unwrap();
         assert_eq!(hash.len(), 64);
         assert_eq!(hash, hex_lower(&sha256(b"hello")));
@@ -486,6 +558,23 @@ mod tests {
             leaf.content_hash_hex().unwrap(),
             hex_lower(&sha256(b"output bytes"))
         );
+    }
+
+    #[test]
+    fn llm_provider_reads_back_what_derive_llm_wrote_and_nothing_else() {
+        let p = pod();
+        let prompt = p.derive_llm("model-a", "prompt", b"x").unwrap();
+        assert_eq!(prompt.llm_provider(), Some("model-a"));
+        // A response derived from a prompt names its own (last) provider.
+        let response = prompt.derive_llm("model-b", "response", b"y").unwrap();
+        assert_eq!(response.llm_provider(), Some("model-b"));
+        // Not an LLM call: no provider, rather than a guess.
+        assert_eq!(p.llm_provider(), None);
+        assert_eq!(
+            p.derive_tool("Read", Some(b"z")).unwrap().llm_provider(),
+            None
+        );
+        assert_eq!(response.derive_artifact(b"w").unwrap().llm_provider(), None);
     }
 
     #[test]
@@ -553,90 +642,84 @@ mod tests {
     // These cases were accepted by the original parser; a skeptical-code
     // auditor pass enumerated each as a real input that should fail.
 
+    // Neither an unexpected success nor a wrong error should print the input URI.
+    #[track_caller]
+    fn rejected(uri: impl Into<String>) -> IdError {
+        match CallSpiffeId::parse(uri) {
+            Err(error) => error,
+            Ok(_) => panic!("invalid identifier accepted"),
+        }
+    }
+
     #[test]
     fn parse_rejects_nul_byte_in_path() {
-        let err = CallSpiffeId::parse("spiffe://prod.example.com/ns/agents\0/sa/coder")
-            .expect_err("NUL byte must be rejected");
-        assert!(matches!(err, IdError::ForbiddenChar('\0', _)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com/ns/agents\0/sa/coder");
+        assert!(matches!(err, IdError::ForbiddenChar('\0', _)));
     }
 
     #[test]
     fn parse_rejects_rtl_unicode_override() {
         // U+202E (RIGHT-TO-LEFT OVERRIDE) — used for visual spoofing.
-        let err = CallSpiffeId::parse("spiffe://prod.example.com/ns/admin\u{202E}/sa/coder")
-            .expect_err("RTL override must be rejected (non-ASCII)");
-        assert!(matches!(err, IdError::ForbiddenChar(_, _)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com/ns/admin\u{202E}/sa/coder");
+        assert!(matches!(err, IdError::ForbiddenChar(_, _)));
     }
 
     #[test]
     fn parse_rejects_other_control_chars() {
         // U+0007 BEL, embedded in a path component.
-        let err = CallSpiffeId::parse("spiffe://prod.example.com/ns/agents\u{0007}/sa/coder")
-            .expect_err("control char must be rejected");
-        assert!(matches!(err, IdError::ForbiddenChar(_, _)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com/ns/agents\u{0007}/sa/coder");
+        assert!(matches!(err, IdError::ForbiddenChar(_, _)));
     }
 
     #[test]
     fn parse_rejects_double_slash() {
-        let err = CallSpiffeId::parse("spiffe://prod.example.com//ns/agents/sa/coder")
-            .expect_err("double slash must be rejected");
-        assert!(matches!(err, IdError::EmptyPathSegment(_)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com//ns/agents/sa/coder");
+        assert!(matches!(err, IdError::EmptyPathSegment(_)));
     }
 
     #[test]
     fn parse_rejects_trailing_slash() {
-        let err = CallSpiffeId::parse("spiffe://prod.example.com/ns/agents/sa/coder/")
-            .expect_err("trailing slash must be rejected");
-        assert!(matches!(err, IdError::EmptyPathSegment(_)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com/ns/agents/sa/coder/");
+        assert!(matches!(err, IdError::EmptyPathSegment(_)));
     }
 
     #[test]
     fn parse_rejects_empty_path_only_root() {
-        let err = CallSpiffeId::parse("spiffe://prod.example.com//")
-            .expect_err("empty path must be rejected");
-        assert!(matches!(err, IdError::EmptyPathSegment(_)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com//");
+        assert!(matches!(err, IdError::EmptyPathSegment(_)));
     }
 
     #[test]
     fn parse_rejects_uppercase_call_segment() {
         // Original parser only validated /call/ via lowercase string.find,
         // so /CALL/ slipped past the uuid check entirely.
-        let err =
-            CallSpiffeId::parse("spiffe://prod.example.com/ns/agents/sa/coder/CALL/abc/tool/Bash")
-                .expect_err("uppercase /CALL/ must be rejected");
-        assert!(
-            matches!(err, IdError::NonCanonicalCallSegment(_)),
-            "{err:?}"
-        );
+        let err = rejected("spiffe://prod.example.com/ns/agents/sa/coder/CALL/abc/tool/Bash");
+        assert!(matches!(err, IdError::NonCanonicalCallSegment(_)));
     }
 
     #[test]
     fn parse_rejects_query_string() {
-        let err = CallSpiffeId::parse("spiffe://prod.example.com/ns/agents/sa/coder?x=1")
-            .expect_err("URI query must be rejected");
-        assert!(matches!(err, IdError::ForbiddenChar('?', _)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com/ns/agents/sa/coder?x=1");
+        assert!(matches!(err, IdError::ForbiddenChar('?', _)));
     }
 
     #[test]
     fn parse_rejects_fragment() {
-        let err = CallSpiffeId::parse("spiffe://prod.example.com/ns/agents/sa/coder#frag")
-            .expect_err("URI fragment must be rejected");
-        assert!(matches!(err, IdError::ForbiddenChar('#', _)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com/ns/agents/sa/coder#frag");
+        assert!(matches!(err, IdError::ForbiddenChar('#', _)));
     }
 
     #[test]
     fn parse_rejects_userinfo_in_authority() {
-        let err = CallSpiffeId::parse("spiffe://attacker:p@prod.example.com/ns/agents/sa/coder")
-            .expect_err("userinfo must be rejected");
-        assert!(matches!(err, IdError::ForbiddenChar('@', _)), "{err:?}");
+        let err = rejected("spiffe://attacker:p@prod.example.com/ns/agents/sa/coder");
+        assert!(matches!(err, IdError::ForbiddenChar('@', _)));
     }
 
     #[test]
     fn parse_rejects_uppercase_authority() {
         // SPIFFE: trust-domain is lowercase.
-        let err = CallSpiffeId::parse("spiffe://Prod.Example.Com/ns/agents/sa/coder")
-            .expect_err("uppercase authority must be rejected");
-        assert!(matches!(err, IdError::InvalidAuthority(_)), "{err:?}");
+        let err = rejected("spiffe://Prod.Example.Com/ns/agents/sa/coder");
+        assert!(matches!(err, IdError::InvalidAuthority(_)));
     }
 
     #[test]
@@ -648,37 +731,71 @@ mod tests {
             Uuid::new_v4(),
             "a".repeat(64)
         );
-        let err = CallSpiffeId::parse(bad).expect_err("/SHA256: must be rejected");
-        assert!(matches!(err, IdError::InvalidPathChar(_)), "{err:?}");
+        let err = rejected(bad);
+        assert!(matches!(err, IdError::InvalidPathChar(_)));
     }
 
     #[test]
     fn parse_rejects_too_long_input() {
         let bad = format!("spiffe://prod.example.com/{}", "a".repeat(MAX_URI_LEN));
-        let err = CallSpiffeId::parse(bad).expect_err("over-length URI must be rejected");
-        assert!(matches!(err, IdError::TooLong { .. }), "{err:?}");
+        let err = rejected(bad);
+        assert!(matches!(err, IdError::TooLong { .. }));
     }
 
     #[test]
-    fn parse_rejects_path_traversal_segment() {
-        // ".." is itself a valid SPIFFE path segment (only [A-Za-z0-9._-]),
-        // so we permit it structurally — but its presence should not enable
-        // any escape because the canonical string never collapses it. This
-        // test pins the behavior so a future "path-canonicalization" change
-        // must be deliberate.
-        let id = CallSpiffeId::parse("spiffe://prod.example.com/ns/../sa/coder").unwrap();
-        assert_eq!(id.as_str(), "spiffe://prod.example.com/ns/../sa/coder");
-        // The structural parent walker uses string prefix only — it does not
-        // resolve `..`. (The walker is hardened separately in PR-C.)
+    fn parse_rejects_dot_segments() {
+        // SPIFFE forbids `.` and `..` segments outright: a relying party that
+        // resolves them (RFC 3986 §5.2.4) would read a different ID than the
+        // one this crate accepted.
+        for bad in [
+            "spiffe://prod.example.com/ns/../sa/coder",
+            "spiffe://prod.example.com/ns/agents/sa/coder/..",
+            "spiffe://prod.example.com/./ns/agents",
+        ] {
+            let err = rejected(bad);
+            assert!(matches!(err, IdError::DotSegment(_)));
+        }
+        // A dot INSIDE a segment is ordinary.
+        CallSpiffeId::parse("spiffe://prod.example.com/ns/a..b/sa/.coder").unwrap();
+    }
+
+    #[test]
+    fn length_limits_are_the_specifications() {
+        let td = "a".repeat(MAX_TRUST_DOMAIN_LEN);
+        CallSpiffeId::parse(format!("spiffe://{td}/x")).unwrap();
+        let err = rejected(format!("spiffe://{td}a/x"));
+        assert!(matches!(err, IdError::TrustDomainTooLong { .. }));
+        let head = "spiffe://td/";
+        let exact = format!("{head}{}", "a".repeat(MAX_URI_LEN - head.len()));
+        assert_eq!(exact.len(), MAX_URI_LEN);
+        CallSpiffeId::parse(exact.clone()).unwrap();
+        let err = rejected(format!("{exact}a"));
+        assert!(matches!(err, IdError::TooLong { .. }));
+    }
+
+    #[test]
+    fn deserialization_validates() {
+        let ok: CallSpiffeId =
+            serde_json::from_str("\"spiffe://prod.example.com/ns/a/sa/b\"").unwrap();
+        assert_eq!(ok.as_str(), "spiffe://prod.example.com/ns/a/sa/b");
+        for bad in ["\"x\"", "\"spiffe://td/ns/../sa/b\"", "\"spiffe://TD/a\""] {
+            assert!(
+                serde_json::from_str::<CallSpiffeId>(bad).is_err(),
+                "invalid serialized identifier accepted"
+            );
+        }
+        // And what is serialized reads back.
+        let back: CallSpiffeId =
+            serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
+        assert_eq!(back, ok);
     }
 
     #[test]
     fn parse_rejects_colon_outside_sha256_prefix() {
         // `:` is forbidden in SPIFFE path segments except in the reserved
         // `sha256:<hex>` last-segment form. Anywhere else → rejected.
-        let err = CallSpiffeId::parse("spiffe://prod.example.com/ns/has:colon/sa/coder")
-            .expect_err("`:` outside sha256 prefix must be rejected");
-        assert!(matches!(err, IdError::InvalidPathChar(_)), "{err:?}");
+        let err = rejected("spiffe://prod.example.com/ns/has:colon/sa/coder");
+        assert!(matches!(err, IdError::InvalidPathChar(_)));
     }
 
     #[test]
@@ -764,12 +881,11 @@ mod tests {
                 .unwrap(),
         ];
         for id in cases {
-            let round_tripped = CallSpiffeId::from_wimse_uri(id.to_wimse_uri()).unwrap();
-            assert_eq!(
-                id,
-                round_tripped,
-                "wimse round-trip must equal original for {:?}",
-                id.as_str()
+            let round_tripped = CallSpiffeId::from_wimse_uri(id.to_wimse_uri())
+                .unwrap_or_else(|_| panic!("WIMSE round trip rejected a valid identifier"));
+            assert!(
+                id == round_tripped,
+                "WIMSE round trip changed the identifier"
             );
         }
     }

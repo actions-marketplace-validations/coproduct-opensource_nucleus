@@ -1,0 +1,50 @@
+# How many (pool, field) pairs ci/fly-runner/README.md and ci/fly-runner/manager.toml still
+# disagree on. Checked by `cargo xtask fly-pools`. Shrink-only.
+#
+# The README is how anyone learns what the pools ARE — it is the first file a reader opens — and
+# the gate referenced it ZERO times until 2026-09-11, checking only that the TOML parses and that
+# the manager accepts it. So the two could drift silently, and had.
+#
+# 2026-09-11, first measurement. All four numbers disagree:
+#
+#   nucleus-fly-build  size     README 16   manager.toml 8
+#   nucleus-fly-build  standby  README 16   manager.toml 8
+#   nucleus-fly-gate   size     README 40   manager.toml 16
+#   nucleus-fly-gate   standby  README 40   manager.toml 16
+#
+# NOT driven to zero, because neither side is obviously right and guessing would be worse than
+# recording. manager.toml's POOLS is the DEFAULT a fresh deployment uses until
+# `fly secrets set POOLS=...` replaces it (the file says so at line 36), so the README may be
+# describing the deployed secret truthfully while the tracked default describes a bootstrap.
+#
+# The live runner count settles nothing either: FINDINGS.md F-75 measured one to two build
+# machines on 2026-09-11, which matches neither 8 nor 16. Deciding this needs the deployed secret,
+# which is not readable from a checkout. Making the disagreement visible and un-growable does not,
+# and that is what this pin is for.
+#
+# Lower it in the change that reconciles a number, and say which side moved and why.
+#
+# 4 -> 5, 2026-09-11, and the direction needs its reason stated because this pin is SHRINK-ONLY.
+# Nothing got worse. The gate began comparing a field it had always ignored: the third conjunct of
+# its own specification — "size, standby AND VOLUME COUNT" — which #2814 did not implement
+# (gatehouse FINDINGS.md F-79). The README says the build pool has one volume each,
+# 8 × 40 GB + 8 × 20 GB, so sixteen; POOLS declares `volumes: []`, so zero. That disagreement has
+# been there the whole time, unmeasured.
+#
+#   nucleus-fly-build  volumes  README 16   manager.toml 0
+#
+# The gate pool agrees: the README says "no volume" and POOLS declares none, so it contributes no
+# row. Raising a shrink-only pin to admit a newly-measured field is the same act as
+# check-gates-can-fail.sh's UNCOVERED_CEILING going 2 -> 10 when ten xtask gates entered its
+# domain — not a relaxation, a widening of what is looked at. A rise for any other reason is not
+# this, and should be refused.
+#
+# 5 -> 0, 2026-09-29. The deployed secret WAS what decided this, and it was read by
+# reconstruction rather than from Fly (a checkout still cannot read a secret): every build
+# machine's mounted volume from `fly machine list --json`, index by index. Live, the build pool is
+# 24 indexes with one volume each (7 x 40 GB + 17 x 20 GB) and the gate pool 40 machines with
+# none, both standby = size. BOTH sides moved to that: manager.toml's POOLS now carries the full
+# definition with the 24 volume ids, and the README's build row says 24 / 24 / 7 x 40 + 17 x 20.
+# The gate row already said 40 / 40 / no volume and was right. The secret that overrode the file
+# is to be unset, so there is no second copy left to disagree with.
+DRIFT=0

@@ -6,7 +6,7 @@
 // ── Proof ↔ production pin (grep me) ─────────────────────────────────────────
 //
 // Lean source: `crates/nucleus-rubric/lean/Nucleus/Rubric.lean`
-// (namespace `Nucleus.Rubric`, Lean 4 v4.30.0-rc2, Mathlib-free, 0 `sorry`,
+// (namespace `Nucleus.Rubric`, Lean 4 v4.30.0, Mathlib-free, 0 `sorry`,
 //  no `native_decide`; built + sorry-banned by `.github/workflows/rubric-lean.yml`).
 //
 //   MODEL DEFS (the Rust mirror below transcribes these EXACTLY):
@@ -49,7 +49,7 @@
 #![deny(clippy::float_arithmetic)]
 
 use nucleus_rubric::{
-    dominates, faithful_total, pareto_front, winner, Criterion, Provenance, Rubric, Scorecard,
+    Criterion, Provenance, Rubric, Scorecard, dominates, faithful_total, pareto_front, winner,
 };
 use proptest::prelude::*;
 
@@ -64,8 +64,8 @@ fn lean_columns(rubric: &Rubric, sc: &Scorecard) -> Vec<(Provenance, u128, u128)
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let g = sc.grades.get(i).copied().unwrap_or(0) as u128;
-            (c.provenance, c.weight as u128, g)
+            let g = u128::from(sc.grades.get(i).copied().unwrap_or(0));
+            (c.provenance, u128::from(c.weight), g)
         })
         .collect()
 }

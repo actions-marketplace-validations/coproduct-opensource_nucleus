@@ -34,17 +34,29 @@ on:
       - "crates/nucleus-ifc-kernel/src/**"
       - "crates/portcullis-core/lean/generated-decide/**"
       - ".github/workflows/aeneas-decide-pure.yml"
+      - ".github/actions/setup-aeneas/action.yml"
+      - ".github/actions/hydrate-mathlib/**"
   pull_request:
     paths:
       - "crates/nucleus-ifc-kernel/src/**"
       - "crates/portcullis-core/lean/generated-decide/**"
       - ".github/workflows/aeneas-decide-pure.yml"
+      - ".github/actions/setup-aeneas/action.yml"
+      - ".github/actions/hydrate-mathlib/**"
   workflow_dispatch:
 
 # This job commits the regenerated Lean back to the branch, so it needs write.
 # (The top-level default elsewhere is read-only; we scope write to this job.)
+concurrency:
+  # Supersede a PR's older in-flight runs; NEVER cancel anything else.
+  # cancel-in-progress is scoped to pull_request on purpose: cancelling a
+  # merge_group run would abort a queue entry mid-flight, and cancelling a
+  # push to main would drop the signal for a commit that already landed.
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Pin to the Aeneas prebuilt nightly that does scoped extraction cleanly
@@ -63,6 +75,9 @@ env:
 
 jobs:
   aeneas-decide-pure:
+    # The only job that pushes (the bot branch below); write stays job-scoped.
+    permissions:
+      contents: write
     name: Scoped Aeneas (decide_pure) + auto-commit generated-decide/
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -72,43 +87,19 @@ jobs:
         with:
           # Full history + persisted credentials so we can push the regen back.
           fetch-depth: 0
+          filter: blob:none
 
       # --- Rust nightly for Charon MIR extraction ---
       - name: Install Rust nightly for Charon
-        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.CHARON_NIGHTLY }}
           components: rustc-dev,llvm-tools-preview,rust-src
 
-      - name: Rust / cargo cache (Charon target dir)
-        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2.9.1
+      - name: Install verified Aeneas and Charon
+        uses: ./.github/actions/setup-aeneas
         with:
-          workspaces: crates/nucleus-ifc-kernel
-          key: charon-decide-${{ env.CHARON_NIGHTLY }}-${{ env.AENEAS_RELEASE }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # --- Aeneas prebuilt binaries (Charon + Aeneas, no OCaml build) ---
-      - name: Cache Aeneas binary
-        id: cache-aeneas-bin
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: /tmp/aeneas-bin
-          key: aeneas-bin-${{ runner.os }}-${{ env.AENEAS_RELEASE }}
-
-      - name: Download Aeneas pre-built binaries
-        if: steps.cache-aeneas-bin.outputs.cache-hit != 'true'
-        run: |
-          gh release download "$AENEAS_RELEASE" \
-            --repo AeneasVerif/aeneas \
-            --pattern "aeneas-linux-x86_64.tar.gz" \
-            --dir /tmp
-          mkdir -p /tmp/aeneas-bin
-          tar xzf /tmp/aeneas-linux-x86_64.tar.gz -C /tmp/aeneas-bin
-        env:
-          GH_TOKEN: ${{ github.token }}
-
-      - name: Add Aeneas to PATH
-        run: echo "/tmp/aeneas-bin" >> "$GITHUB_PATH"
+          release: ${{ env.AENEAS_RELEASE }}
 
       - name: Verify tools
         run: |
@@ -121,6 +112,14 @@ jobs:
       - name: Charon scoped MIR extraction
         working-directory: crates/nucleus-ifc-kernel
         run: |
+          # `charon cargo` exits 0 and emits NOTHING when cargo has nothing to
+          # recompile: on a warm target directory this extracts nothing, the
+          # regenerate-then-diff downstream finds no diff, and the gate goes
+          # GREEN having checked nothing. The only thing that forced a rebuild
+          # was `rm -rf /data/work` in ci/fly-runner/entrypoint.sh wiping the
+          # target dir every boot — a runner detail, in another file, that this
+          # gate's correctness depended on without saying so.
+          cargo clean -p nucleus-ifc-kernel
           STARTS=""
           IFS=',' read -ra ROOTS <<< "$EXTRACT_ROOTS"
           for r in "${ROOTS[@]}"; do
@@ -168,9 +167,36 @@ jobs:
           cat crates/portcullis-core/lean/generated-decide/PortcullisCoreDecide/Funs.lean
           echo "CANONICAL-FUNS-END"
 
+      - name: Hydrate Mathlib artifacts
+        uses: ./.github/actions/hydrate-mathlib
+        with:
+          package: crates/portcullis-core/lean
+
+      # --- Elaborate the fresh extraction before it can be committed ---
+      # This job used to print and commit what Aeneas emitted without ever
+      # handing it to Lean. The committed Funs.lean did not elaborate (a
+      # parameter named `exposure` shadowed the `exposure` namespace) and
+      # nothing reported it. A failure here stops the job before the commit
+      # step, so output Lean rejects cannot reach the bot branch.
+      - name: Elaborate the fresh extraction (lake build PortcullisCoreDecide)
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        env:
+          LEAN_NUM_THREADS: "4"
+        with:
+          lake-package-directory: crates/portcullis-core/lean
+          auto-config: "false"
+          build: "true"
+          test: "false"
+          lint: "false"
+          use-mathlib-cache: "false"
+          use-github-cache: "false"
+          build-args: PortcullisCoreDecide
+
       # --- Auto-commit the regenerated Lean back to the branch ---
       # [skip ci] prevents a regenerate->push->regenerate loop.
       - name: Commit regenerated decide_pure extraction
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -193,5 +219,8 @@ jobs:
           # GITHUB_TOKEN-created PR would never trigger the required
           # checks. So: push a bot branch and surface a notice; a human
           # (or operator tooling with user credentials) opens the PR.
+          # Own credential, not the checkout's: see crates/xtask/src/push_auth.rs
+          # for the `includeIf.gitdir` / symlinked-workspace failure this avoids.
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin "HEAD:refs/heads/bot/decide-pure-extraction"
           echo "::notice::decide_pure extraction drifted — pushed to bot/decide-pure-extraction; open a PR from that branch to land it (direct push to ${GITHUB_REF_NAME} is blocked by branch protection)."
